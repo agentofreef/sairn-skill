@@ -45,7 +45,7 @@ Expect `0.2.38` from each SAIRN executable and `jcode v1.4.0` from Jcode. If a c
 
 ## 3. Activate as your user
 
-In your macOS GUI session, use the verified folder printed above. The helper checks the per-user Runtime and refuses a second Daemon. It places a matched Daemon and Worker in the private state directory and starts the Daemon with `launchd`. A first installation does not enable startup at login. Leave an existing install for a separate upgrade with a state backup. Check that the state and installation directories are under your control, not shared or symlinked.
+In your macOS GUI session, use the verified folder printed above. The helper checks the per-user Runtime and refuses a second Daemon. It places a matched Daemon and Worker in the private state directory and starts the Daemon with `launchd`. A first installation does not enable startup at login. Leave an existing install for a separate upgrade with a state backup. Check that the state and installation directories are under your control, not shared or symlinked. If you stop after the preview, you can resume below with the same verified stage and the empty directory created by the preview. If it is no longer empty, stop and inspect the existing installation instead.
 
 ```sh
 stage='/absolute/path/printed/by/step-2'
@@ -87,6 +87,9 @@ After verifying the dry run and confirming you want to start the Daemon:
 (
   set -eu
   umask 077
+  test -d "$state"
+  test ! -L "$state"
+  test -z "$(ls -A "$state")"
   test ! -L "$HOME/.local"
   test ! -L "$bin"
   test ! -e "$bin/sairn"
