@@ -1,10 +1,12 @@
 $attachmentPolicy = Add-Type -PassThru -Language CSharp -TypeDefinition @'
 using System;
-using System.IO;
 using System.Runtime.InteropServices;
 
 namespace SairnSetup {
     public static class AttachmentPolicy {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetShellWindow();
+
         [ComImport, Guid("4125dd96-e03a-4103-8f70-e0597d803b9c")]
         private class AttachmentServices { }
 
@@ -26,12 +28,13 @@ namespace SairnSetup {
             try {
                 attachment.SetClientTitle("SAIRN Setup");
                 attachment.SetLocalPath(path);
-                attachment.SetFileName(Path.GetFileName(path));
                 attachment.SetSource(source);
                 var policy = attachment.CheckPolicy();
                 if (policy == 1) {
                     int action;
-                    attachment.Prompt(IntPtr.Zero, 2, out action);
+                    var parent = GetShellWindow();
+                    if (parent == IntPtr.Zero) throw new InvalidOperationException("Windows attachment approval requires the signed-in Desktop.");
+                    attachment.Prompt(parent, 2, out action);
                     if (action != 2) throw new InvalidOperationException("Windows attachment prompt was not accepted.");
                 } else if (policy != 0) {
                     throw new InvalidOperationException("Windows blocked this attachment.");

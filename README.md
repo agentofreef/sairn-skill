@@ -10,6 +10,8 @@ npx skills add agentofreef/sairn-skill
 
 Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js/npm and Git before `sairn-init` is available. You can ask your agent to install any missing prerequisites from official sources and run this command for you.
 
+From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If the command cannot find Git or Node.js, have your agent follow the [Windows prerequisite steps](skills/sairn-init/references/setup-windows.md#install-the-skills) and retry in the same session.
+
 ## 2. Ask your agent to run `sairn-init`
 
 > Use the `sairn-init` Skill to install the full SAIRN suite, including Desktop and Jcode, on this computer.

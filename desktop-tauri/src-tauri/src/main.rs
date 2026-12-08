@@ -434,6 +434,8 @@ mod tests {
         let icon = nsis["installerIcon"].as_str().unwrap();
         assert_eq!(windows["bundle"]["icon"], serde_json::json!([icon]));
         assert!(root.join(icon).is_file());
+        let hooks = nsis["installerHooks"].as_str().unwrap();
+        assert!(root.join(hooks).is_file());
     }
 
     #[test]

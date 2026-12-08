@@ -5,7 +5,8 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "installerIcon": "icons/sairn.ico"
+        "installerIcon": "icons/sairn.ico",
+        "installerHooks": "windows/install-hooks.nsh"
       }
     }
   }
