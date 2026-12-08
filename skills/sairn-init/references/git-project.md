@@ -8,9 +8,9 @@
    ```sh
    (
      set -eu
-     status=0
-     git -C "$PROJECT_ROOT" config --includes --name-only --get-regexp '^hook\.' >/dev/null || status=$?
-     test "$status" -eq 1
+     hook_status=0
+     git -C "$PROJECT_ROOT" config --includes --name-only --get-regexp '^hook\.' >/dev/null || hook_status=$?
+     test "$hook_status" -eq 1
      entries=$(git -C "$PROJECT_ROOT" -c core.fsmonitor=false ls-files --cached)
      test -z "$entries"
      git -C "$PROJECT_ROOT" -c core.hooksPath=/dev/null -c core.fsmonitor=false \
