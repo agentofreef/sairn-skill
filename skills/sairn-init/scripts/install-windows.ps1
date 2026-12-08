@@ -622,16 +622,12 @@ try {
     Restore-WindowsWebView2 $platform
     $localSource = $candidate.Origin -ceq 'local-source'
     $reuseLocal = $localSource -and $candidate.ReuseInstalled
-    if ($localSource) { $userPath = $candidate.UserPath }
 
     $version = $candidate.Version
     $phase = 'installation preflight'
-    $currentPath = Get-UserPath
-    if ($currentPath.Value -cne $userPath.Value -or $currentPath.Kind -ne $userPath.Kind) {
-        throw 'The user PATH changed after preflight; it was not overwritten.'
-    }
+    $userPath = Get-UserPath
     Assert-NoCommandConflict $env:Path
-    Assert-NoCommandConflict (Get-LoginPath $currentPath.Value $currentPath.Kind)
+    Assert-NoCommandConflict (Get-LoginPath $userPath.Value $userPath.Kind)
     if ($reuseLocal) { $desktopExists = $true }
     elseif ($localSource) { Assert-FreshSourceInstall }
     elseif ((Get-ExistingRuntime) -ne $runtimeExists -or

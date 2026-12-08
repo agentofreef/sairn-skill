@@ -371,7 +371,7 @@ function Get-ReusableWindowsSource($Plan, [string] $Version, [string] $SourceKin
     Assert-DesktopProductVersion "$desktopDir\sairn-desktop.exe" $Version
     [pscustomobject]@{
         Origin = 'local-source'; SourceKind = $SourceKind; SourceCommit = $SourceCommit; ReleaseTag = $null; ReleaseRejected = $null
-        Version = $Version; JcodeVersion = $receipt.JcodeVersion; ReuseInstalled = $true; UserPath = Get-UserPath
+        Version = $Version; JcodeVersion = $receipt.JcodeVersion; ReuseInstalled = $true
     }
 }
 
@@ -437,7 +437,6 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
     }
 
     $tools = Get-WindowsCompilerTools $plan $work $environment $ClangCl
-    $userPath = Get-UserPath
     $nodeDir = [IO.Path]::GetDirectoryName($tools.Node)
     Set-WindowsCompilerEnvironment $plan $tools $environment
     $environment.Path = "$nodeDir;$([IO.Path]::GetDirectoryName($tools.Rustup));$([IO.Path]::GetDirectoryName($git));$($environment.Path)"
@@ -497,7 +496,7 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
         Origin = 'local-source'; Platform = $Platform; Target = $plan.Target; SourceCommit = $commit
         SourceKind = $sourceKind; HostPlatform = $plan.HostPlatform; SourceFingerprint = $fingerprint; ReuseInstalled = $false
         JcodeCommit = $plan.JcodeCommit; Version = $suite.desktop; JcodeVersion = $jcodeVersion; RuntimeProbed = !$plan.Cross; ReleaseTag = $null
-        RuntimeRoot = $payload; Bin = $bin; DesktopExe = $desktopExe; PackageRoot = $package; UserPath = $userPath
+        RuntimeRoot = $payload; Bin = $bin; DesktopExe = $desktopExe; PackageRoot = $package
         DesktopSha256 = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash; ReleaseRejected = $null
     }
 }

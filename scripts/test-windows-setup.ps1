@@ -40,7 +40,7 @@ Assert-Equal (. $route -Platform x64) 'Build'
 Assert-Equal (. $route -SourceRoot 'C:\reviewed source' -Platform arm64 -ClangCl 'C:\LLVM\bin\clang-cl.exe') 'Build'
 Assert-Equal (. $route -Install -SourceRoot 'C:\reviewed source' -Platform arm64) 'LocalInstall'
 
-$functions = @('Test-StableVersion', 'Get-PlainAttributes', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Get-WindowsPlatform', 'New-WindowsInstallPayload')
+$functions = @('Test-StableVersion', 'Get-PlainAttributes', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Get-WindowsPlatform', 'New-WindowsInstallPayload', 'Complete-UserPath')
 foreach ($definition in $installer.EndBlock.Statements) {
     if ($definition -is [Management.Automation.Language.FunctionDefinitionAst] -and $definition.Name -in $functions) {
         . ([scriptblock]::Create($definition.Extent.Text))
@@ -115,7 +115,7 @@ function Assert-RuntimeVersions($Bin, $Version, $JcodeVersion) {
 }
 function Assert-FreshSourceInstall { if ($scenario -ceq 'existing') { throw 'Won''t replace existing Runtime.' } }
 function New-WindowsSourcePayload($Platform, $Stage, [switch] $ReuseInstalled) {
-    [pscustomobject]@{ Origin = 'local-source'; ReleaseRejected = $null; ReuseInstalled = [bool] $ReuseInstalled }
+    [pscustomobject]@{ Origin = 'local-source'; Version = '0.2.40'; ReleaseRejected = $null; ReuseInstalled = [bool] $ReuseInstalled }
 }
 $platform = 'arm64'
 Assert-Equal (New-WindowsInstallPayload $pins 'C:\stage' $null).Origin 'signed-release'
@@ -135,7 +135,7 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
 
 & {
     $body = $installer.EndBlock.Statements[-1].Body.Extent.Text
-    $end = $body.IndexOf('    $localSource = ')
+    $end = $body.IndexOf('    if ($reuseLocal) { $desktopExists = $true }')
     Assert-Equal ($end -gt 0) $true
     $fullPreflight = [scriptblock]::Create($body.Substring(1, $end - 1))
     $localAppData = $env:LOCALAPPDATA
@@ -143,6 +143,10 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
     $userGit = "$localAppData\Programs\Git\bin\git.exe"
     $winget = 'C:\mock-app-installer\winget.exe'
     $gitState = @{ Available = $false; Recover = $true; UnsafeMachine = $false; Installs = 0; Probes = 0; WebView = 0 }
+    $registry = @{ Value = 'C:\existing'; Kind = 'String'; Checked = $null }
+    function Get-UserPath { [pscustomobject]@{ Value = $registry.Value; Kind = $registry.Kind } }
+    function Get-LoginPath($Value, $Kind) { "${Kind}:$Value" }
+    function Assert-NoCommandConflict($Path) { $registry.Checked = $Path }
     function Get-LocalPath($Path) {
         Assert-Equal ($Path -in $machineGit, $userGit) $true
         $Path
@@ -168,6 +172,7 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
             Assert-Equal ($Arguments -clike '*--architecture "arm64" --scope user --custom "/o:PathOption=BashOnly"') $true
             $gitState.Installs++
             $gitState.Available = $gitState.Recover
+            if ($gitState.Available) { $registry.Kind = 'ExpandString' }
             return @{ ExitCode = 0 }
         }
         Assert-Equal $FilePath $userGit
@@ -177,7 +182,10 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
         $gitState.Probes++
         @{ ExitCode = 0; Out = 'git version 2.56.1.windows.2' }
     }
-    function Restore-WindowsWebView2($Platform) { $gitState.WebView++ }
+    function Restore-WindowsWebView2($Platform) {
+        $gitState.WebView++
+        if ($gitState.WebView -eq 2) { $registry.Value += ';C:\after-recovery' }
+    }
 
     $BuildOnly = $false
     $SourceRoot = $null
@@ -186,8 +194,12 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
     $releaseRejection = $null
     $reuseSource = $false
     $scenario = 'valid'
+    $userPath = Get-UserPath
     . $fullPreflight
     Assert-Equal $candidate.Origin 'signed-release'
+    Assert-Equal $userPath.Kind 'ExpandString'
+    Assert-Equal $userPath.Value 'C:\existing'
+    Assert-Equal $registry.Checked 'ExpandString:C:\existing'
     Assert-Equal $gitState.Installs 1
     Assert-Equal $gitState.Probes 1
     Assert-Equal $gitState.WebView 1
@@ -196,9 +208,15 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
     $scenario = 'bad-digest'
     . $fullPreflight
     Assert-Equal $candidate.ReuseInstalled $true
+    Assert-Equal $userPath.Kind 'ExpandString'
+    Assert-Equal $userPath.Value 'C:\existing;C:\after-recovery'
+    Assert-Equal $registry.Checked 'ExpandString:C:\existing;C:\after-recovery'
     Assert-Equal $gitState.Installs 1
     Assert-Equal $gitState.Probes 2
     Assert-Equal $gitState.WebView 2
+
+    $registry.Value += ';C:\added-by-another-process'
+    Assert-Throws { Complete-UserPath $userPath } 'The user PATH changed during setup'
 
     $gitState.Recover = $gitState.Available = $false
     Assert-Throws { . $fullPreflight } 'after WinGet recovery'
@@ -253,7 +271,6 @@ try {
     }
     function Assert-NativeExecutable($Path) {}
     function Assert-DesktopProductVersion($Path, $Version) {}
-    function Get-UserPath { @{ Value = ''; Kind = 'String' } }
     $scenario = 'valid'
     Assert-Equal (Get-ReusableWindowsSource $localPlan '0.2.40' 'trusted-local-checkout' $null $fingerprint).ReuseInstalled $true
     Assert-Throws { Get-ReusableWindowsSource $localPlan '0.2.40' 'trusted-local-checkout' $null ('2' * 64) } 'does not match the selected source'
