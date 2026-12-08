@@ -7,6 +7,7 @@ const { download, confirmDownloadedFile } = require('./windows-release.cjs');
 const LONG = 3_600_000;
 const RUST = '1.100.1';
 const LLVM = 'clang+llvm-23.1.7-aarch64-pc-windows-msvc';
+const LLVM_DRIVERS = ['clang-cl.exe', 'clang.exe'];
 const LLVM_ASSET = {
   name: `${LLVM}.tar.xz`,
   url: `https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/${encodeURIComponent(LLVM)}.tar.xz`,
@@ -261,13 +262,17 @@ function portableClang(ctx, opts) {
   download(ctx, LLVM_ASSET, archive, 1200);
   confirmDownloadedFile(ctx, archive, LLVM_ASSET.url, LLVM_ASSET.sha256);
   command(ctx, tar, ['-xf', archive, '-C', folder, '--no-same-owner', '--no-same-permissions', '--',
-    `${LLVM}/bin/clang-cl.exe`, `${LLVM}/lib/clang/23`], { ...opts, timeout: 180_000 }, 'Could not unpack the pinned LLVM compiler');
-  const clang = join(folder, LLVM, 'bin', 'clang-cl.exe');
-  checked(ctx, clang);
-  ctx.assertNative(clang);
-  confirmDownloadedFile(ctx, clang, LLVM_ASSET.url);
+    ...LLVM_DRIVERS.map(name => `${LLVM}/bin/${name}`), `${LLVM}/lib/clang/23`],
+  { ...opts, timeout: 180_000 }, 'Could not unpack the pinned LLVM compiler');
+  const bin = join(folder, LLVM, 'bin');
+  for (const name of LLVM_DRIVERS) {
+    const driver = join(bin, name);
+    checked(ctx, driver);
+    ctx.assertNative(driver);
+    confirmDownloadedFile(ctx, driver, LLVM_ASSET.url);
+  }
   fs.unlinkSync(archive);
-  return clang;
+  return join(bin, 'clang-cl.exe');
 }
 
 function compiler(ctx, opts, profile) {
@@ -287,13 +292,14 @@ function compiler(ctx, opts, profile) {
   }
   let clang;
   if (ctx.arch === 'arm64') {
-    const candidates = [join(visualStudio.root, 'VC', 'Tools', 'Llvm', 'ARM64', 'bin', 'clang-cl.exe'),
-      join(ctx.windows.programFiles, 'LLVM', 'bin', 'clang-cl.exe'),
-      join(visualStudio.root, 'VC', 'Tools', 'Llvm', 'bin', 'clang-cl.exe')];
-    clang = candidates.find(file => {
+    const candidates = [join(visualStudio.root, 'VC', 'Tools', 'Llvm', 'ARM64', 'bin'),
+      join(ctx.windows.programFiles, 'LLVM', 'bin'), join(visualStudio.root, 'VC', 'Tools', 'Llvm', 'bin')];
+    const bin = candidates.find(directory => LLVM_DRIVERS.every(name => {
+      const file = join(directory, name);
       if (!checked(ctx, file, { missing: true })) return false;
       try { ctx.assertNative(file); return true; } catch { return false; }
-    }) ?? portableClang(ctx, opts);
+    }));
+    clang = bin ? join(bin, 'clang-cl.exe') : portableClang(ctx, opts);
   }
   return { rustup, visualStudio, clang };
 }
@@ -375,7 +381,7 @@ function buildSource(ctx) {
 
   const { rustup, visualStudio, clang } = compiler(ctx, opts, known.profile);
   Object.assign(env, visualStudio.env);
-  env.PATH = [visualStudio.vcBin, nodeDir, dirname(rustup), ...(clang ? [dirname(clang)] : []), dirname(git), env.PATH].join(';');
+  env.PATH = [visualStudio.vcBin, ...(clang ? [dirname(clang)] : []), nodeDir, dirname(rustup), dirname(git), env.PATH].join(';');
   env[`CARGO_TARGET_${triple.toUpperCase().replace(/-/g, '_')}_LINKER`] = join(visualStudio.vcBin, 'link.exe');
   if (clang) {
     env.CC_aarch64_pc_windows_msvc = clang;

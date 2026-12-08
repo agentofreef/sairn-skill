@@ -14,11 +14,12 @@ const jcodeCommit = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1';
 const jcodeVersion = 'jcode v1.4.0-sairn.1';
 const binFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe', 'jcode.exe'];
 const llvmFolder = 'clang+llvm-23.1.7-aarch64-pc-windows-msvc';
+const llvmDrivers = ['clang-cl.exe', 'clang.exe'];
 const llvmHash = '68c706884a3f12f1946affcb70f1b35563324a35c0a1c4b8daf1d50f2cb8fd9c';
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch = false, wrongArchive = false,
-  untrustedSource = false, unsignedGit = false, badEncoding = false } = {}) {
+  untrustedSource = false, unsignedGit = false, badEncoding = false, partialLlvm = false } = {}) {
   const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'sairn build 漢 '));
   const stage = join(root, 'stage');
   const install = join(root, 'Program Files');
@@ -49,6 +50,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
   const hasWebview = { value: !clean };
   const runs = [];
   const native = [];
+  const approvals = [];
   const ownerOnly = new Set([stage]);
   const file = (path, data = '') => {
     fs.mkdirSync(dirname(path), { recursive: true });
@@ -72,6 +74,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
   if (!clean) {
     for (const add of Object.values(addTools)) add();
     file(clang);
+    if (!partialLlvm) file(join(dirname(clang), 'clang.exe'));
   }
   const previousNode = process.execPath;
   process.execPath = node;
@@ -106,6 +109,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
       if (inline.includes('Zone.Identifier') || inline.includes('SAIRN_RELEASE_URL')) {
         assert.ok(env.SAIRN_RELEASE_FILE.startsWith(stage));
         assert.match(env.SAIRN_RELEASE_URL, /^https:\/\/github\.com\/llvm\/llvm-project\//);
+        if (inline.includes('::Confirm(')) approvals.push(basename(env.SAIRN_RELEASE_FILE));
         return '';
       }
       if (inline.includes('GetFolderPath')) return JSON.stringify({ profile, roaming, programData });
@@ -136,8 +140,8 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
         return ok();
       }
       if (exe === tar) {
-        assert.deepEqual(args.slice(-3), ['--', `${llvmFolder}/bin/clang-cl.exe`, `${llvmFolder}/lib/clang/23`]);
-        file(join(args[args.indexOf('-C') + 1], llvmFolder, 'bin', 'clang-cl.exe'));
+        assert.deepEqual(args.slice(-4), ['--', ...llvmDrivers.map(name => `${llvmFolder}/bin/${name}`), `${llvmFolder}/lib/clang/23`]);
+        for (const name of llvmDrivers) file(join(args[args.indexOf('-C') + 1], llvmFolder, 'bin', name));
         return ok();
       }
       if (exe === node) {
@@ -196,6 +200,11 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
         assert.equal(cwd, system);
         assert.equal(env.PATH.split(';')[0], vcbin);
         assert.ok(env.PATH.split(';').includes(sdkBin));
+        if (arch === 'arm64') {
+          const llvmBin = env.PATH.split(';')[1];
+          assert.equal(env.CC_aarch64_pc_windows_msvc, join(llvmBin, 'clang-cl.exe'));
+          assert.ok(fs.existsSync(join(llvmBin, 'clang.exe')));
+        }
         assert.equal(env[`CARGO_TARGET_${triple.toUpperCase().replace(/-/g, '_')}_LINKER`], join(vcbin, 'link.exe'));
         assert.equal(env.WindowsSdkVerBinPath, `${sdkBin}${sep}`);
         assert.ok(args[args.indexOf('--manifest-path') + 1].startsWith(stage));
@@ -214,12 +223,12 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
       assert.fail(`unexpected executable: ${basename(exe)}`);
     },
   };
-  return { ctx, runs, native, git };
+  return { ctx, runs, native, git, approvals };
 }
 
 for (const arch of ['x64', 'arm64']) {
   test(`stages a pinned native ${arch} suite without loading PowerShell scripts`, t => {
-    const { ctx, runs, native, git } = fixture(t, { arch, clean: arch === 'arm64' });
+    const { ctx, runs, native, git, approvals } = fixture(t, { arch, clean: arch === 'arm64' });
     const candidate = buildSource(ctx);
     assert.deepEqual([candidate.version, candidate.sourceCommit, candidate.jcodeVersion], [version, sourceCommit, jcodeVersion]);
     assert.deepEqual(fs.readdirSync(candidate.bin).sort(), [...binFiles].sort());
@@ -228,10 +237,17 @@ for (const arch of ['x64', 'arm64']) {
     assert.equal(runs.filter(({ args }) => args.includes('apply')).length, 2);
     assert.deepEqual(runs.filter(({ args }) => args[0] === 'install').map(({ args }) => args[2]), arch === 'arm64' ?
       ['Git.Git', 'Microsoft.EdgeWebView2Runtime', 'Rustlang.Rustup', 'Microsoft.VisualStudio.2022.BuildTools'] : []);
+    assert.deepEqual(approvals, arch === 'arm64' ? [`${llvmFolder}.tar.xz`, ...llvmDrivers] : []);
     assert.equal(runs.filter(({ args }) => args.includes('--no-same-permissions')).length, arch === 'arm64' ? 1 : 0);
     assert.ok(runs.some(({ exe, args }) => exe === git && args[0] === '--version'));
   });
 }
+
+test('stages both ARM64 drivers if installed LLVM has only clang-cl', t => {
+  const { ctx, approvals } = fixture(t, { arch: 'arm64', partialLlvm: true });
+  buildSource(ctx);
+  assert.deepEqual(approvals, [`${llvmFolder}.tar.xz`, ...llvmDrivers]);
+});
 
 test('rejects a mismatched LLVM archive before extraction or Cargo', t => {
   const { ctx, runs } = fixture(t, { arch: 'arm64', clean: true, wrongArchive: true });
