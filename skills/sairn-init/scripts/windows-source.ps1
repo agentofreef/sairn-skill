@@ -16,7 +16,7 @@ function Get-WindowsSourcePlan([ValidateSet('arm64', 'x64')][string] $Platform, 
         Target = $target; HostTarget = $hostTarget; Machine = $machine
         HostVcvars = $hostVcvars; Vcvars = $vcvars; MsvcComponents = $components
         Repository = 'https://github.com/agentofreef/sairn-skill.git'; Rust = '1.100.1'
-        SourceTag = 'source-v0.2.40'; SourceCommit = $null
+        SourceTag = 'source-v0.2.40'; SourceCommit = 'fa1680e951e275b4a3c5c18e27cf67f6466a670f'
         JcodeRepository = 'https://github.com/1jehuang/jcode.git'; JcodeRef = 'v1.4.0'
         JcodeCommit = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1'
         Prerequisites = $prerequisites
