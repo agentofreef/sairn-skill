@@ -1,0 +1,292 @@
+use hyper::{StatusCode, body::Bytes};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{ffi::OsString, io::Write};
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Style {
+    pub(crate) json: bool,
+    pub(crate) prompt: bool,
+}
+
+impl Style {
+    pub(crate) fn from_args(arguments: &[OsString]) -> Self {
+        let flags = || arguments.iter().take_while(|argument| *argument != "--");
+        Self {
+            json: flags().any(|argument| argument == "--json"),
+            prompt: flags().any(|argument| argument == "--prompt"),
+        }
+    }
+}
+
+pub(crate) enum Reply {
+    Json(Value),
+    Text(String),
+    Device(Bytes),
+}
+
+impl Reply {
+    pub(crate) fn into_json(self) -> Result<Value> {
+        match self {
+            Self::Json(value) => Ok(value),
+            _ => Err(Error::invalid_response()),
+        }
+    }
+
+    pub(crate) fn into_device<T: DeserializeOwned>(self) -> Result<T> {
+        match self {
+            Self::Device(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|_| Error::invalid_response())
+            }
+            _ => Err(Error::invalid_response()),
+        }
+    }
+
+    pub(crate) fn redact(&mut self, token: Option<&str>) {
+        match self {
+            Self::Json(value) => public_value(value, token),
+            Self::Text(text) => *text = safe_text(text, token, true),
+            Self::Device(_) => (),
+        }
+    }
+
+    pub(crate) fn write(self, style: Style, mut stdout: impl Write) -> Result<()> {
+        let failed = || Error::new(1, "output_error", "Could not write command output.");
+        let written = match self {
+            Self::Json(value) if style.json => {
+                serde_json::to_writer(&mut stdout, &value).map_err(|_| failed())?;
+                writeln!(stdout)
+            }
+            Self::Json(Value::Null) => writeln!(stdout, "OK"),
+            Self::Json(Value::Object(fields)) => {
+                for (key, value) in fields {
+                    let text = match value {
+                        Value::String(text) => safe_text(&text, None, false),
+                        value => serde_json::to_string_pretty(&value).map_err(|_| failed())?,
+                    };
+                    writeln!(stdout, "{}: {text}", safe_text(&key, None, false))
+                        .map_err(|_| failed())?;
+                }
+                Ok(())
+            }
+            Self::Json(value) => {
+                let formatted = serde_json::to_string_pretty(&value).map_err(|_| failed())?;
+                writeln!(stdout, "{formatted}")
+            }
+            Self::Text(text) => stdout.write_all(text.as_bytes()),
+            Self::Device(_) => return Err(Error::invalid_response()),
+        };
+        written.and_then(|()| stdout.flush()).map_err(|_| failed())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Error {
+    #[serde(skip)]
+    pub(crate) exit: u8,
+    code: String,
+    message: String,
+    #[serde(flatten)]
+    details: Option<Box<ErrorDetails>>,
+    #[serde(skip)]
+    pub(crate) prompt: Option<String>,
+    #[serde(skip)]
+    status: Option<StatusCode>,
+    #[serde(skip)]
+    pub(crate) retry_after_seconds: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ErrorDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+}
+
+impl Error {
+    pub(crate) fn new(exit: u8, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            exit,
+            code: code.into(),
+            message: message.into(),
+            details: None,
+            prompt: None,
+            status: None,
+            retry_after_seconds: None,
+        }
+    }
+
+    pub(crate) fn usage(message: &str) -> Self {
+        Self::new(2, "invalid_usage", message)
+    }
+
+    pub(crate) fn invalid_response() -> Self {
+        Self::new(
+            1,
+            "invalid_response",
+            "The Daemon returned an invalid response.",
+        )
+    }
+
+    pub(crate) fn unconfirmed() -> Self {
+        Self::new(
+            7,
+            "request_unconfirmed",
+            "The API write could not be confirmed. Check its result before retrying.",
+        )
+    }
+
+    pub(crate) fn remote(
+        status: StatusCode,
+        header_code: Option<&str>,
+        header_id: Option<&str>,
+        body: &[u8],
+        snapshot: bool,
+    ) -> Self {
+        let envelope = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        let details = &envelope["error"];
+        let code = header_code
+            .filter(|_| snapshot)
+            .or_else(|| some_text(&details["code"]))
+            .or(header_code)
+            .unwrap_or("http_error");
+        let exit = match code {
+            "approval_required" | "confirmation_required" => 8,
+            "cursor_expired" => 9,
+            _ => match status.as_u16() {
+                400 | 422 => 2,
+                401 => 3,
+                403 => 4,
+                404 => 5,
+                409 | 412 => 6,
+                429 | 500..=599 => 7,
+                _ => 1,
+            },
+        };
+        let message = some_text(&details["message"]).map_or_else(
+            || format!("The Daemon returned HTTP {}.", status.as_u16()),
+            str::to_owned,
+        );
+        let mut error = Self::new(exit, code, message)
+            .with_request_id(some_text(&details["request_id"]).or(header_id));
+        error.status = Some(status);
+        error
+    }
+
+    pub(crate) fn is_remote(&self, status: StatusCode, code: &str) -> bool {
+        self.status == Some(status) && self.code == code
+    }
+
+    pub(crate) fn with_request_id(mut self, request_id: Option<&str>) -> Self {
+        if let Some(id) = request_id.filter(|id| !id.is_empty()) {
+            self.details.get_or_insert_with(Box::default).request_id = Some(id.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_enrollment_recovery(mut self, body: &[u8]) -> Self {
+        let receipt = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        if let Some(id) = receipt["error"]["connection_id"]
+            .as_str()
+            .filter(|id| crate::commands::prefixed_id(id, "agtc_"))
+        {
+            self.details.get_or_insert_with(Box::default).connection_id = Some(id.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn redact(mut self, token: Option<&str>) -> Self {
+        self.code = safe_text(&self.code, token, false);
+        self.message = safe_text(&self.message, token, false);
+        if let Some(id) = self
+            .details
+            .as_mut()
+            .and_then(|details| details.request_id.as_mut())
+        {
+            *id = safe_text(id, token, false);
+        }
+        self.prompt = self.prompt.map(|prompt| safe_text(&prompt, token, true));
+        self
+    }
+
+    pub(crate) fn write(&self, style: Style, mut stderr: impl Write) {
+        if style.json {
+            let _ = writeln!(stderr, "{}", json!({"error": self}));
+        } else if let Some(prompt) = &self.prompt {
+            let _ = writeln!(stderr, "{}", prompt.trim_end_matches('\n'));
+        } else {
+            let details = self.details.as_deref();
+            let trace = details
+                .and_then(|details| details.request_id.as_deref())
+                .map(|id| format!(" (request ID: {id})"));
+            let connection = details
+                .and_then(|details| details.connection_id.as_deref())
+                .map(|id| format!(" (Agent connection: {id})"));
+            let _ = writeln!(
+                stderr,
+                "{}: {}{}{}",
+                self.code,
+                self.message,
+                connection.as_deref().unwrap_or(""),
+                trace.as_deref().unwrap_or("")
+            );
+        }
+    }
+}
+
+pub(crate) fn some_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| !value.is_empty())
+}
+
+fn redact_text(value: &str, token: Option<&str>) -> String {
+    match token {
+        Some(token) => value.replace(token, "[redacted]"),
+        None => value.to_owned(),
+    }
+}
+
+fn safe_text(value: &str, token: Option<&str>, multiline: bool) -> String {
+    redact_text(value, token)
+        .chars()
+        .map(|character| {
+            if character.is_control() && !(multiline && matches!(character, '\n' | '\t')) {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn public_value(value: &mut Value, token: Option<&str>) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, value| {
+            if token.is_some_and(|token| key.contains(token))
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "authorization"
+                        | "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "device_code"
+                        | "client_secret"
+                        | "webhook_secret"
+                        | "signing_secret"
+                        | "password"
+                        | "api_key"
+                )
+            {
+                false
+            } else {
+                public_value(value, token);
+                true
+            }
+        }),
+        Value::Array(items) => items.iter_mut().for_each(|item| public_value(item, token)),
+        Value::String(text) => *text = redact_text(text, token),
+        _ => {}
+    }
+}

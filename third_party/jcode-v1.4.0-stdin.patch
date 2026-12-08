@@ -1,0 +1,69 @@
+diff --git a/src/cli/args.rs b/src/cli/args.rs
+index efe620f..3da3443 100644
+--- a/src/cli/args.rs
++++ b/src/cli/args.rs
+@@ -217,0 +218,3 @@ pub(crate) enum Command {
++        #[arg(long, conflicts_with = "message", help = "Read the message from stdin")]
++        stdin: bool,
++
+@@ -219 +222,2 @@ pub(crate) enum Command {
+-        message: String,
++        #[arg(required_unless_present = "stdin")]
++        message: Option<String>,
+diff --git a/src/cli/args/tests.rs b/src/cli/args/tests.rs
+index e0cbe43..05d4b6a 100644
+--- a/src/cli/args/tests.rs
++++ b/src/cli/args/tests.rs
+@@ -957,0 +958 @@ fn run_json_subcommand_parses() {
++            stdin,
+@@ -961 +962,2 @@ fn run_json_subcommand_parses() {
+-            assert_eq!(message, "hello");
++            assert!(!stdin);
++            assert_eq!(message.as_deref(), Some("hello"));
+@@ -974,0 +977 @@ fn run_ndjson_subcommand_parses() {
++            stdin,
+@@ -978 +981,2 @@ fn run_ndjson_subcommand_parses() {
+-            assert_eq!(message, "hello");
++            assert!(!stdin);
++            assert_eq!(message.as_deref(), Some("hello"));
+@@ -983,0 +988,15 @@ fn run_ndjson_subcommand_parses() {
++#[test]
++fn run_stdin_requires_no_positional_message() {
++    let args = Args::try_parse_from(["jcode", "run", "--json", "--stdin"]).unwrap();
++    assert!(matches!(
++        args.command,
++        Some(Command::Run {
++            message: None,
++            stdin: true,
++            ..
++        })
++    ));
++    assert!(Args::try_parse_from(["jcode", "run", "--stdin", "hello"]).is_err());
++    assert!(Args::try_parse_from(["jcode", "run"]).is_err());
++}
++
+diff --git a/src/cli/dispatch.rs b/src/cli/dispatch.rs
+index dcbd3ba..d254339 100644
+--- a/src/cli/dispatch.rs
++++ b/src/cli/dispatch.rs
+@@ -4 +4 @@ use anyhow::{Context, Result};
+-use std::io::IsTerminal;
++use std::io::{IsTerminal, Read};
+@@ -350,0 +351 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
++            stdin,
+@@ -353,0 +355,15 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
++            let message = if stdin {
++                const MAX_MESSAGE: u64 = 1 << 20;
++                let mut input = String::new();
++                std::io::stdin()
++                    .take(MAX_MESSAGE + 1)
++                    .read_to_string(&mut input)?;
++                anyhow::ensure!(
++                    input.len() as u64 <= MAX_MESSAGE,
++                    "stdin message is too large"
++                );
++                anyhow::ensure!(!input.trim().is_empty(), "stdin message is empty");
++                input
++            } else {
++                message.context("missing run message")?
++            };

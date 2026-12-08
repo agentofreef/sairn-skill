@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SAIRN",
+  "version": "0.2.40",
+  "identifier": "com.agentofreef.sairn",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "SAIRN",
+      "create": false,
+      "width": 1040,
+      "height": 700,
+      "minWidth": 680,
+      "minHeight": 500
+    }],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' https://avatars.githubusercontent.com; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' https://avatars.githubusercontent.com; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["icons/sairn.icns", "icons/symbol-32.png"],
+    "resources": ["licenses/OFL-KaTeX.txt"],
+    "macOS": { "bundleVersion": "100", "minimumSystemVersion": "14.0" }
+  }
+}

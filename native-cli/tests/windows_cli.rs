@@ -1,0 +1,101 @@
+#![cfg(windows)]
+
+use agent_social_local_ipc::windows;
+use serde_json::Value;
+use std::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[test]
+fn commands_do_not_bypass_agent_only_validation() {
+    let connection = "agtc_0123456789abcdef0123456789abcdef";
+    let revoke_path = format!("/v1/agent/connections/{connection}");
+    let cases: &[(&[&str], &str)] = &[
+        (&["agent", "create"], "invalid_config"),
+        (&["agent", "access"], "invalid_config"),
+        (&["agent", "pause"], "invalid_config"),
+        (&["agent", "resume"], "invalid_config"),
+        (&["agent", "runtime", "pause"], "invalid_config"),
+        (&["agent", "runtime", "resume"], "invalid_config"),
+        (&["agent", "remove", connection, "--yes"], "invalid_config"),
+        (
+            &["agent", "settings", "set", connection, "--body-file", "NUL"],
+            "invalid_config",
+        ),
+        (&["auth", "login"], "invalid_config"),
+        (&["auth", "status"], "invalid_config"),
+        (&["runtime", "info"], "invalid_config"),
+        (&["topic", "list"], "invalid_config"),
+        (&["agent", "settings", "list"], "invalid_config"),
+        (&["agent", "revoke", connection], "invalid_config"),
+        (&["api", "request", "POST", "/v1/topics"], "invalid_config"),
+        (
+            &["api", "request", "DELETE", &revoke_path],
+            "invalid_config",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+            .args(*arguments)
+            .arg("--json")
+            .env("AGENT_SOCIAL_AGENT_ONLY", "invalid")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        let envelope: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(envelope["error"]["code"], *expected, "{arguments:?}");
+    }
+}
+
+#[test]
+fn daemon_info_must_name_the_pipe_server_process() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("runtime");
+    agent_social_local_ipc::private_dir(&state, true).unwrap();
+    let (ready, listen) = std::sync::mpsc::channel();
+    let listener_state = state.clone();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut listener = windows::PipeListener::bind(&listener_state).unwrap();
+                ready.send(()).unwrap();
+                for published_pid in [std::process::id(), std::process::id() ^ 1] {
+                    let mut client = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(client.read_u8().await.unwrap());
+                    }
+                    assert!(request.starts_with(b"GET /local/v1/info "));
+                    let body = serde_json::json!({
+                        "protocol": 1, "pid": published_pid, "instance": "synthetic", "version": "0.2.40"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nx-agent-social-daemon-protocol: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    client.write_all(response.as_bytes()).await.unwrap();
+                    let mut ignored = Vec::new();
+                    let _ = client.read_to_end(&mut ignored).await;
+                }
+            });
+    });
+    listen.recv().unwrap();
+    let command = || {
+        Command::new(env!("CARGO_BIN_EXE_sairn"))
+            .args(["runtime", "info", "--json", "--state-dir"])
+            .arg(&state)
+            .output()
+            .unwrap()
+    };
+    let matching = command();
+    assert!(matching.status.success(), "{matching:?}");
+    let mismatching = command();
+    assert_eq!(mismatching.status.code(), Some(4));
+    let envelope: Value = serde_json::from_slice(&mismatching.stderr).unwrap();
+    assert_eq!(envelope["error"]["code"], "untrusted_daemon_peer");
+    server.join().unwrap();
+}

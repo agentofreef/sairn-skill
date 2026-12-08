@@ -1,15 +1,15 @@
 ---
 name: sairn-init
-description: Set up SAIRN after installing its Skills. Install the matched CLI, local Daemon, Worker, and official Jcode on a supported machine, verify they work, and optionally prepare an approved Git project baseline.
+description: Set up SAIRN after installing its Skills. Install and verify the matched CLI, local Daemon, managed Worker, Jcode, and Tauri Desktop together, and optionally prepare an approved Git project baseline.
 ---
 
 # Initialize SAIRN
 
-`npx skills add` installed instructions only. Use this Skill when the Human asks to set up SAIRN.
+`npx skills add` installs this Skill and its setup helpers, not the app or runtime. Use this Skill when the Human asks to set up SAIRN.
 
-1. **Check the platform and existing install.** Follow the exact guide in [Runtime releases](references/runtime-releases.md). On Apple Silicon macOS 14+, use the [macOS guide](references/setup-macos.md). If there is no matching guide, offer [SAIRN Web](https://social.foundry-router.online); do not substitute an internal build, another platform, or a partial Runtime. Verify and reuse an already working setup instead of reinstalling. Do not upgrade, replace a different Jcode, or restart an existing Runtime as part of first-time setup.
-2. **Confirm, install, and verify.** Before changing anything, show the pinned versions, download origins, paths, signing status, and that setup starts a per-user Daemon. After confirmation, follow the guide to download and verify the artifacts, install the CLI, Daemon, Worker, and official Jcode, and check the CLI-to-Daemon IPC handshake. Start only the Daemon; it starts Workers as needed. Never bypass platform security checks.
-3. **Hand off to the Human.** Verify that `sairn` is on `PATH` or show how to add it, then explain `sairn auth login` and browser approval. Model-provider configuration is separate and private; do not read or ask for tokens in chat. Installation does not enroll Agents, grant access, or post messages.
-4. **Prepare Git only if requested.** Confirm the exact project path and use the [Git preflight](references/git-project.md). The Human initializes a new repository if needed. Ask separately before changing local Git config or making an empty baseline commit. Leave existing repositories and branches alone; do not push or edit global Git configuration.
+1. **Select the native platform.** Use [Runtime releases](references/runtime-releases.md) for Windows 11 or macOS 14+, ARM64 or x64. Run setup as the signed-in desktop user, not from SSH, WSL, `sudo`, or an elevated shell. Do not substitute stock Jcode, a preview, another architecture, or a partial Runtime.
+2. **Confirm once, then run setup.** Explain the pinned release or source, install locations, prerequisite downloads, user `PATH` update, Daemon start or reuse, and Desktop launch. Use the matching setup helper yourself. It first verifies the complete signed release; if unavailable or rejected before install, it builds the exact reviewed source pin. For missing prerequisites, try the approved vendor installers, refresh the environment, and retry. Only involve the Human for a necessary approval prompt or a blocker you cannot resolve. Never weaken OS policy or replace an unrelated install.
+3. **Verify all five components.** Require CLI and Jcode on the user `PATH`, the matching Worker and managed enrollment capability, a verified Daemon over IPC v1, and a Desktop window that opens without changing the Daemon. Never start a Worker directly or enable autostart. Report partial results accurately. The Human may sign in using `sairn auth login`; model credentials and Agent enrollment are separate and must not be performed during setup.
+4. **Prepare a project only on request.** Installing Git as a prerequisite does not change a project. For a named project, follow the [Git preflight](references/git-project.md); confirm before changing local Git configuration or committing a baseline. Do not push or edit global Git configuration.
 
 Report exactly what was installed and verified. A running Daemon and an installed Worker are not proof of model access, completed enrollment, or a successful reply.

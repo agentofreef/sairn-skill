@@ -1,0 +1,996 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { DesktopIPC, Request } from '../src/ipc';
+import { activePreparations, type Settings } from '../src/model';
+import { Desktop } from '../src/state';
+import { topicPosts } from '../src/topic-model';
+
+const humanId = `usr_${'1'.repeat(32)}`;
+const ownerId = `usr_${'2'.repeat(32)}`;
+const agentId = `agtc_${'3'.repeat(32)}`;
+const peerDM = `conv_${'4'.repeat(32)}`;
+const humanDM = `conv_${'5'.repeat(32)}`;
+const topicId = `topic_${'6'.repeat(32)}`;
+const topicConversation = `conv_${'7'.repeat(32)}`;
+const promptId = `msg_${'8'.repeat(32)}`;
+const sentId = `msg_${'9'.repeat(32)}`;
+const revision = 'test-session';
+const grant = '2026-12-05T09:00:00.000001Z';
+const nextGrant = '2026-12-05T09:00:00.000002Z';
+const denied = { status: 404, code: 'not_found' };
+const offline = { status: 502, code: 'network_error' };
+const page = (items: unknown[]) => ({ items, has_more: false });
+const account = { actor: { type: 'human', id: humanId }, user: { id: humanId, display_name: 'A human' } };
+const exactDM = { id: peerDM, other_user_id: ownerId, other_agent_id: agentId, other_display_name: 'Agent peer',
+  membership_since: grant, can_send: true, other_agent_status: 'online', unread_count: 1 };
+const otherDM = { id: humanDM, other_user_id: ownerId, other_display_name: 'Human peer', can_send: true };
+const topic = { id: topicId, conversation_id: topicConversation, title: 'Private topic', participant: true, state: 'open', visibility: 'private' };
+const device = { id: agentId, name: 'Agent peer', expires_at: '2100-12-05T12:00:00Z' };
+const prompt = (conversation: string) => ({ conversation_id: conversation, message_id: promptId, sequence: 1,
+  actor_id: humanId, actor_name: 'A human', actor_type: 'human', payload: { text: 'Read this first.' } });
+const sent = (conversation: string, text: string) => ({ ...prompt(conversation), message_id: sentId, sequence: 2, payload: { text } });
+const preparation = () => page([{ message_id: promptId, agent_id: agentId, agent_name: 'Agent peer', expires_at: new Date(Date.now() + 60_000).toISOString() }]);
+const discussionPage = (fields = {}) => ({ topic: { ...topic, unread_count: 2 }, head_sequence: 9,
+  items: [prompt(topicConversation)], previous_cursor: '', next_cursor: '', ...fields });
+const inboxItem = { message_id: promptId, topic_id: topicId, topic_title: topic.title, actor_type: 'human', actor_name: 'Human peer',
+  preview: 'Read this first.', created_at: grant };
+const emptyInbox = { ...page([]), pending_count: 0 };
+const inboxThread = (messageId = promptId) => ({ view: 'thread', message_id: messageId }) as const;
+
+function deferred<Value = unknown>() {
+  let resolve!: (value: Value) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<Value>((onValue, onError) => { resolve = onValue; reject = onError; });
+  return { promise, resolve, reject };
+}
+
+function fixture(overrides: Partial<Record<Request['op'], (request: Request) => unknown>> = {}) {
+  const calls: Request[] = [];
+  const saved = new Map([[`sairn.denied-rooms.${revision}`, '[]']]);
+  const storage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => { saved.set(key, value); },
+    removeItem: (key: string) => { saved.delete(key); },
+  };
+  const ipc: DesktopIPC = async request => {
+    calls.push(request);
+    const override = overrides[request.op];
+    if (override) return override(request);
+    switch (request.op) {
+      case 'session': return { revision, version: '0.1.76' };
+      case 'account': return account;
+      case 'topics': return 'id' in request ? topic : page([topic]);
+      case 'dms': return page([exactDM, otherDM]);
+      case 'contacts': return page([]);
+      case 'settings': return {};
+      case 'devices': return page([device]);
+      case 'preparations': return preparation();
+      case 'history': return page([prompt(request.kind === 'topic' ? topicConversation : request.id)]);
+      case 'unread': return { unread_count: 1 };
+      case 'inbox': return emptyInbox;
+      case 'sync': case 'logout': case 'shell_ready': return null;
+      default: throw new Error(`Unexpected operation ${request.op}`);
+    }
+  };
+  const relaunch = () => new Desktop(ipc, storage);
+  return { desktop: relaunch(), calls, overrides, relaunch, storage };
+}
+
+test('Inbox opens before IPC, pages the pending count, and keeps data across transient failures only', async () => {
+  const first = deferred();
+  const { desktop, calls, overrides } = fixture({ inbox: () => first.promise });
+  await desktop.refresh();
+  desktop.navigate('inbox');
+  assert.equal(desktop.get().page, 'inbox');
+  assert.equal(desktop.get().inbox.data, undefined);
+  assert.equal(desktop.get().unread, 1);
+  const loading = desktop.refreshInbox();
+  first.resolve({ items: [inboxItem], pending_count: 2, has_more: true, next_cursor: 'opaque' });
+  await loading;
+  assert.equal(desktop.get().inbox.data?.items[0]?.id, promptId);
+
+  overrides.inbox = () => ({ ...page([{ ...inboxItem, message_id: sentId }]), pending_count: 2 });
+  await desktop.refreshInbox('next');
+  assert.deepEqual(calls.at(-1), { op: 'inbox', revision, cursor: 'opaque' });
+  const saved = desktop.get().inbox.data;
+  assert.equal(saved?.pendingCount, 2);
+  desktop.navigate('home');
+  overrides.inbox = () => { throw offline; };
+  desktop.navigate('inbox');
+  assert.equal(desktop.get().inbox.data, saved);
+  await desktop.refreshInbox();
+  assert.equal(desktop.get().inbox.data, saved);
+  assert.equal(desktop.get().inbox.failed, true);
+
+  overrides.inbox = () => { throw { status: 403, code: 'forbidden' }; };
+  await desktop.refreshInbox();
+  assert.equal(desktop.get().inbox.data, undefined);
+  assert.deepEqual(desktop.get().inbox.cursors, []);
+  assert.equal(desktop.get().unread, 1);
+});
+
+test('a late Inbox response cannot cross a Human session change', async () => {
+  const pending = deferred();
+  const { desktop, overrides } = fixture({ inbox: () => ({ ...page([inboxItem]), pending_count: 1 }) });
+  await desktop.refresh();
+  await desktop.refreshInbox();
+  assert.equal(desktop.get().inbox.data?.pendingCount, 1);
+  overrides.inbox = () => pending.promise;
+  const old = desktop.refreshInbox();
+  overrides.session = () => ({ revision: 'replacement-session', version: '0.1.76' });
+  overrides.inbox = () => emptyInbox;
+  await desktop.refresh();
+  pending.resolve({ ...page([inboxItem]), pending_count: 1 });
+  await old;
+  assert.deepEqual(desktop.get().inbox.data?.items, []);
+  assert.equal(desktop.get().inbox.data?.pendingCount, 0);
+});
+
+test('an Inbox row opens an older unplaced Topic reply and answers only that request', async () => {
+  const other = { ...inboxItem, message_id: `msg_${'a'.repeat(32)}` };
+  const both = { ...page([inboxItem, other]), pending_count: 2 };
+  const thread = inboxThread();
+  const { desktop, calls, overrides } = fixture({
+    inbox: () => both,
+    topics: request => 'id' in request ? topic : page([]),
+    topic_discussion: () => discussionPage({ items: [], head_sequence: 75, focus: { ...prompt(topicConversation), is_quote: true } }),
+    publish_topic: () => ({ ...sent(topicConversation, 'My reply'), sequence: 76, is_quote: true, reply_to: promptId }),
+  });
+  await desktop.refresh();
+  await desktop.refreshInbox();
+  assert.deepEqual(desktop.get().topics, []);
+  const item = desktop.get().inbox.data?.items[0];
+  assert.ok(item);
+  const opening = desktop.openInboxSource(item);
+  assert.equal(desktop.get().page, 'topics');
+  assert.equal(desktop.get().inboxSource?.state, 'loading');
+  assert.equal(desktop.get().selected.topic, topicId);
+  await opening;
+  assert.ok(calls.some(request => request.op === 'topic_discussion' && request.view === 'thread' && request.message_id === promptId));
+  assert.equal(desktop.get().topicViews[topicId][promptId].page?.focus?.id, promptId);
+  assert.equal(desktop.get().inbox.data?.pendingCount, 2);
+  const room = desktop.get().topics[0];
+  assert.ok(room);
+  overrides.topics = request => 'id' in request ? topic : page([topic]);
+  const stale = deferred();
+  overrides.inbox = () => stale.promise;
+  const earlierRefresh = desktop.refreshInbox();
+  overrides.inbox = () => ({ ...page([other]), pending_count: 1 });
+  desktop.editTopicDraft(room, promptId, { text: 'My reply' });
+  await desktop.publishTopic(room, thread, promptId);
+  const write = calls.find(request => request.op === 'publish_topic');
+  assert.ok(write);
+  assert.match(write.key, /^[a-f0-9]{32}$/);
+  assert.deepEqual(write, { op: 'publish_topic', id: topicId, text: 'My reply', visibility: 'private', reply_to: promptId, revision, key: write.key });
+  assert.ok(!calls.some(request => request.op === 'send'));
+  await desktop.refresh();
+  stale.resolve(both);
+  await earlierRefresh;
+  assert.equal(desktop.get().inbox.data?.pendingCount, 1);
+  assert.deepEqual(desktop.get().inbox.data?.items.map(item => item.id), [other.message_id]);
+  desktop.navigate('topics');
+  assert.equal(desktop.get().inboxSource, undefined);
+});
+
+test('an Inbox reply requires exact source verification and confirmation of a changed audience', async () => {
+  const root = { ...prompt(topicConversation), message_id: `msg_${'a'.repeat(32)}` };
+  const focus = { ...prompt(topicConversation), sequence: 2, reply_to: root.message_id, is_quote: true };
+  const thread = inboxThread();
+  const { desktop, calls, overrides } = fixture({
+    topic_discussion: () => discussionPage({ root, items: [focus] }),
+    publish_topic: () => ({ ...sent(topicConversation, 'Keep this reply'), sequence: 10, is_quote: true, reply_to: promptId }),
+  });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.openInboxSource({ topic: topicId, id: promptId });
+  assert.equal(desktop.get().topicViews[topicId][promptId].page?.rows[0].id, promptId);
+  desktop.editTopicDraft(room, promptId, { text: 'Keep this reply' });
+  const changed = { ...topic, visibility: 'public', message_deletion_revision: 1 };
+  overrides.topics = () => page([changed]);
+  overrides.topic_discussion = () => discussionPage({ root, items: [focus], topic: changed });
+  await desktop.refresh();
+  const current = desktop.get().topics[0];
+  assert.equal(desktop.get().topicViews[topicId], undefined);
+  await desktop.publishTopic(current, thread, promptId);
+  assert.ok(!calls.some(request => request.op === 'publish_topic'));
+  assert.equal(await desktop.loadDiscussion(current, thread), true);
+  await desktop.publishTopic(current, thread, promptId);
+  assert.ok(!calls.some(request => request.op === 'publish_topic'));
+  assert.equal(desktop.get().topicDrafts[topicId][promptId].error, 'topicScopeChanged');
+
+  desktop.confirmTopicAudience(current, thread, promptId);
+  await desktop.publishTopic(current, thread, promptId);
+  const write = calls.find(request => request.op === 'publish_topic');
+  assert.ok(write);
+  assert.deepEqual(write, { op: 'publish_topic', id: topicId, text: 'Keep this reply', visibility: 'public', root_id: root.message_id, reply_to: promptId, revision, key: write.key });
+});
+
+test('an Inbox reply acknowledgement preserves another source opening in the same Topic', async () => {
+  const secondId = `msg_${'b'.repeat(32)}`;
+  const sending = deferred();
+  const opening = deferred();
+  const { desktop, calls } = fixture({
+    topic_discussion: request => request.op === 'topic_discussion' && request.view === 'thread' && request.message_id === secondId
+      ? opening.promise : discussionPage({ root: prompt(topicConversation), items: [] }),
+    publish_topic: () => sending.promise,
+  });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.openInboxSource({ topic: topicId, id: promptId });
+  desktop.editTopicDraft(room, promptId, { text: 'First reply' });
+  const reply = desktop.publishTopic(room, inboxThread(), promptId);
+  const next = desktop.openInboxSource({ topic: topicId, id: secondId });
+  assert.equal(desktop.get().topicViews[topicId][secondId].loading, true);
+  sending.resolve({ ...sent(topicConversation, 'First reply'), is_quote: true, reply_to: promptId });
+  await reply;
+  assert.equal(calls.find(request => request.op === 'publish_topic')?.reply_to, promptId);
+  assert.equal(desktop.get().inboxSource?.id, secondId);
+  opening.resolve(discussionPage({ items: [], root: { ...prompt(topicConversation), message_id: secondId, sequence: 3 } }));
+  await next;
+  assert.equal(desktop.get().inboxSource?.state, 'ready');
+  assert.equal(desktop.get().topicViews[topicId][secondId].page?.root?.id, secondId);
+});
+
+async function openPeer(desktop: Desktop) {
+  await desktop.refresh();
+  const room = desktop.get().dms.find(row => row.id === peerDM);
+  assert.ok(room);
+  desktop.select('dm', peerDM);
+  assert.equal(await desktop.loadHistory(room), true);
+  return room;
+}
+
+test('returning to the room list keeps the draft and verified timeline without making a request', async () => {
+  const { desktop, calls } = fixture();
+  const room = await openPeer(desktop);
+  desktop.editDraft(room, { text: 'Keep this draft' });
+  const history = desktop.get().histories[room.id];
+  const count = calls.length;
+
+  desktop.select('dm');
+  assert.equal(desktop.get().page, 'dms');
+  assert.equal(desktop.get().selected.dm, undefined);
+  assert.equal(desktop.get().drafts[room.id].text, 'Keep this draft');
+  assert.equal(desktop.get().histories[room.id], history);
+  assert.equal(calls.length, count);
+});
+
+test('checking topic posting does not confirm a cached or incomplete result', async () => {
+  const { desktop, calls, overrides } = fixture({ topics: () => page([{ ...topic, state: 'closed' }]) });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  assert.equal(room.canSend, false);
+
+  overrides.topics = () => { throw offline; };
+  assert.equal(await desktop.checkTopicPosting(room), false);
+  assert.equal(desktop.get().topics[0], room);
+  overrides.topics = () => ({ items: [], has_more: true });
+  assert.equal(await desktop.checkTopicPosting(room), false);
+  assert.equal(desktop.get().topics[0], room);
+  overrides.topics = () => page([{ ...topic, state: 'closed' }]);
+  assert.equal(await desktop.checkTopicPosting(room), true);
+  assert.equal(desktop.get().topics[0].canSend, false);
+  overrides.topics = () => page([topic]);
+  assert.equal(await desktop.checkTopicPosting(room), true);
+  assert.equal(desktop.get().topics[0].canSend, true);
+  assert.deepEqual(calls.at(-1), { op: 'topics', revision, snapshot: false });
+});
+
+test('an unconfirmed Agent removal cannot replay before a verified live roster check', async () => {
+  const { desktop, calls, overrides } = fixture({ remove_agent: () => { throw offline; } });
+  await desktop.refresh();
+  const removal = { op: 'remove_agent', id: agentId } as const;
+  assert.equal(await desktop.deviceAction(removal), 'actionUnavailable');
+  assert.equal(desktop.get().unconfirmedRemovals.has(agentId), true);
+  desktop.navigate('home');
+  desktop.selectDevice(agentId);
+  await desktop.refresh();
+  assert.equal(await desktop.deviceAction(removal), 'actionUnavailable');
+  assert.equal(calls.filter(request => request.op === removal.op).length, 1);
+
+  overrides.devices = () => ({ items: [], has_more: true });
+  assert.equal(await desktop.checkDeviceRemoval(agentId), 'unconfirmed');
+  assert.equal(desktop.get().selected.device, agentId);
+  overrides.devices = () => page([device]);
+  assert.equal(await desktop.checkDeviceRemoval(agentId), desktop.get().devices[0]);
+  assert.equal(desktop.get().unconfirmedRemovals.has(agentId), false);
+  assert.ok(calls.some(request => request.op === 'devices' && request.snapshot === false));
+  assert.equal(calls.filter(request => request.op === removal.op).length, 1);
+});
+
+test('local workspace renders before sync and cache miss falls back online', async () => {
+  const syncStarted = deferred<void>();
+  const sync = deferred();
+  const { desktop, calls } = fixture({
+    account: request => {
+      if ('snapshot' in request && request.snapshot) throw { status: 404, code: 'cache_miss' };
+      return account;
+    },
+    sync: () => { syncStarted.resolve(); return sync.promise; },
+  });
+  const loading = desktop.refresh();
+  await syncStarted.promise;
+  assert.equal(desktop.get().phase, 'workspace');
+  assert.equal(desktop.get().version, '0.1.76');
+  assert.equal(desktop.get().account?.id, humanId);
+  assert.equal(desktop.get().topics[0]?.id, topicId);
+  assert.equal(desktop.get().unread, 1);
+  const visible = desktop.get().dms;
+  desktop.navigate('dms');
+  assert.strictEqual(desktop.get().dms, visible);
+  assert.deepEqual(calls.filter(request => request.op === 'account'), [
+    { op: 'account', revision, snapshot: true }, { op: 'account', revision, snapshot: false },
+  ]);
+  sync.reject(offline);
+  await loading;
+  assert.equal(desktop.get().dms[0]?.id, peerDM);
+});
+
+test('scoped revoke clears an explicit Agent DM with sync offline, and fences late snapshots and writes', async () => {
+  const { desktop, calls, overrides } = fixture();
+  const room = await openPeer(desktop);
+  await desktop.refreshPreparations(room);
+  assert.deepEqual(activePreparations(room, desktop.get().histories[peerDM].rows, desktop.get().preparations, [], Date.now())
+    .map(item => item.agent), [agentId]);
+  desktop.editDraft(room, { text: 'A draft in the revoked room' });
+  const lateSend = deferred();
+  overrides.send = () => lateSend.promise;
+  const sending = desktop.send(room);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'sending');
+
+  const lateHistory = deferred();
+  overrides.history = request => {
+    assert.equal(request.op, 'history');
+    assert.equal(request.snapshot, true);
+    return lateHistory.promise;
+  };
+  desktop.navigate('home');
+  desktop.select('dm', peerDM);
+  assert.equal(calls.at(-1)?.op, 'history');
+  const catalogStarted = deferred<void>();
+  const lateCatalog = deferred();
+  overrides.dms = request => {
+    assert.ok('snapshot' in request && request.snapshot);
+    catalogStarted.resolve();
+    return lateCatalog.promise;
+  };
+  overrides.sync = () => { throw offline; };
+  const refreshing = desktop.refresh();
+  await catalogStarted.promise;
+
+  const latePreparation = deferred();
+  overrides.preparations = () => latePreparation.promise;
+  const stalePoll = desktop.refreshPreparations(room);
+  overrides.preparations = request => {
+    assert.deepEqual(request, { op: 'preparations', id: peerDM, revision, snapshot: false });
+    throw denied;
+  };
+  await desktop.refreshPreparations(room);
+  assert.deepEqual(desktop.get().dms.map(item => item.id), [humanDM]);
+  assert.equal(desktop.get().denied.has(peerDM), true);
+  assert.equal(desktop.get().histories[peerDM], undefined);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  assert.deepEqual(desktop.get().preparations, []);
+  assert.equal(await desktop.loadHistory(room), false);
+  desktop.editDraft(room, { text: 'Should not be accepted' });
+  await desktop.send(room);
+  assert.equal(calls.filter(request => request.op === 'send').length, 1);
+
+  lateSend.resolve(sent(peerDM, 'A draft in the revoked room'));
+  lateHistory.resolve(page([prompt(peerDM)]));
+  lateCatalog.resolve(page([exactDM, otherDM]));
+  latePreparation.resolve(preparation());
+  await Promise.all([sending, refreshing, stalePoll]);
+  await desktop.refresh();
+  assert.equal(desktop.get().dms.some(item => item.id === peerDM), false);
+  assert.equal(desktop.get().histories[peerDM], undefined);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  assert.deepEqual(desktop.get().preparations, []);
+
+  overrides.dms = request => 'snapshot' in request && request.snapshot ? page([exactDM, otherDM])
+    : page([{ ...exactDM, membership_since: nextGrant }, otherDM]);
+  await desktop.refresh(true);
+  assert.equal(desktop.get().denied.has(peerDM), false);
+  assert.equal(desktop.get().dms.find(item => item.id === peerDM)?.membershipSince, nextGrant);
+  await desktop.refresh();
+  assert.equal(desktop.get().dms.find(item => item.id === peerDM)?.membershipSince, nextGrant);
+  desktop.editDraft(room, { text: 'A previous-grant action' });
+  await desktop.send(room);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  assert.equal(calls.filter(request => request.op === 'send').length, 1);
+});
+
+test('a confirmed denial survives offline relaunch without blocking another session or a verified regrant', async () => {
+  const { desktop, calls, overrides, relaunch, storage } = fixture();
+  const room = await openPeer(desktop);
+  overrides.preparations = () => { throw denied; };
+  await desktop.refreshPreparations(room);
+
+  overrides.sync = () => { throw offline; };
+  overrides.dms = request => {
+    if ('snapshot' in request && !request.snapshot) throw offline;
+    return page([exactDM, otherDM]);
+  };
+  const restarted = relaunch();
+  await restarted.refresh();
+  assert.deepEqual(restarted.get().dms.map(row => row.id), [humanDM]);
+  const recordedCalls = calls.length;
+  restarted.select('dm', peerDM);
+  assert.equal(await restarted.loadHistory(room), false);
+  assert.equal(calls.length, recordedCalls);
+  await restarted.refresh(true);
+  assert.equal(restarted.get().denied.has(peerDM), true);
+
+  storage.setItem('sairn.denied-rooms.different-session', '[]');
+  overrides.session = () => ({ revision: 'different-session', version: '0.1.76' });
+  const another = relaunch();
+  await another.refresh();
+  assert.equal(another.get().dms[0]?.id, peerDM);
+  delete overrides.session;
+
+  overrides.dms = () => page([{ ...exactDM, membership_since: nextGrant }, otherDM]);
+  await restarted.refresh(true);
+  assert.equal(restarted.get().dms[0]?.membershipSince, nextGrant);
+  const regranted = relaunch();
+  await regranted.refresh();
+  assert.equal(regranted.get().dms[0]?.membershipSince, nextGrant);
+
+  regranted.select('dm', peerDM);
+  await regranted.refreshPreparations(regranted.get().dms[0]);
+  assert.equal(regranted.get().denied.has(peerDM), true);
+  overrides.start_dm = () => ({ ...exactDM, membership_since: nextGrant });
+  assert.equal(await regranted.openAgentDM(agentId), true);
+  const restartedAfterOpen = relaunch();
+  await restartedAfterOpen.refresh();
+  assert.equal(restartedAfterOpen.get().dms[0]?.id, peerDM);
+});
+
+test('a failed denial write prevents offline relaunch from trusting the stale projection', async () => {
+  const { desktop, calls, overrides, relaunch, storage } = fixture();
+  const room = await openPeer(desktop);
+  const write = storage.setItem;
+  storage.setItem = () => { throw new DOMException('Synthetic quota exhaustion', 'QuotaExceededError'); };
+  overrides.preparations = () => { throw denied; };
+  await desktop.refreshPreparations(room);
+  assert.equal(desktop.get().histories[peerDM], undefined);
+  storage.setItem = write;
+
+  overrides.sync = () => { throw offline; };
+  overrides.dms = request => {
+    if ('snapshot' in request && !request.snapshot) throw offline;
+    return page([exactDM, otherDM]);
+  };
+  const restarted = relaunch();
+  const before = calls.length;
+  await restarted.refresh();
+  assert.ok(calls.slice(before).some(request => request.op === 'dms' && 'snapshot' in request && !request.snapshot));
+  assert.deepEqual(restarted.get().dms, []);
+  assert.equal(await restarted.loadHistory(room), false);
+
+  overrides.sync = () => ({ synced_at: new Date().toISOString() });
+  overrides.dms = () => page([otherDM]);
+  await restarted.refresh();
+  assert.deepEqual(restarted.get().dms.map(row => row.id), [humanDM]);
+  overrides.sync = () => { throw offline; };
+  overrides.dms = request => {
+    if ('snapshot' in request && !request.snapshot) throw offline;
+    return page([otherDM]);
+  };
+  const rebuilt = relaunch();
+  await rebuilt.refresh();
+  assert.deepEqual(rebuilt.get().dms.map(row => row.id), [humanDM]);
+});
+
+test('a Daemon snapshot tombstone evicts one conversation even when the catalog is stale', async () => {
+  const { desktop, overrides, relaunch } = fixture();
+  const selected = await openPeer(desktop);
+  desktop.editDraft(selected, { text: 'This draft belonged to the revoked grant' });
+  overrides.sync = () => { throw offline; };
+  overrides.history = () => { throw { status: 403, code: 'insufficient_scope' }; };
+  assert.equal(await desktop.loadHistory(selected), false);
+  assert.deepEqual(desktop.get().dms.map(row => row.id), [humanDM]);
+  assert.equal(desktop.get().histories[peerDM], undefined);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  const next = relaunch();
+  await next.refresh();
+  assert.deepEqual(next.get().dms.map(row => row.id), [humanDM]);
+});
+
+test('unconfirmed revocations clear the workspace and fence pending protected results', async () => {
+  const { desktop, overrides } = fixture();
+  const selected = await openPeer(desktop);
+  desktop.editDraft(selected, { text: 'Protected' });
+  const delayed = deferred();
+  overrides.preparations = () => delayed.promise;
+  const pending = desktop.refreshPreparations(selected);
+  overrides.sync = () => { throw offline; };
+  overrides.account = () => { throw { status: 503, code: 'revocation_unconfirmed' }; };
+  await desktop.refresh();
+  delayed.resolve(preparation());
+  await pending;
+  assert.equal(desktop.get().notice, 'accessUnconfirmed');
+  assert.equal(desktop.get().account, undefined);
+  assert.equal(desktop.get().unread, null);
+  assert.deepEqual(desktop.get().histories, {});
+  assert.deepEqual(desktop.get().drafts, {});
+  assert.deepEqual(desktop.get().dms, []);
+  assert.deepEqual(desktop.get().preparations, []);
+
+  overrides.account = () => account;
+  await desktop.refresh();
+  assert.equal(desktop.get().dms.length, 2);
+  assert.deepEqual(desktop.get().drafts, {});
+});
+
+test('the committed shell acknowledges its document and pinned session without refreshing', async () => {
+  const { desktop, calls, overrides } = fixture();
+  const boot = desktop.get();
+  desktop.shellReady(boot, '1');
+  assert.deepEqual(calls, [{ op: 'shell_ready', document: '1', revision: null }]);
+  await desktop.refresh();
+  desktop.shellReady(boot, '1');
+  desktop.shellReady(desktop.get(), '1');
+  desktop.shellReady(desktop.get(), '1');
+
+  const pending = deferred();
+  overrides.logout = () => pending.promise;
+  const signingOut = desktop.logout();
+  desktop.shellReady(desktop.get(), '2');
+  pending.resolve(null);
+  await signingOut;
+  desktop.shellReady(desktop.get(), '2');
+
+  assert.deepEqual(calls.filter(request => request.op === 'shell_ready'), [
+    { op: 'shell_ready', document: '1', revision: null },
+    { op: 'shell_ready', document: '1', revision },
+    { op: 'shell_ready', document: '2', revision },
+    { op: 'shell_ready', document: '2', revision: null },
+  ]);
+});
+
+test('sign-out immediately hides protected content and retries only the pinned session', async () => {
+  const { desktop, calls, overrides } = fixture();
+  const selected = await openPeer(desktop);
+  desktop.editDraft(selected, { text: 'Protected' });
+  const delayed = deferred();
+  overrides.history = () => delayed.promise;
+  const pending = desktop.loadHistory(selected, 'check');
+  overrides.logout = () => { throw offline; };
+  const attempt = desktop.logout();
+  assert.equal(desktop.get().phase, 'signout');
+  assert.deepEqual(desktop.get().dms, []);
+  assert.deepEqual(desktop.get().drafts, {});
+  await attempt;
+  delayed.resolve(page([prompt(peerDM)]));
+  await pending;
+  await desktop.refresh();
+  assert.equal(desktop.get().notice, 'logoutUnconfirmed');
+  assert.deepEqual(desktop.get().histories, {});
+
+  overrides.logout = () => null;
+  await desktop.logout();
+  assert.deepEqual(calls.filter(request => request.op === 'logout'), [{ op: 'logout', revision }, { op: 'logout', revision }]);
+  await desktop.refresh();
+  assert.equal(desktop.get().phase, 'guest');
+});
+
+test('a changed CLI session wins over an older failed sign-out', async () => {
+  const { desktop, calls, overrides } = fixture();
+  await openPeer(desktop);
+  const pending = deferred();
+  overrides.logout = () => pending.promise;
+  const signingOut = desktop.logout();
+  overrides.session = () => ({ revision: 'new-cli-session', version: '0.1.77' });
+  await desktop.refresh();
+  pending.reject(offline);
+  await signingOut;
+  assert.equal(desktop.get().phase, 'workspace');
+  assert.ok(calls.some(request => request.op === 'account' && request.revision === 'new-cli-session'));
+  assert.deepEqual(calls.filter(request => request.op === 'logout'), [{ op: 'logout', revision }]);
+});
+
+test('a reloaded WebView remains locked until the native sign-out pin clears', async () => {
+  const { desktop, calls, overrides } = fixture();
+  overrides.session = () => ({ revision, version: '0.1.77', signing_out: true });
+  await desktop.refresh();
+  assert.equal(desktop.get().phase, 'signout');
+  assert.equal(desktop.get().loginBusy, false);
+  assert.deepEqual(calls.map(request => request.op), ['session']);
+  desktop.shellReady(desktop.get(), '3');
+  assert.deepEqual(calls.at(-1), { op: 'shell_ready', document: '3', revision });
+  overrides.logout = () => { throw offline; };
+  await desktop.logout();
+  assert.equal(desktop.get().phase, 'signout');
+  assert.equal(calls.some(request => request.op === 'account'), false);
+  overrides.session = () => ({ revision: 'new-cli-session', version: '0.1.77' });
+  await desktop.refresh();
+  assert.ok(calls.some(request => request.op === 'account' && request.revision === 'new-cli-session'));
+});
+
+test('late preparations cannot mark another room, evict a new grant, or survive logout', async () => {
+  const { desktop, overrides } = fixture();
+  const oldRoom = await openPeer(desktop);
+  const delayed = deferred();
+  overrides.preparations = () => delayed.promise;
+  const oldPoll = desktop.refreshPreparations(oldRoom);
+  desktop.select('dm', humanDM);
+  delayed.resolve(preparation());
+  await oldPoll;
+  assert.deepEqual(desktop.get().preparations, []);
+
+  desktop.select('dm', peerDM);
+  const delayedDenial = deferred();
+  overrides.preparations = () => delayedDenial.promise;
+  const deniedOldPoll = desktop.refreshPreparations(oldRoom);
+  overrides.dms = () => page([{ ...exactDM, membership_since: nextGrant }, otherDM]);
+  await desktop.refresh();
+  delayedDenial.reject(denied);
+  await deniedOldPoll;
+  const currentRoom = desktop.get().dms.find(item => item.id === peerDM);
+  assert.equal(currentRoom?.membershipSince, nextGrant);
+  assert.equal(desktop.get().denied.has(peerDM), false);
+  assert.ok(currentRoom);
+
+  const oldSession = deferred();
+  overrides.preparations = () => oldSession.promise;
+  const oldSessionPoll = desktop.refreshPreparations(currentRoom);
+  await desktop.logout();
+  oldSession.resolve(preparation());
+  await oldSessionPoll;
+  assert.equal(desktop.get().phase, 'guest');
+  assert.deepEqual(desktop.get().dms, []);
+  assert.deepEqual(desktop.get().histories, {});
+  assert.deepEqual(desktop.get().preparations, []);
+});
+
+test('unsupported preparations route keeps topic history and posting, typed 404 removes the route', async () => {
+  const { desktop, overrides } = fixture();
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.select('topic', room.id);
+  assert.equal(await desktop.loadHistory(room), true);
+  desktop.editDraft(room, { text: 'Retain on feature fallback' });
+
+  for (const code of ['route_not_found', 'request_failed']) {
+    overrides.preparations = () => { throw { status: 404, code }; };
+    await desktop.refreshPreparations(room);
+    assert.equal(desktop.get().topics[0]?.canSend, true);
+    assert.equal(desktop.get().histories[topicId]?.rows[0].id, promptId);
+    assert.equal(desktop.get().drafts[topicId]?.text, 'Retain on feature fallback');
+  }
+  overrides.preparations = () => { throw denied; };
+  await desktop.refreshPreparations(room);
+  assert.deepEqual(desktop.get().topics, []);
+  assert.equal(desktop.get().denied.has(topicId), true);
+});
+
+test('lost send keeps draft through failed and successful checks without replaying', async () => {
+  const text = 'The server recorded this before the response was lost.';
+  const { desktop, overrides, calls } = fixture();
+  const room = await openPeer(desktop);
+  let receipt = false;
+  overrides.send = request => {
+    assert.deepEqual(request, { op: 'send', kind: 'dm', id: peerDM, text, revision });
+    receipt = true;
+    throw { status: 503, code: 'request_unconfirmed' };
+  };
+  desktop.editDraft(room, { text });
+  await desktop.send(room);
+  assert.equal(receipt, true);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'uncertain');
+  await desktop.send(room);
+  desktop.confirmResend(room, true);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'uncertain');
+
+  overrides.history = request => {
+    assert.ok('snapshot' in request && request.snapshot === false);
+    throw offline;
+  };
+  await desktop.checkDraft(room);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'checkFailed');
+  await desktop.send(room, true);
+  overrides.history = () => page([prompt(peerDM), sent(peerDM, text)]);
+  await desktop.checkDraft(room);
+  assert.equal(desktop.get().drafts[peerDM].text, text);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'checked');
+  assert.equal(desktop.get().histories[peerDM].rows.at(-1)?.id, sentId);
+
+  desktop.confirmResend(room, true);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'confirm');
+  desktop.confirmResend(room, false);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'checked');
+  desktop.discardDraft(room);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  assert.equal(calls.filter(request => request.op === 'send').length, 1);
+});
+
+test('a conversation that becomes read-only still lets the user cancel resend', async () => {
+  const { desktop, overrides, calls } = fixture({ send: () => { throw offline; } });
+  const room = await openPeer(desktop);
+  const text = 'Keep this draft while read-only.';
+  desktop.editDraft(room, { text });
+  await desktop.send(room);
+  await desktop.checkDraft(room);
+  desktop.confirmResend(room, true);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'confirm');
+
+  overrides.dms = () => page([{ ...exactDM, can_send: false }, otherDM]);
+  await desktop.refresh(true);
+  assert.equal(desktop.get().dms.find(row => row.id === peerDM)?.canSend, false);
+  await desktop.send(room, true);
+  desktop.confirmResend(room, false);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'checked');
+  assert.equal(desktop.get().drafts[peerDM].text, text);
+  desktop.confirmResend(room, true);
+  assert.equal(desktop.get().drafts[peerDM].phase, 'checked');
+  assert.equal(calls.filter(request => request.op === 'send').length, 1);
+});
+
+test('topic posting sends the chosen mention and reply, and a known refusal keeps the draft', async () => {
+  const { desktop, overrides } = fixture();
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.select('topic', room.id);
+  assert.equal(await desktop.loadHistory(room), true);
+  overrides.mentions = request => {
+    assert.deepEqual(request, { op: 'mentions', id: topicId, query: 'age', revision });
+    return page([{ type: 'agent', id: agentId, name: 'Agent peer', online_status: 'online' }]);
+  };
+  const [candidate] = await desktop.findMentions(room, 'age');
+  assert.equal(candidate.id, agentId);
+  desktop.editDraft(room, { text: '@Agent peer Please review.', reply: promptId, mention: candidate });
+  overrides.send = request => {
+    assert.deepEqual(request, { op: 'send', kind: 'topic', id: topicId, text: '@Agent peer Please review.',
+      reply_to: promptId, mention: agentId, revision });
+    throw { status: 409, code: 'topic_not_open' };
+  };
+  await desktop.send(room);
+  assert.equal(desktop.get().drafts[topicId].phase, 'blocked');
+  assert.equal(desktop.get().drafts[topicId].text, '@Agent peer Please review.');
+});
+
+test('opening, paging and reading one original post never mark the whole topic read', async () => {
+  const olderId = `msg_${'a'.repeat(32)}`;
+  const root = { ...prompt(topicConversation), message_id: olderId };
+  const reply = { ...sent(topicConversation, 'Earlier question'), reply_to: olderId, is_quote: true, sequence: 8 };
+  const { desktop, calls, overrides } = fixture();
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.select('topic', room.id);
+  assert.equal(calls.some(request => request.op === 'history' || request.op === 'read'), false);
+  const pending = deferred();
+  overrides.topic_discussion = () => pending.promise;
+  const opening = desktop.loadDiscussion(room, topicPosts);
+  assert.equal(desktop.get().topicViews[room.id].posts.page, undefined);
+  assert.equal(desktop.get().topicViews[room.id].posts.loading, true);
+  pending.resolve(discussionPage({ items: [{ ...prompt(topicConversation), sequence: 9 }], previous_cursor: 'older' }));
+  assert.equal(await opening, true);
+  overrides.topic_discussion = request => {
+    assert.equal('before' in request && request.before, 'older');
+    return discussionPage({ items: [root] });
+  };
+  assert.equal(await desktop.loadDiscussion(room, topicPosts, 'before'), true);
+  assert.deepEqual(desktop.get().topicViews[room.id].posts.page?.rows.map(row => row.id), [promptId, olderId]);
+  overrides.topic_discussion = () => discussionPage({ root, items: [reply], head_sequence: 11 });
+  assert.equal(await desktop.loadDiscussion(room, { view: 'thread', message_id: reply.message_id }), true);
+  assert.equal(calls.some(request => request.op === 'read'), false);
+  overrides.read = request => { assert.deepEqual(request, { op: 'read', revision, id: topicConversation, sequence: 9 }); return null; };
+  assert.equal(await desktop.markTopicRead(room, 9), true);
+  assert.equal(desktop.get().topics[0].readThrough, 9);
+  assert.equal(desktop.get().topics[0].unread, 2);
+});
+
+test('a confirmed post only advances the shown topic head when adjacent', async () => {
+  for (const { sequence, shownHead, updated } of [
+    { sequence: 10, shownHead: 10, updated: false },
+    { sequence: 11, shownHead: 9, updated: true },
+  ]) {
+    const { desktop, calls, overrides } = fixture({ topic_discussion: () => discussionPage() });
+    await desktop.refresh();
+    const room = desktop.get().topics[0];
+    assert.equal(await desktop.loadDiscussion(room, topicPosts), true);
+    overrides.topic_discussion = () => discussionPage({ head_sequence: sequence - 1 });
+    assert.equal(await desktop.loadDiscussion(room, topicPosts, 'background'), true);
+
+    const text = 'Released the preview.';
+    const published = { ...sent(topicConversation, text), sequence };
+    desktop.editTopicDraft(room, 'post', { text });
+    overrides.publish_topic = () => published;
+    assert.equal((await desktop.publishTopic(room, topicPosts, 'post'))?.id, sentId);
+    const afterSend = desktop.get().topicViews[room.id].posts;
+    assert.equal(afterSend.page?.head, shownHead);
+    assert.equal(afterSend.fresh?.head, sequence - 1);
+    assert.equal(await desktop.markTopicRead(room, sequence), false);
+    assert.equal(calls.some(request => request.op === 'read'), false);
+
+    overrides.topic_discussion = () => discussionPage({ head_sequence: sequence, items: [published, prompt(topicConversation)] });
+    assert.equal(await desktop.loadDiscussion(room, topicPosts, 'background'), true);
+    const slot = desktop.get().topicViews[room.id].posts;
+    assert.equal(slot.updated, updated);
+    assert.equal(slot.page?.head, shownHead);
+    assert.deepEqual(slot.page?.rows.map(row => row.id), [sentId, promptId]);
+  }
+});
+
+test('unconfirmed publishing checks the exact receipt, then retries only the original write', async () => {
+  const { desktop, calls, overrides } = fixture({ topic_discussion: () => discussionPage() });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.loadDiscussion(room, topicPosts);
+  desktop.editTopicDraft(room, 'post', { text: '  Released the preview. @anyone  ' });
+  overrides.publish_topic = () => { throw { status: 502, code: 'request_unconfirmed' }; };
+  assert.equal(await desktop.publishTopic(room, topicPosts, 'post'), undefined);
+  const original = calls.at(-1);
+  assert.ok(original?.op === 'publish_topic');
+  assert.match(original.key, /^[a-f0-9]{32}$/);
+  assert.equal(original.mention, undefined);
+  assert.equal(original.visibility, 'private');
+  desktop.editTopicDraft(room, 'post', { text: 'Not the same attempt' });
+  await desktop.publishTopic(room, topicPosts, 'post');
+  assert.equal(desktop.get().topicDrafts[room.id].post.text, '  Released the preview. @anyone  ');
+  assert.equal(calls.filter(call => call.op === 'publish_topic').length, 1);
+  overrides.topic_discussion = request => {
+    assert.deepEqual(request, { op: 'topic_discussion', id: room.id, revision, view: 'receipt', key: original.key });
+    return discussionPage({ items: [] });
+  };
+  await desktop.publishTopic(room, topicPosts, 'post', true);
+  assert.equal(desktop.get().topicDrafts[room.id].post.phase, 'checked');
+  overrides.publish_topic = request => { assert.deepEqual(request, original); return sent(topicConversation, original.text); };
+  assert.equal((await desktop.publishTopic(room, topicPosts, 'post'))?.id, sentId);
+  assert.equal(desktop.get().topicDrafts[room.id].post, undefined);
+});
+
+test('a failed target lookup is not a topic denial; member loss fences late results and clears every draft', async () => {
+  const { desktop, overrides } = fixture({ topic_discussion: () => discussionPage() });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.loadDiscussion(room, topicPosts);
+  desktop.editTopicDraft(room, 'post', { text: 'Keep while a member' });
+  desktop.editTopicDraft(room, promptId, { text: 'A separate reply' });
+  const replyTarget = { view: 'thread', message_id: promptId } as const;
+  overrides.topic_discussion = () => { throw { status: 404, code: 'topic_message_unavailable' }; };
+  assert.equal(await desktop.loadDiscussion(room, replyTarget), false);
+  assert.equal(desktop.get().topicViews[room.id][promptId].error, 'topicContentUnavailable');
+  assert.equal(desktop.get().topics[0].id, room.id);
+  const late = deferred();
+  overrides.topic_discussion = request => {
+    if ('view' in request && request.view === 'posts') return late.promise;
+    throw { status: 403, code: 'forbidden' };
+  };
+  const loading = desktop.loadDiscussion(room, topicPosts, 'background');
+  assert.equal(await desktop.loadDiscussion(room, replyTarget), false);
+  late.resolve(discussionPage());
+  assert.equal(await loading, false);
+  assert.equal(desktop.get().topicViews[room.id], undefined);
+  assert.equal(desktop.get().topicDrafts[room.id], undefined);
+  assert.equal(desktop.get().denied.has(room.id), true);
+});
+
+test('a private draft never adopts a public audience from a background refresh', async () => {
+  const { desktop, calls, overrides } = fixture({ topic_discussion: () => discussionPage() });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.loadDiscussion(room, topicPosts);
+  desktop.editTopicDraft(room, 'post', { text: 'Private by intent' });
+  overrides.topic_discussion = () => discussionPage({ topic: { ...topic, visibility: 'public' } });
+  await desktop.loadDiscussion(room, topicPosts, 'background');
+  const wider = desktop.get().topicViews[room.id].posts.fresh!.room;
+  assert.equal(wider.visibility, 'public');
+  await desktop.publishTopic(wider, topicPosts, 'post');
+  assert.equal(calls.some(request => request.op === 'publish_topic'), false);
+  assert.equal(desktop.get().topicDrafts[room.id].post.visibility, 'private');
+  assert.equal(desktop.get().topicDrafts[room.id].post.error, 'topicScopeChanged');
+  desktop.confirmTopicAudience(wider, topicPosts, 'post');
+  overrides.publish_topic = request => {
+    assert.ok(request.op === 'publish_topic');
+    assert.equal(request.visibility, 'public');
+    assert.equal(request.text, 'Private by intent');
+    return sent(topicConversation, request.text);
+  };
+  assert.equal((await desktop.publishTopic(wider, topicPosts, 'post'))?.id, sentId);
+  assert.equal(desktop.get().topicViews[room.id].posts.page?.rows[0].id, sentId);
+});
+
+test('a deletion refresh cannot mask a concurrent confirmed topic revocation', async () => {
+  const { desktop, overrides } = fixture({ topic_discussion: () => discussionPage() });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  await desktop.loadDiscussion(room, topicPosts);
+  desktop.editTopicDraft(room, 'post', { text: 'Do not restore' });
+  const delayed = deferred();
+  overrides.topic_discussion = request => 'view' in request && request.view === 'posts' ? delayed.promise :
+    discussionPage({ topic: { ...topic, message_deletion_revision: 1 }, items: [] });
+  const rechecking = desktop.loadDiscussion(room, topicPosts, 'background');
+  assert.equal(await desktop.loadDiscussion(room, { view: 'unread' }), true);
+  assert.equal(desktop.get().topics[0].revision, 1);
+  delayed.reject({ status: 403, code: 'forbidden' });
+  assert.equal(await rechecking, false);
+  assert.equal(desktop.get().topics.length, 0);
+  assert.equal(desktop.get().topicViews[room.id], undefined);
+  assert.equal(desktop.get().topicDrafts[room.id], undefined);
+  assert.equal(desktop.get().denied.has(room.id), true);
+});
+
+test('device settings use camelCase in both values and expected, and stale expected refreshes without rewriting', async () => {
+  const original: Settings = { name: 'Agent peer', introduction: 'Here to help.', newMessages: 'topic-policy',
+    replyPolicy: 'automatic', lazyLoading: false, contextMessages: 12 };
+  const update: Settings = { name: 'Edited agent', introduction: 'An updated description.', newMessages: 'direct-only',
+    replyPolicy: 'disabled', lazyLoading: true, contextMessages: 25 };
+  const external = { ...update, name: 'Concurrent edit', contextMessages: 40 };
+  let saved = original;
+  const { desktop, calls } = fixture({
+    settings: () => ({ [agentId]: saved }),
+    save_settings: request => {
+      assert.equal(request.op, 'save_settings');
+      assert.equal(request.revision, revision);
+      const fields = ['contextMessages', 'introduction', 'lazyLoading', 'name', 'newMessages', 'replyPolicy'];
+      assert.deepEqual(Object.keys(request.settings).sort(), fields);
+      assert.deepEqual(Object.keys(request.expected).sort(), fields);
+      if (JSON.stringify(request.expected) !== JSON.stringify(saved)) throw { status: 409, code: 'settings_changed' };
+      saved = request.settings;
+      return saved;
+    },
+  });
+  await desktop.refresh();
+  assert.deepEqual(desktop.get().settings?.items[agentId], original);
+  assert.equal(await desktop.deviceAction({ op: 'save_settings', id: agentId, settings: update, expected: original }), '');
+  assert.deepEqual(desktop.get().settings?.items[agentId], update);
+  saved = external;
+  const staleEdit = { ...update, introduction: 'A proposed edit.' };
+  assert.equal(await desktop.deviceAction({ op: 'save_settings', id: agentId, settings: staleEdit, expected: update }), 'settingsChanged');
+  assert.deepEqual(desktop.get().settings?.items[agentId], external);
+  assert.deepEqual(calls.filter(request => request.op === 'save_settings'), [
+    { op: 'save_settings', id: agentId, revision, settings: update, expected: original },
+    { op: 'save_settings', id: agentId, revision, settings: staleEdit, expected: update },
+  ]);
+});
+
+test('queued login poll after cancellation does not report expiry or call the bridge', async () => {
+  const calls: Request[] = [];
+  const desktop = new Desktop(async request => {
+    calls.push(request);
+    if (request.op === 'session') return { revision: null, version: '0.1.76' };
+    if (request.op === 'begin_login') return { code: 'SAFE-TEST', interval: 2, expires_in: 60 };
+    if (request.op === 'cancel_login') return null;
+    throw new Error(`Unexpected operation ${request.op}`);
+  });
+  await desktop.refresh();
+  await desktop.beginLogin();
+  assert.equal(desktop.get().challenge?.code, 'SAFE-TEST');
+  await desktop.cancelLogin();
+  await desktop.pollLogin();
+  assert.equal(desktop.get().challenge, undefined);
+  assert.equal(desktop.get().loginNotice, undefined);
+  assert.deepEqual(calls.map(request => request.op), ['session', 'begin_login', 'cancel_login']);
+});
+
+test('Cancel that loses to login publication immediately reflects the committed session', async () => {
+  const { desktop, overrides } = fixture();
+  overrides.session = () => ({ revision: null, version: '0.1.77' });
+  overrides.begin_login = () => ({ code: 'SAFE-TEST', interval: 2, expires_in: 60 });
+  await desktop.refresh();
+  await desktop.beginLogin();
+  overrides.cancel_login = () => {
+    overrides.session = () => ({ revision, version: '0.1.77' });
+    throw { status: 409, code: 'session_changed' };
+  };
+  await desktop.cancelLogin();
+  assert.equal(desktop.get().phase, 'workspace');
+  assert.equal(desktop.get().account?.name, 'A human');
+});
+
+test('successfully reopening the approval page clears an earlier error without replacing the code', async () => {
+  const { desktop, overrides } = fixture();
+  overrides.session = () => ({ revision: null, version: '0.1.78' });
+  overrides.begin_login = () => ({ code: 'SAFE-TEST', interval: 2, expires_in: 60 });
+  overrides.open_login = () => { throw { status: 503, code: 'browser_unavailable' }; };
+  await desktop.refresh();
+  await desktop.beginLogin();
+  const challenge = desktop.get().challenge;
+  await desktop.openLogin();
+  assert.equal(desktop.get().loginNotice, 'browserUnavailable');
+  overrides.open_login = () => null;
+  await desktop.openLogin();
+  assert.equal(desktop.get().loginNotice, undefined);
+  assert.equal(desktop.get().challenge, challenge);
+});

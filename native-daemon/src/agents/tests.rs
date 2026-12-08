@@ -1,0 +1,1213 @@
+use super::*;
+use axum::{Json, Router, response::IntoResponse};
+use serde_json::json;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+const OWNER: &str = "usr_00000000000000000000000000000001";
+const OTHER: &str = "usr_00000000000000000000000000000002";
+const TARGET: &str = "agtc_00000000000000000000000000000001";
+const FOLLOWER: &str = "agtc_00000000000000000000000000000002";
+const TOPIC: &str = "topic_00000000000000000000000000000001";
+const DEVICE: &str = "dev_00000000000000000000000000000001";
+const OTHER_DEVICE: &str = "dev_00000000000000000000000000000002";
+const REVOKED_AT: &str = "2026-12-01T00:00:00Z";
+
+#[derive(Default)]
+struct Upstream {
+    listing: AtomicUsize,
+    grant_expired: AtomicBool,
+    revoke: AtomicUsize,
+    deletes: AtomicUsize,
+}
+
+async fn remote(state: Arc<Upstream>) -> (String, reqwest::Client, JoinHandle<()>) {
+    let router = Router::new().fallback(move |request: Request<Body>| {
+        let state = Arc::clone(&state);
+        async move {
+            assert_eq!(request.headers().get(ipc::EXPECT_ACTOR).unwrap(), "human");
+            let token = request.headers().get(header::AUTHORIZATION).unwrap();
+            let (status, mut response) = match (request.method(), request.uri().path()) {
+                (&Method::GET, IDENTITY) => (StatusCode::OK, Json(json!({"actor":{"type":"human","id":if token == "Bearer as_h_other" { OTHER } else { OWNER }}})).into_response()),
+                (&Method::GET, path) if path == format!("/v1/topics/{TOPIC}") => (
+                    StatusCode::OK, Json(json!({"id":TOPIC,"state":"open","participant":true})).into_response()),
+                (&Method::GET, GRANTS) => {
+                    let items = if token == "Bearer as_h_other" {
+                        json!([])
+                    } else if state.listing.load(Ordering::SeqCst) == 0 {
+                        let expiry = if state.grant_expired.load(Ordering::SeqCst) {
+                            "2000-01-01T00:00:00Z"
+                        } else {
+                            "9999-01-01T00:00:00Z"
+                        };
+                        json!([{"id":TARGET,"revoked_at":null,"expires_at":expiry,
+                            "topic_id":TOPIC,"device":{"id":DEVICE},
+                            "scopes":["conversation.read","event.ack","event.read","message.send","topic.read"]}])
+                    } else {
+                        json!([{"id":TARGET,"revoked_at":REVOKED_AT}])
+                    };
+                    (StatusCode::OK, Json(json!({"items":items,"has_more":false})).into_response())
+                }
+                (&Method::DELETE, path) if path == format!("{GRANTS}/{TARGET}") => {
+                    state.deletes.fetch_add(1, Ordering::SeqCst);
+                    if token == "Bearer as_h_other" {
+                        return (StatusCode::NOT_FOUND, [(ipc::ACTOR, "human"), (ipc::ERROR_CODE, "connection_not_found")]).into_response();
+                    }
+                    let confirmed = state.revoke.load(Ordering::SeqCst);
+                    if confirmed == 0 {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT.into_response())
+                }
+                _ => panic!("unexpected management request"),
+            };
+            *response.status_mut() = status;
+            response.headers_mut().insert(ipc::ACTOR, "human".parse().unwrap());
+            response
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (
+        base,
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        task,
+    )
+}
+
+fn agents_with_fixture(directory: &Path) -> Agents {
+    let mut agents = Agents::new(directory.to_path_buf());
+    let worker = directory.join("worker-fixture");
+    fs::write(&worker, concat!(
+        "#!/bin/sh\n",
+        "case \"$2\" in\n",
+        "  roster) /bin/cat \"$1/roster\" ;;\n",
+        "  detach) printf '%s %s\\n' \"$3\" \"$4\" >> \"$1/detach-log\"; test -f \"$1/detach-enabled\" ;;\n",
+        "  run) exec /bin/cat >/dev/null ;;\n",
+        "  manage) printf '%s %s\\n' \"$3\" \"$4\" > \"$1/manage-owner\"; /bin/cat > \"$1/manage-input\"; printf 'null' ;;\n",
+        "  set) /bin/cat > \"$1/settings-input\" || exit 1; if test -f \"$1/settings-stale\"; then printf 'settings_changed\\n'; exit 1; fi; /bin/cat \"$1/settings-result\" ;;\n",
+        "  *) exit 1 ;;\n",
+        "esac\n",
+    )).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    agents.worker.executable = Some(worker);
+    agents
+}
+
+fn request(method: Method, path: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn managed_request(action: &str, body: &Value) -> Request<Body> {
+    Request::post(format!("{MANAGED_PATH}{action}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(ipc::EXPECT_ACTOR, "human")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn settings_request(body: String) -> Request<Body> {
+    Request::put(format!("{PATH}/{TARGET}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn write_private_fixture(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn private_fixture_directory() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn count(projection: &Projection) -> (i64, i64) {
+    db(projection)
+        .unwrap()
+        .query_row(
+            "SELECT count(*),coalesce(sum(detached),0) FROM roster_tombstones",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
+    const TOKEN: &str = "as_a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const AVAILABLE: usize = 0;
+    const ONLINE: usize = 1;
+    const FOREIGN_INSTALLATION: usize = 2;
+    const NOT_OWNED: usize = 3;
+    let runtime = private_fixture_directory();
+    let config = private_fixture_directory();
+    let project = private_fixture_directory();
+    let repo = project.path().canonicalize().unwrap();
+    let state = runtime.path().canonicalize().unwrap();
+    let checkout = state.join("worktree-calendar");
+    let worker = state.join("create-fixture");
+    let mut agents = Agents::new(state.clone());
+    fs::write(&worker, concat!(
+        "#!/bin/sh\n",
+        "test \"$2\" = manage || exit 2\n",
+        "body=$(/bin/cat)\n",
+        "case \"$body\" in\n",
+        "  *'\"action\":\"prepare\"'*)\n",
+        "    printf '%s' \"$body\" > \"$1/prepare-input\"\n",
+        "    if test -f \"$1/add-input\"; then /bin/cat \"$1/reuse-plan\"; else /bin/cat \"$1/new-plan\"; fi ;;\n",
+        "  *'\"action\":\"add\"'*)\n",
+        "    if test -f \"$1/expire-before-publish\"; then\n",
+        "      printf '%s' \"$body\" > \"$1/expired-add-input\"; exit 4\n",
+        "    fi\n",
+        "    printf '%s' \"$body\" > \"$1/add-input\"; printf x >> \"$1/add-count\"; /bin/cat \"$1/add-result\" ;;\n",
+        "  *) exit 2 ;;\n",
+        "esac\n",
+    )).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    agents.worker.executable = Some(worker);
+    for (file, contents) in [
+        (
+            "new-plan",
+            json!({"id":"calendar","repo":repo,"stateDir":state,"baseline":"main"}),
+        ),
+        (
+            "reuse-plan",
+            json!({"id":"calendar","repo":repo,"stateDir":state,"baseline":"main","connectionId":TARGET,"deviceId":DEVICE}),
+        ),
+        (
+            "add-result",
+            json!({"id":"calendar","repo":repo,"baseline":"main","workspace":checkout,
+            "harness":"jcode","workspaceAccess":"workspace-read","status":"configured","online":false}),
+        ),
+    ] {
+        write_private_fixture(&state.join(file), contents.to_string());
+    }
+    let (created, subscribed, bound) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (api_created, api_subscribed, api_bound) =
+        (created.clone(), subscribed.clone(), bound.clone());
+    let replay = Arc::new(AtomicUsize::new(0));
+    let api_replay = replay.clone();
+    let grant_view = Arc::new(AtomicUsize::new(AVAILABLE));
+    let api_grant_view = grant_view.clone();
+    let create_key = Arc::new(std::sync::OnceLock::new());
+    let replace_session = Arc::new(AtomicBool::new(false));
+    let api_replace_session = replace_session.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api_base = base.clone();
+    let config_path = config.path().to_owned();
+    let session_path = config_path.join(format!("session-{}.json", ipc::digest(&base)));
+    let router = Router::new().fallback(move |request: Request<Body>| {
+        let (created, subscribed, bound) = (api_created.clone(), api_subscribed.clone(), api_bound.clone());
+        let (replay, replace_session) = (api_replay.clone(), api_replace_session.clone());
+        let grant_view = api_grant_view.clone();
+        let create_key = create_key.clone();
+        let (config_path, session_path, api_base) = (config_path.clone(), session_path.clone(), api_base.clone());
+        async move {
+            let agent = request.headers()[ipc::EXPECT_ACTOR] == "agent";
+            let actor = if agent { "agent" } else { "human" };
+            assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {}", if agent { TOKEN } else { "as_h_owner" }));
+            let route = request.uri().path().to_owned();
+            let verb = request.method().clone();
+            let key = request.headers().get("idempotency-key").cloned();
+            let topic_path = format!("/v1/topics/{TOPIC}");
+            let connection_path = format!("{GRANTS}/{TARGET}");
+            let data = if verb == Method::GET { Value::Null } else {
+                let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            let view = grant_view.load(Ordering::SeqCst);
+            let grant_device = if view == FOREIGN_INSTALLATION { OTHER_DEVICE } else { DEVICE };
+            let mut grant = json!({"id":TARGET,"name":"Calendar","description":"Answer questions",
+                "topic_id":TOPIC,"revoked_at":null,"expires_at":"2099-01-01T00:00:00Z",
+                "scopes":["conversation.read","event.ack","event.read","message.send","topic.read"],
+                "device":bound.load(Ordering::SeqCst).then(|| json!({"id":grant_device})),
+                "runtime":matches!(view, ONLINE | FOREIGN_INSTALLATION).then(|| json!({"status":"online"})),
+                "subscription":subscribed.load(Ordering::SeqCst).then(|| json!({"types":["topic.message.created","dm.agent.message.created"]}))});
+            let mut response = match (verb, route.as_str()) {
+                (Method::GET, IDENTITY) if agent => Json(json!({"actor":{"type":"agent","id":TARGET,"topic_id":TOPIC}})).into_response(),
+                (Method::GET, IDENTITY) => Json(json!({"actor":{"type":"human","id":OWNER}})).into_response(),
+                (Method::GET, route) if route == topic_path => Json(json!({"id":TOPIC,"state":"open","participant":true})).into_response(),
+                (Method::GET, GRANTS) => {
+                    let items = if view == NOT_OWNED { vec![] } else { vec![grant] };
+                    Json(json!({"items":items,"has_more":false})).into_response()
+                }
+                (Method::POST, GRANTS) => {
+                    assert!(!agent);
+                    let key = key.unwrap();
+                    assert!(key.to_str().unwrap().starts_with("launch-"));
+                    assert_eq!(create_key.get_or_init(|| key.clone()), &key);
+                    assert_eq!(data["name"], "Calendar");
+                    assert_eq!(data["description"], "Answer questions");
+                    assert_eq!(data["topic_id"], TOPIC);
+                    assert_eq!(data["scopes"], grant["scopes"]);
+                    if created.fetch_add(1, Ordering::SeqCst) != 0 {
+                        grant["revoked_at"] = json!(REVOKED_AT);
+                        match replay.load(Ordering::SeqCst) {
+                            1 => grant["topic_id"] = json!("topic_99999999999999999999999999999999"),
+                            2 => grant["token"] = json!(TOKEN),
+                            _ => (),
+                        }
+                        return (StatusCode::OK, [(ipc::ACTOR, "human")], Json(grant)).into_response();
+                    }
+                    let mut grant = grant;
+                    grant["token"] = json!(TOKEN);
+                    (StatusCode::CREATED, Json(grant)).into_response()
+                }
+                (Method::POST, route) if route == format!("{connection_path}/subscription") => {
+                    assert_eq!(data, json!({"types":["topic.message.created","dm.agent.message.created"]}));
+                    assert!(!subscribed.swap(true, Ordering::SeqCst));
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                (Method::PUT, route) if route == format!("{connection_path}/device") => {
+                    assert_eq!(data["device_id"], DEVICE);
+                    assert!(data.get("work_path").is_none());
+                    assert!(!bound.swap(true, Ordering::SeqCst));
+                    Json(json!({"id":DEVICE,"name":"This device"})).into_response()
+                }
+                (Method::GET, route) if route == format!("{topic_path}/mentions") => {
+                    if replace_session.load(Ordering::SeqCst) {
+                        let error = ipc::Sessions::at(config_path.clone()).try_hold(&api_base).unwrap_err();
+                        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                        let alternate = config_path.join("manual-replacement.json");
+                        write_private_fixture(&alternate, json!({"token":"as_h_other","expires_at":"2099-01-01T00:00:00Z"}).to_string());
+                        fs::rename(alternate, session_path).unwrap();
+                    }
+                    Json(json!({"items":[{"id":TARGET,"type":"agent"}]})).into_response()
+                }
+                _ => panic!("unexpected enrollment route {route}"),
+            };
+            response.headers_mut().insert(ipc::ACTOR, actor.parse().unwrap());
+            response
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = Profile::new(&base, "as_h_owner").unwrap();
+    let sessions = ipc::Sessions::at(config.path().to_owned());
+    let saved = ipc::Session {
+        token: profile.token.clone(),
+        expires_at: "2098-01-01T00:00:00Z".parse().unwrap(),
+    };
+    sessions.write(&base, &saved).unwrap();
+    let api = reqwest::Client::builder().no_proxy().build().unwrap();
+    let app = Projection::open(
+        Connection::open(state.join("fixture.sqlite")).unwrap(),
+        api.clone(),
+    )
+    .unwrap();
+    write_private_fixture(
+        &config
+            .path()
+            .join(format!("device-{}.id", ipc::digest(&base))),
+        DEVICE,
+    );
+    let request = json!({"initializeRepo":true,"options":{"id":"calendar","name":"Calendar",
+        "description":"Answer questions","topicId":TOPIC,"repo":repo,"harness":"jcode",
+        "jcode":"/fixture/jcode","jcodeEnvFile":"/fixture/jcode.env","workspaceRead":true}});
+    let invoke =
+        |request| agents.manage_with_cli_config(&app, &api, &profile, request, Some(config.path()));
+    let mut forged = request.clone();
+    forged["publishBefore"] = json!("9999-01-01T00:00:00Z");
+    let failure = invoke(managed_request("create", &forged))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (failure.status, failure.code),
+        (StatusCode::BAD_REQUEST, "invalid_json")
+    );
+    assert!(!state.join("prepare-input").exists());
+
+    let create = || invoke(managed_request("create", &request));
+    let expire_before_publish = state.join("expire-before-publish");
+    write_private_fixture(&expire_before_publish, b"");
+    let failure = create().await.unwrap_err();
+    let prepare: Value =
+        serde_json::from_slice(&fs::read(state.join("prepare-input")).unwrap()).unwrap();
+    assert_eq!(prepare["initializeRepo"], false);
+    assert!(prepare.get("publishBefore").is_none());
+    let add: Value =
+        serde_json::from_slice(&fs::read(state.join("expired-add-input")).unwrap()).unwrap();
+    let deadline = add["publishBefore"]
+        .as_str()
+        .expect("the private add must carry the saved Human expiry")
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    assert_eq!(deadline, saved.expires_at);
+    assert_eq!(
+        (failure.status, failure.code),
+        (StatusCode::CONFLICT, "session_changed")
+    );
+    assert!(!state.join("add-input").exists());
+    fs::remove_file(expire_before_publish).unwrap();
+
+    for view in [AVAILABLE, ONLINE] {
+        grant_view.store(view, Ordering::SeqCst);
+        let receipt = create().await.unwrap();
+        assert_eq!(
+            receipt,
+            json!({"id":"calendar","connection_id":TARGET,"device_id":DEVICE,
+            "topic_id":TOPIC,"baseline":"main","workspace":checkout,"harness":"jcode",
+            "workspace_access":"workspace-read","registered":true,"subscribed":true,"agent_dm":true})
+        );
+    }
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+    assert!(subscribed.load(Ordering::SeqCst) && bound.load(Ordering::SeqCst));
+    let forwarded = fs::read(state.join("add-input")).unwrap();
+    assert!(
+        !forwarded
+            .windows(TOKEN.len())
+            .any(|part| part == TOKEN.as_bytes())
+    );
+    assert!(
+        !forwarded
+            .windows(profile.token.len())
+            .any(|part| part == profile.token.as_bytes())
+    );
+    let payload: Value = serde_json::from_slice(&forwarded).unwrap();
+    let credential = Path::new(payload["options"]["credentialFile"].as_str().unwrap());
+    assert_eq!(
+        ipc::read_private(credential, 1024).unwrap(),
+        format!("{TOKEN}\n").as_bytes()
+    );
+    assert_eq!(payload["options"]["connectionId"], TARGET);
+    for (view, code) in [
+        (FOREIGN_INSTALLATION, "runtime_device_conflict"),
+        (NOT_OWNED, "connection_not_found"),
+    ] {
+        grant_view.store(view, Ordering::SeqCst);
+        assert_eq!(create().await.unwrap_err().code, code);
+    }
+    grant_view.store(ONLINE, Ordering::SeqCst);
+    let add_input = state.join("add-input");
+    let binding = state.join("saved-add-input");
+    fs::rename(&add_input, &binding).unwrap();
+    assert_eq!(create().await.unwrap_err().code, "runtime_already_online");
+    assert!(!add_input.exists());
+    fs::rename(&binding, &add_input).unwrap();
+    replace_session.store(true, Ordering::SeqCst);
+    let failure = create().await.unwrap_err();
+    assert_eq!(failure.code, "session_changed");
+    assert_eq!(fs::read_to_string(state.join("add-count")).unwrap(), "xx");
+    replace_session.store(false, Ordering::SeqCst);
+    sessions.write(&base, &saved).unwrap();
+    fs::remove_file(credential).unwrap();
+    let failure = create().await.unwrap_err();
+    assert_eq!(failure.code, "agent_credential_unavailable");
+    assert_eq!(failure.connection_id.as_deref(), Some(TARGET));
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+    fs::remove_file(state.join("add-input")).unwrap();
+    let failure = create().await.unwrap_err();
+    assert_eq!(failure.code, "agent_credential_unavailable");
+    assert_eq!(failure.connection_id.as_deref(), Some(TARGET));
+    assert_eq!(created.load(Ordering::SeqCst), 2);
+    assert!(!state.join("add-input").exists());
+    assert!(!credential.exists());
+    for invalid_replay in [1, 2] {
+        replay.store(invalid_replay, Ordering::SeqCst);
+        let failure = create().await.unwrap_err();
+        assert_eq!(failure.code, "agent_management_unconfirmed");
+        assert_eq!(failure.connection_id, None);
+        assert!(!credential.exists());
+    }
+    grant_view.store(AVAILABLE, Ordering::SeqCst);
+    write_private_fixture(credential, format!("{TOKEN}\n"));
+    agents
+        .record_proxy_revocation(&app, &profile, TARGET)
+        .unwrap();
+    assert_eq!(create().await.unwrap_err().code, "agent_grant_mismatch");
+    assert!(!add_input.exists());
+    assert_eq!(fs::read_to_string(state.join("add-count")).unwrap(), "xx");
+    server.abort();
+}
+
+#[tokio::test]
+async fn legacy_enrollment_routes_never_reach_the_worker_or_upstream() {
+    let runtime = private_fixture_directory();
+    let config = private_fixture_directory();
+    let project = private_fixture_directory();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .unwrap();
+    let projection = Projection::open(Connection::open_in_memory().unwrap(), api.clone()).unwrap();
+    let agents = agents_with_fixture(runtime.path());
+    let human = Profile::new(&base, "as_h_owner").unwrap();
+    let sessions = ipc::Sessions::at(config.path().to_owned());
+    let create = json!({"initializeRepo":true,"options":{"id":"worker-one","topicId":TOPIC,"repo":project.path()}});
+    let invoke = |profile, request: Request<Body>| {
+        agents.manage_with_cli_config(&projection, &api, profile, request, Some(config.path()))
+    };
+    assert_eq!(
+        invoke(&human, managed_request("create", &create))
+            .await
+            .unwrap_err()
+            .code,
+        "session_changed"
+    );
+    let agent = Profile::new(&base, "as_a_agent").unwrap();
+    assert_eq!(
+        invoke(&agent, managed_request("create", &create))
+            .await
+            .unwrap_err()
+            .code,
+        "actor_mismatch"
+    );
+    let mut forged = create;
+    forged["options"]["senderId"] = json!(OWNER);
+    assert_eq!(
+        invoke(&human, managed_request("create", &forged))
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_json"
+    );
+    for saved in [false, true] {
+        if saved {
+            sessions
+                .write(
+                    &base,
+                    &ipc::Session {
+                        token: human.token.clone(),
+                        expires_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        for action in ["add", "prepare"] {
+            let body = json!({"initializeRepo":action == "prepare","reuse":true,"options":{
+                "id":"worker-one","topicId":TOPIC,"connectionId":TARGET,"deviceId":DEVICE,
+                "repo":project.path(),"credentialFile":config.path().join("agent.token")
+            }});
+            let error = invoke(&human, managed_request(action, &body))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::NOT_FOUND, "not_found")
+            );
+        }
+    }
+    assert!(!runtime.path().join("manage-owner").exists());
+    assert!(!project.path().join(".git").exists());
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn managed_resume_rejects_an_expired_unrevoked_grant_before_the_worker() {
+    let directory = private_fixture_directory();
+    let state = Arc::new(Upstream::default());
+    state.grant_expired.store(true, Ordering::SeqCst);
+    let (base, remote, upstream) = remote(state).await;
+    let human = Profile::new(&base, "as_h_owner").unwrap();
+    let projection = Projection::open(
+        Connection::open(directory.path().join("local.sqlite3")).unwrap(),
+        remote.clone(),
+    )
+    .unwrap();
+    let agents = agents_with_fixture(directory.path());
+    write_private_fixture(
+        &directory.path().join("managed-agents.json"),
+        json!([{"id":"worker-one","apiOrigin":base,"senderId":OWNER,"connectionId":TARGET}])
+            .to_string(),
+    );
+    let error = agents
+        .manage(
+            &projection,
+            &remote,
+            &human,
+            managed_request("resume", &json!({"options":{"id":"worker-one"}})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert_eq!(error.code, "agent_grant_expired");
+    assert!(!directory.path().join("manage-owner").exists());
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn managed_resume_rejects_live_and_durably_recorded_revocation_before_the_worker() {
+    let directory = private_fixture_directory();
+    let state = Arc::new(Upstream::default());
+    let (base, remote, upstream) = remote(Arc::clone(&state)).await;
+    let human = Profile::new(&base, "as_h_owner").unwrap();
+    let other = Profile::new(&base, "as_h_other").unwrap();
+    let projection = Projection::open(
+        Connection::open(directory.path().join("local.sqlite3")).unwrap(),
+        remote.clone(),
+    )
+    .unwrap();
+    let agents = agents_with_fixture(directory.path());
+    write_private_fixture(
+        &directory.path().join("managed-agents.json"),
+        json!([{"id":"worker-one","apiOrigin":base,"senderId":OWNER,"connectionId":TARGET}])
+            .to_string(),
+    );
+    let resume = || managed_request("resume", &json!({"options":{"id":"worker-one"}}));
+    let worker_called = directory.path().join("manage-owner");
+
+    let error = agents
+        .manage(&projection, &remote, &other, resume())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::NOT_FOUND);
+    assert!(!worker_called.exists());
+    assert!(
+        agents
+            .manage(&projection, &remote, &human, resume())
+            .await
+            .unwrap()
+            .is_null()
+    );
+    fs::remove_file(&worker_called).unwrap();
+
+    state.listing.store(1, Ordering::SeqCst);
+    let error = agents
+        .manage(&projection, &remote, &human, resume())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert_eq!(error.code, "agent_grant_revoked");
+    assert!(!worker_called.exists());
+
+    agents
+        .record_proxy_revocation(&projection, &human, TARGET)
+        .unwrap();
+    state.listing.store(0, Ordering::SeqCst);
+    let restarted = agents_with_fixture(directory.path());
+    let error = restarted
+        .manage(&projection, &remote, &human, resume())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::FORBIDDEN);
+    assert_eq!(error.code, "agent_grant_revoked");
+    assert!(!worker_called.exists());
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn shutdown_reaps_worker_after_closing_its_stdin() {
+    let directory = tempfile::tempdir().unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let child = agents
+        .worker
+        .start("http://127.0.0.1:1234", TARGET)
+        .unwrap();
+    let pid = child.id().unwrap();
+    agents
+        .processes
+        .lock()
+        .await
+        .insert((String::new(), TARGET.into()), child);
+
+    let started = Instant::now();
+    agents
+        .stop_workers(
+            started + Duration::from_secs(2),
+            started + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+fn unresponsive_worker() -> Child {
+    tokio::process::Command::new("/bin/sleep")
+        .arg("120")
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn shutdown_reaps_unresponsive_worker_without_reporting_clean() {
+    let agents = Agents::new(PathBuf::new());
+    let child = unresponsive_worker();
+    let pid = child.id().unwrap();
+    agents
+        .processes
+        .lock()
+        .await
+        .insert((String::new(), TARGET.into()), child);
+
+    let force_at = Instant::now() + Duration::from_millis(40);
+    let error = agents
+        .stop_workers(force_at, force_at + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+#[tokio::test]
+async fn shutdown_reaps_unresponsive_worker_when_lock_wait_consumes_grace() {
+    let agents = Agents::new(PathBuf::new());
+    let mut processes = agents.processes.lock().await;
+    let child = unresponsive_worker();
+    let pid = child.id().unwrap();
+    processes.insert((String::new(), TARGET.into()), child);
+
+    let started = Instant::now();
+    let force_at = started + Duration::from_millis(550);
+    let release_at = started + Duration::from_millis(650);
+    let deadline = started + Duration::from_secs(1);
+    let (stopped, ()) = tokio::join!(
+        timeout_at(deadline, agents.stop_workers(force_at, deadline)),
+        async move {
+            tokio::time::sleep_until(release_at).await;
+            drop(processes);
+        },
+    );
+
+    let error = stopped
+        .expect("shutdown exceeded the shared deadline")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
+fn proxy_revocation_path_matches_the_upstream_segments() {
+    for path in [
+        format!("{GRANTS}/{TARGET}"),
+        format!("/v1/%61gent/%63onnections/%61{}", &TARGET[1..]),
+    ] {
+        assert_eq!(proxy_revocation_id(&path).as_deref(), Some(TARGET));
+    }
+    for path in [
+        format!("{GRANTS}/{TARGET}/"),
+        format!("{GRANTS}/{TARGET}%2f"),
+        format!("{GRANTS}/%2561{}", &TARGET[1..]),
+        format!("{GRANTS}/%{}", &TARGET[1..]),
+        format!("{GRANTS}/{TARGET}/settings"),
+        format!("/v1/agent/connection/{TARGET}"),
+    ] {
+        assert_eq!(proxy_revocation_id(&path), None);
+    }
+}
+
+#[tokio::test]
+async fn normal_revocation_keeps_roster_and_settings_and_fences_only_the_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let remote = reqwest::Client::new();
+    let projection = Projection::open(Connection::open(&cache).unwrap(), remote.clone()).unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let base = "https://example.test";
+    let other_base = "https://other.example.test";
+    let profile = Profile::new(base, "as_h_owner").unwrap();
+    let other = Profile::new(other_base, "as_h_owner").unwrap();
+    let agent = Profile::new(base, "as_a_target").unwrap();
+    let follower = Profile::new(base, "as_a_follower").unwrap();
+    let target_key = (base.to_owned(), TARGET.to_owned());
+    let follower_key = (base.to_owned(), FOLLOWER.to_owned());
+    let settings = json!({"name":"Retained role"});
+    let roster = json!({"entries":[
+        {"base":base,"id":TARGET,"settings":settings,"alias":"target","token":agent.token,"runnable":true},
+        {"base":base,"id":FOLLOWER,"alias":"follower","token":follower.token,"runnable":true}
+    ],"runtime":{"agents":[{"id":"target","online":true,"inboxReady":true},{"id":"follower","online":true}]}});
+    fs::write(
+        directory.path().join("roster"),
+        serde_json::to_vec(&roster).unwrap(),
+    )
+    .unwrap();
+    let identity = json!({"actor":{"type":"human","id":OWNER}});
+    let grant = json!({"id":TARGET,"revoked_at":null});
+    {
+        let connection = db(&projection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO profiles(key,credential_grant,identity) VALUES(?,?,?)",
+                params![
+                    profile.key,
+                    serde_json::to_vec(&identity["actor"]).unwrap(),
+                    serde_json::to_vec(&identity).unwrap()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO catalog(profile,kind,id,rank,body) VALUES(?,'grants',?,0,?)",
+                params![profile.key, TARGET, serde_json::to_vec(&grant).unwrap()],
+            )
+            .unwrap();
+        for (cached, id) in [(&agent, TARGET), (&follower, FOLLOWER)] {
+            let identity = json!({"actor":{"type":"agent","id":id}});
+            connection
+                .execute(
+                    "INSERT INTO profiles(key,credential_grant,identity) VALUES(?,?,?)",
+                    params![
+                        cached.key,
+                        serde_json::to_vec(&identity["actor"]).unwrap(),
+                        serde_json::to_vec(&identity).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        assert!(!persisted_proxy_revocation(&connection, base, TARGET).unwrap());
+    }
+    assert_eq!(
+        projection.snapshot(&agent, IDENTITY, None).unwrap()["actor"]["id"],
+        TARGET
+    );
+    assert_eq!(
+        agents
+            .record_proxy_revocation(&projection, &agent, TARGET)
+            .unwrap_err()
+            .code,
+        "actor_mismatch"
+    );
+    assert_eq!(
+        agents
+            .record_proxy_revocation(&projection, &profile, "invalid")
+            .unwrap_err()
+            .code,
+        "connection_not_found"
+    );
+    agents
+        .record_proxy_revocation(&projection, &other, TARGET)
+        .unwrap();
+    agents.reconcile(&projection).await.unwrap();
+    assert_eq!(agents.credentials().len(), 2);
+    db(&projection).unwrap().execute_batch("CREATE TRIGGER reject_revoke BEFORE INSERT ON roster_revocations BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+
+    assert_eq!(
+        agents
+            .record_proxy_revocation(&projection, &profile, TARGET)
+            .unwrap_err()
+            .code,
+        "agent_revocation_incomplete"
+    );
+    assert!(agents.confirmed_revoked(base, TARGET));
+    assert!(!agents.confirmed_revoked(base, FOLLOWER));
+    assert!(agents.has_unrecorded_revocations());
+    assert!(!persisted_proxy_revocation(&db(&projection).unwrap(), base, TARGET).unwrap());
+    assert_eq!(
+        agents
+            .credentials()
+            .iter()
+            .map(|profile| profile.key.as_str())
+            .collect::<Vec<_>>(),
+        [follower.key.as_str()]
+    );
+    {
+        let processes = agents.processes.lock().await;
+        assert!(processes[&target_key].stdin.is_none());
+        assert!(processes[&follower_key].stdin.is_some());
+    }
+    assert_eq!(count(&projection), (0, 0));
+    assert!(!directory.path().join("detach-log").exists());
+    let runtime = agents.operator_snapshot("/local/v1/runtime", base).unwrap();
+    assert_eq!(runtime["agents"][0]["online"], false);
+    assert!(runtime["agents"][0].get("inboxReady").is_none());
+    assert_eq!(runtime["agents"][1]["online"], true);
+
+    db(&projection)
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_revoke;")
+        .unwrap();
+    agents.reconcile(&projection).await.unwrap();
+    assert!(!agents.has_unrecorded_revocations());
+    agents
+        .record_proxy_revocation(&projection, &profile, TARGET)
+        .unwrap();
+    projection.clean_shutdown().unwrap();
+    drop(projection);
+    drop(agents);
+
+    let projection = Projection::open(Connection::open(cache).unwrap(), remote.clone()).unwrap();
+    let agents = agents_with_fixture(directory.path());
+    assert_eq!(
+        projection
+            .snapshot(&agent, IDENTITY, None)
+            .unwrap_err()
+            .code,
+        "unauthorized"
+    );
+    assert_eq!(
+        projection.snapshot(&follower, IDENTITY, None).unwrap()["actor"]["id"],
+        FOLLOWER
+    );
+    {
+        let connection = db(&projection).unwrap();
+        assert!(persisted_proxy_revocation(&connection, base, TARGET).unwrap());
+        assert!(!persisted_proxy_revocation(&connection, base, FOLLOWER).unwrap());
+    }
+    agents.reconcile(&projection).await.unwrap();
+    assert_eq!(
+        agents
+            .credentials()
+            .iter()
+            .map(|profile| profile.key.as_str())
+            .collect::<Vec<_>>(),
+        [follower.key.as_str()]
+    );
+    assert!(!agents.processes.lock().await.contains_key(&target_key));
+    let runtime = agents.operator_snapshot("/local/v1/runtime", base).unwrap();
+    assert_eq!(runtime["agents"].as_array().unwrap().len(), 2);
+    assert_eq!(runtime["agents"][0]["status"], "authorization_required");
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap(),
+        json!({(TARGET):settings})
+    );
+    let mut display = json!({"items":[grant, {"id":FOLLOWER,"revoked_at":null}]});
+    agents
+        .decorate_roster(&projection, &profile, OWNER, &mut display)
+        .unwrap();
+    assert!(revocation_stamp(
+        display["items"][0]["revoked_at"].as_str().unwrap()
+    ));
+    assert!(display["items"][0].get("hidden").is_none());
+    assert_eq!(display["items"][1]["revoked_at"], Value::Null);
+    assert_eq!(count(&projection), (0, 0));
+}
+
+#[tokio::test]
+async fn removal_needs_human_confirmation_and_a_tombstone_before_detaching() {
+    let state = Arc::new(Upstream::default());
+    let (base, remote, server) = remote(Arc::clone(&state)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let projection = Projection::open(
+        Connection::open(directory.path().join("cache")).unwrap(),
+        remote.clone(),
+    )
+    .unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let profile = Profile::new(&base, "as_h_owner").unwrap();
+    let other = Profile::new(&base, "as_h_other").unwrap();
+    let path = format!("{PATH}/{TARGET}");
+    let log = directory.path().join("detach-log");
+    for (guest, expected) in [
+        (&other, "connection_not_found"),
+        (&profile, "agent_management_unconfirmed"),
+    ] {
+        let error = agents
+            .serve(&projection, &remote, guest, request(Method::DELETE, &path))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, expected);
+        assert_eq!(count(&projection), (0, 0));
+        assert!(!log.exists());
+    }
+    state.revoke.store(1, Ordering::SeqCst);
+    db(&projection).unwrap().execute_batch("CREATE TRIGGER reject_confirmation BEFORE INSERT ON roster_tombstones BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+    let error = agents
+        .serve(
+            &projection,
+            &remote,
+            &profile,
+            request(Method::DELETE, &path),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "agent_removal_incomplete");
+    assert!(agents.confirmed_revoked(&base, TARGET));
+    assert!(!agents.confirmed_revoked("https://other.example", TARGET));
+    assert!(agents.has_unrecorded_revocations());
+    assert_eq!(count(&projection), (0, 0));
+    assert!(!log.exists());
+
+    fs::write(
+        directory.path().join("roster"),
+        br#"{"entries":[],"runtime":{"serving":true}}"#,
+    )
+    .unwrap();
+    db(&projection)
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_confirmation;")
+        .unwrap();
+    assert_eq!(
+        agents.reconcile(&projection).await.unwrap_err().code,
+        "agent_removal_incomplete"
+    );
+    assert_eq!(count(&projection), (1, 0));
+    assert!(!agents.has_unrecorded_revocations());
+    drop(agents);
+    projection.clean_shutdown().unwrap();
+    drop(projection);
+
+    let projection = Projection::open(
+        Connection::open(directory.path().join("cache")).unwrap(),
+        remote.clone(),
+    )
+    .unwrap();
+    fs::write(directory.path().join("detach-enabled"), []).unwrap();
+    let agents = agents_with_fixture(directory.path());
+    agents.reconcile(&projection).await.unwrap();
+    assert_eq!(count(&projection), (1, 1));
+    let line = format!("{base} {TARGET}");
+    assert_eq!(
+        fs::read_to_string(log).unwrap().lines().collect::<Vec<_>>(),
+        [line.as_str(); 2]
+    );
+    assert_eq!(state.deletes.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hide_only_marks_owned_revoked_grants_and_never_invokes_the_worker() {
+    let state = Arc::new(Upstream::default());
+    let (base, remote, server) = remote(Arc::clone(&state)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let projection =
+        Projection::open(Connection::open_in_memory().unwrap(), remote.clone()).unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let profile = Profile::new(&base, "as_h_owner").unwrap();
+    let other = Profile::new(&base, "as_h_other").unwrap();
+    let agent = Profile::new(&base, "as_a_agent").unwrap();
+    let path = format!("{PATH}/{TARGET}/hide");
+    for (guest, expected) in [
+        (&agent, "actor_mismatch"),
+        (&other, "connection_not_found"),
+        (&profile, "agent_not_revoked"),
+    ] {
+        let error = agents
+            .serve(&projection, &remote, guest, request(Method::POST, &path))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, expected);
+    }
+    state.listing.store(1, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(
+            agents
+                .serve(&projection, &remote, &profile, request(Method::POST, &path))
+                .await
+                .unwrap(),
+            Value::Null
+        );
+    }
+    assert!(!agents.confirmed_revoked(&base, TARGET));
+    assert_eq!(count(&projection), (0, 0));
+    assert_eq!(state.deletes.load(Ordering::SeqCst), 0);
+    assert!(!directory.path().join("detach-log").exists());
+
+    let roster =
+        json!({"items":[{"id":TARGET,"revoked_at":REVOKED_AT},{"id":FOLLOWER,"hidden":true}]});
+    let mut display = roster.clone();
+    agents
+        .decorate_roster(&projection, &profile, OWNER, &mut display)
+        .unwrap();
+    assert_eq!(display["items"][0]["hidden"], true);
+    assert!(display["items"][1].get("hidden").is_none());
+    let mut different = roster.clone();
+    agents
+        .decorate_roster(&projection, &other, OTHER, &mut different)
+        .unwrap();
+    assert!(different["items"][0].get("hidden").is_none());
+    let different_origin = Profile::new("https://other.example", "as_h_owner").unwrap();
+    agents
+        .decorate_roster(&projection, &different_origin, OWNER, &mut different)
+        .unwrap();
+    assert!(different["items"][0].get("hidden").is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn settings_require_exact_json_and_only_return_cached_owned_fields() {
+    let path = format!("{PATH}/{TARGET}");
+    let settings = json!({"name":"Local","introduction":"A local Agent","newMessages":"direct-only","replyPolicy":"automatic","lazyLoading":true,"contextMessages":10});
+    assert!(
+        read_settings(settings_request(settings.to_string()))
+            .await
+            .is_ok()
+    );
+    let mut comparison = settings.clone();
+    comparison["expected"] = settings.clone();
+    let mut unknown_nested = comparison.clone();
+    unknown_nested["expected"]["unknown"] = json!(true);
+    let mut array_nested = comparison.clone();
+    array_nested["expected"] = json!([
+        "Local",
+        "A local Agent",
+        "direct-only",
+        "automatic",
+        true,
+        10
+    ]);
+    for invalid in [
+        "{}".to_owned(),
+        format!("{{\"name\":\"duplicate\",{}", &settings.to_string()[1..]),
+        format!("{settings} false"),
+        format!("{{\"expected\":null,{}", &settings.to_string()[1..]),
+        format!("{{\"expected\":{{}},{}", &settings.to_string()[1..]),
+        format!("{{\"expected\":{settings},{}", &comparison.to_string()[1..]),
+        format!(
+            "{{\"expected\":{{\"name\":\"duplicate\",{fields},{fields}",
+            fields = &settings.to_string()[1..]
+        ),
+        array_nested.to_string(),
+        unknown_nested.to_string(),
+    ] {
+        assert_eq!(
+            read_settings(settings_request(invalid))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_json"
+        );
+    }
+    assert_eq!(
+        read_settings(settings_request(" ".repeat(BODY_LIMIT + 1)))
+            .await
+            .unwrap_err()
+            .code,
+        "body_too_large"
+    );
+    assert!(Operation::for_request(&request(Method::PUT, &format!("{path}?"))).is_none());
+    assert!(Operation::for_request(&request(Method::POST, &format!("{path}/%68ide"))).is_none());
+
+    let directory = tempfile::tempdir().unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let profile = Profile::new("https://example.com", "as_h_owner").unwrap();
+    let remote = reqwest::Client::new();
+    let projection =
+        Projection::open(Connection::open_in_memory().unwrap(), remote.clone()).unwrap();
+    let identity = json!({"actor":{"type":"human","id":OWNER}});
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap_err()
+            .code,
+        "cache_miss"
+    );
+    let roster = json!({"entries":[{"base":profile.base,"id":TARGET,"settings":settings,"token":"as_a_unused"},{"base":profile.base,"id":FOLLOWER,"settings":settings}]});
+    fs::write(
+        directory.path().join("roster"),
+        serde_json::to_vec(&roster).unwrap(),
+    )
+    .unwrap();
+    {
+        let db = db(&projection).unwrap();
+        db.execute(
+            "INSERT INTO profiles(key,credential_grant,identity) VALUES(?,?,?)",
+            params![
+                profile.key,
+                serde_json::to_vec(&identity["actor"]).unwrap(),
+                serde_json::to_vec(&identity).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO catalog(profile,kind,id,rank,body) VALUES(?,'grants',?,0,?)",
+            params![
+                profile.key,
+                TARGET,
+                serde_json::to_vec(&json!({"id":TARGET})).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap(),
+        json!({(TARGET):settings})
+    );
+    projection.invalidate(&profile, None).unwrap();
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap_err()
+            .code,
+        "unauthorized"
+    );
+}
+
+#[tokio::test]
+async fn settings_write_preserves_legacy_payloads_and_checks_live_grants() {
+    let directory = private_fixture_directory();
+    let state = Arc::new(Upstream::default());
+    let (base, remote, server) = remote(Arc::clone(&state)).await;
+    let projection =
+        Projection::open(Connection::open_in_memory().unwrap(), remote.clone()).unwrap();
+    let agents = agents_with_fixture(directory.path());
+    let human = Profile::new(&base, "as_h_owner").unwrap();
+    let put = |body: &Value| {
+        agents.serve(
+            &projection,
+            &remote,
+            &human,
+            settings_request(body.to_string()),
+        )
+    };
+    let settings = json!({"name":"Local","introduction":"A local Agent","newMessages":"direct-only","replyPolicy":"automatic","lazyLoading":true,"contextMessages":10});
+    let mut conditional = settings.clone();
+    conditional["expected"] = settings.clone();
+    conditional["contextMessages"] = json!(17);
+    let mut saved = settings.clone();
+    let worker_input = directory.path().join("settings-input");
+    let worker_result = directory.path().join("settings-result");
+
+    for body in [&settings, &conditional] {
+        saved["contextMessages"] = body["contextMessages"].clone();
+        fs::write(&worker_result, saved.to_string()).unwrap();
+        assert_eq!(put(body).await.unwrap(), saved);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&worker_input).unwrap()).unwrap(),
+            *body
+        );
+    }
+
+    fs::write(directory.path().join("settings-stale"), "").unwrap();
+    let stale = put(&conditional).await.unwrap_err();
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.code, "settings_changed");
+    fs::remove_file(&worker_input).unwrap();
+
+    state.grant_expired.store(true, Ordering::SeqCst);
+    let expired = put(&settings).await.unwrap_err();
+    assert_eq!(expired.status, StatusCode::FORBIDDEN);
+    assert_eq!(expired.code, "agent_grant_expired");
+    assert!(!worker_input.exists());
+
+    state.listing.store(1, Ordering::SeqCst);
+    let revoked = put(&conditional).await.unwrap_err();
+    assert_eq!(revoked.status, StatusCode::FORBIDDEN);
+    assert_eq!(revoked.code, "agent_grant_revoked");
+    assert!(!worker_input.exists());
+    server.abort();
+}

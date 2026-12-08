@@ -1,0 +1,7 @@
+{
+  "identifier": "main",
+  "description": "The bundled SAIRN workspace can invoke only the desktop command.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-desktop"]
+}

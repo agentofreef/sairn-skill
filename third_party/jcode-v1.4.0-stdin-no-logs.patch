@@ -1,0 +1,8 @@
+diff --git a/src/cli/startup.rs b/src/cli/startup.rs
+--- a/src/cli/startup.rs
++++ b/src/cli/startup.rs
+@@ -48 +48,3 @@ pub async fn run() -> Result<()> {
+-    logging::init();
++    if !matches!(args.command, Some(Command::Run { stdin: true, .. })) {
++        logging::init();
++    }

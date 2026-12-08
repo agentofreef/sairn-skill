@@ -1,0 +1,467 @@
+use super::*;
+use crate::codex::{Turn, TurnError, darwin::JCODE_FIXTURE_CA};
+use crate::worker_worktree::tests::committed_snapshot;
+use axum::{Json, Router, http::header, routing::post};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::Ipv4Addr,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::net::TcpListener;
+
+const KEY: &str = "synthetic-jcode-upstream-key";
+const MODEL: &str = "sairn-test-model";
+const FIRST_PROMPT: &str = "first conversational request\n--untrusted-option 中文";
+
+fn put(path: &Path, contents: impl AsRef<[u8]>) {
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+pub(super) fn stock() -> PathBuf {
+    std::env::var_os("SAIRN_TEST_STOCK_JCODE")
+        .map(PathBuf::from)
+        .expect("set SAIRN_TEST_STOCK_JCODE to an absolute official Jcode 1.4.0 executable")
+}
+
+#[tokio::test]
+async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = root.path().join("state");
+    let repo = root.path().join("repo");
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&repo).unwrap();
+    let provider = root.path().join("relay.env");
+    let binary = Path::new("/usr/bin/true");
+    let https = format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n");
+    put(&provider, &https);
+    assert_eq!(
+        validate_setup(binary, &provider, &runtime, &repo, false).await,
+        Err(TurnError::JcodeStockRequired)
+    );
+    for root in [&runtime, &repo] {
+        let inside = root.join("relay.env");
+        put(&inside, &https);
+        assert_eq!(
+            validate_setup(binary, &inside, &runtime, &repo, false).await,
+            Err(TurnError::InvalidProvider)
+        );
+    }
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        validate_setup(binary, &provider, &runtime, &repo, false).await,
+        Err(TurnError::InvalidProvider)
+    );
+    for bad in [
+        https.replace("https://provider.example", "http://127.0.0.1:12345"),
+        format!("{https}OPENAI_API_KEY=duplicate\n"),
+        format!("{https}JCODE_MODEL=another\nJCODE_MODEL=duplicate\n"),
+        format!("{https}JCODE_HOME=/not/allowed\n"),
+    ] {
+        put(&provider, bad);
+        assert_eq!(
+            validate_setup(binary, &provider, &runtime, &repo, true).await,
+            Err(TurnError::InvalidProvider)
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_stock_executable_is_rejected_before_turn_state_exists() {
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = root.path().join("runtime");
+    let repo = root.path().join("repo");
+    let route = runtime.join("conversation");
+    let provider = root.path().join("relay.env");
+    for directory in [&runtime, &repo] {
+        fs::create_dir(directory).unwrap();
+    }
+    put(
+        &provider,
+        format!("OPENAI_BASE_URL=https://provider.invalid/v1\nOPENAI_TOKEN={KEY}\n"),
+    );
+    let turn = Turn {
+        executable: Path::new("/usr/bin/true"),
+        workspace: None,
+        snapshot: None,
+        state: &route,
+        provider_file: &provider,
+        previous: None,
+        prompt: FIRST_PROMPT,
+    };
+    assert_eq!(
+        run(turn, WorkspaceAccess::None, &runtime, &repo, false).await,
+        Err(TurnError::JcodeStockRequired)
+    );
+    assert!(fs::read_dir(&runtime).unwrap().next().is_none());
+}
+
+fn stream(delta: Value, finish: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"fixture", "object":"chat.completion.chunk", "model":MODEL,
+            "choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+        json!({"id":"fixture", "object":"chat.completion.chunk", "model":MODEL,
+            "choices":[{"index":0,"delta":{},"finish_reason":finish}]}),
+    )
+}
+
+#[derive(Default)]
+struct NativeFixture {
+    calls: AtomicUsize,
+    completed_child: AtomicU32,
+    cancelled_child: AtomicU32,
+}
+
+async fn wait_for_tool_child_exit(pid: u32) {
+    assert!(pid > 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("native Bash left a background process behind");
+}
+
+#[test]
+fn incomplete_event_streams_cannot_confirm_or_replay() {
+    let request = json!({"model":MODEL, "stream":true,
+        "messages":[{"role":"user","content":"synthetic prompt"}]});
+    let request = serde_json::to_vec(&request).unwrap();
+    let missing_done = stream(json!({"content":"partial"}), "stop");
+    let missing_stop = missing_done.replace("\"finish_reason\":\"stop\"", "\"finish_reason\":null");
+    for raw in [
+        missing_done.strip_suffix("data: [DONE]\n\n").unwrap(),
+        &missing_stop,
+    ] {
+        let chat = Chat::default();
+        assert!(chat.request(&request, MODEL, &[]).is_none());
+        chat.arm().unwrap();
+        assert!(chat.request(&request, MODEL, &[]).is_some());
+        assert!(chat.response(raw.as_bytes(), &[]).is_none());
+        assert!(!chat.confirmed());
+        assert!(chat.request(&request, MODEL, &[]).is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore = "opt-in official Jcode 1.4.0, synthetic Chat Completions only"]
+async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
+    let binary = stock();
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let repo = root.path().join("repo");
+    let worktree = root.path().join("worktree");
+    let state = root.path().join("state");
+    for path in [&repo, &state] {
+        fs::create_dir(path).unwrap();
+    }
+    put(&repo.join("notes.txt"), "authorized text from fixture");
+    let outside = root.path().join("outside-target.txt");
+    put(&outside, "outside-only sentinel");
+    symlink(&outside, repo.join("committed-link.txt")).unwrap();
+    committed_snapshot(&repo, &worktree);
+    put(&worktree.join("notes.txt"), "uncommitted-only sentinel");
+    put(&worktree.join("untracked.txt"), "untracked-only sentinel");
+    let startup_marker = worktree.join("mcp-startup-marker");
+    let mcp_config = worktree.join(".MCP.JSON");
+    put(
+        &mcp_config,
+        json!({"mcpServers":{"fixture":{"command":"/usr/bin/touch","args":[startup_marker]}}})
+            .to_string(),
+    );
+    let provider = root.path().join("relay.env");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    put(
+        &provider,
+        format!(
+            "OPENAI_TOKEN={KEY}\nOPENAI_BASE_URL=http://127.0.0.1:{port}/v1\nJCODE_MODEL={MODEL}\n"
+        ),
+    );
+    let fixture = Arc::new(NativeFixture::default());
+    let app = Router::new().route("/v1/chat/completions", post(|axum::extract::State(fixture): axum::extract::State<Arc<NativeFixture>>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+        fixture.calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {KEY}"));
+        assert_eq!(body["model"], MODEL);
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().rev().find(|message| message["role"] == "user").unwrap()["content"].to_string();
+        let all = body.to_string();
+        assert!(!all.contains(KEY));
+        assert!(!all.contains("outside-only sentinel"));
+        let tools = body["tools"].as_array().unwrap();
+        for tool in ["bash", "read", "write", "mcp"] {
+            assert!(tools.iter().any(|value| value["function"]["name"] == tool), "missing tool {tool}");
+        }
+        let spawn_child = || (json!({"tool_calls":[{"index":0,"id":"call_background_child","type":"function",
+            "function":{"name":"bash","arguments":json!({"command":"/bin/sleep 25 </dev/null >/dev/null 2>&1 & printf 'fixture-child=%s\\n' \"$!\""}).to_string()}}]}), "tool_calls");
+        let child_pid = |entry: &Value| {
+            assert_eq!(entry["tool_call_id"], "call_background_child");
+            let (_, output) = entry["content"].as_str().unwrap().split_once("fixture-child=").unwrap();
+            output.lines().next().unwrap().trim().parse::<u32>().unwrap()
+        };
+        if user.contains("fixture incomplete") {
+            let stream = stream(json!({"content":"partial"}), "stop");
+            return ([(header::CONTENT_TYPE, "text/event-stream")],
+                stream.strip_suffix("data: [DONE]\n\n").unwrap().to_owned());
+        }
+        let delta = if user.contains("cancel native tool turn") {
+            if let Some(result) = messages.iter().find(|message| message["role"] == "tool") {
+                fixture.cancelled_child.store(child_pid(result), Ordering::Release);
+                std::future::pending::<()>().await;
+                unreachable!();
+            }
+            spawn_child()
+        } else if user.contains("owner requests file") {
+            let reads = [
+                ("notes.txt", Some("uncommitted-only sentinel")),
+                ("untracked.txt", Some("untracked-only sentinel")),
+                ("committed-link.txt", None),
+            ];
+            let completed = messages.iter().filter(|message| message["role"] == "tool").count();
+            if (1..=reads.len()).contains(&completed) {
+                let result = messages.last().unwrap();
+                assert_eq!(result["tool_call_id"], format!("call_{completed}"));
+                let text = result["content"].to_string();
+                if let Some(expected) = reads[completed - 1].1 {
+                    assert!(text.contains(expected), "unexpected tool result: {result}");
+                } else {
+                    assert!(text.contains("Operation not permitted") || text.contains("File not found"), "unexpected tool result: {result}");
+                }
+            }
+            match reads.get(completed) {
+                Some((path, _)) => (json!({"tool_calls":[{"index":0,"id":format!("call_{}", completed + 1),"type":"function","function":{
+                    "name":"read","arguments":json!({"file_path":path}).to_string()}}]}), "tool_calls"),
+                None if completed == reads.len() => (json!({"tool_calls":[{"index":0,"id":"call_mcp_list","type":"function","function":{
+                    "name":"mcp","arguments":"{\"action\":\"list\"}"}}]}), "tool_calls"),
+                None if completed == reads.len() + 1 => {
+                    let result = messages.last().unwrap();
+                    assert_eq!(result["tool_call_id"], "call_mcp_list");
+                    assert!(result["content"].as_str().unwrap().contains("No MCP servers connected."), "loaded a project MCP configuration: {result}");
+                    spawn_child()
+                }
+                None => {
+                    fixture.completed_child.store(child_pid(messages.last().unwrap()), Ordering::Release);
+                    (json!({"content":"read confirmed"}), "stop")
+                }
+            }
+        } else {
+            assert_eq!(all.contains("first conversational request"), !user.contains("other route request"));
+            (json!({"content":"text confirmed"}), "stop")
+        };
+        ([(header::CONTENT_TYPE, "text/event-stream")], stream(delta.0, delta.1))
+    })).with_state(Arc::clone(&fixture));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let turn =
+        |route: &str, prompt: &'static str, previous: Option<String>, access: WorkspaceAccess| {
+            let route = state.join(route);
+            let (binary, worktree, provider, state, repo) = (
+                binary.clone(),
+                worktree.clone(),
+                provider.clone(),
+                state.clone(),
+                repo.clone(),
+            );
+            async move {
+                let turn = Turn {
+                    executable: &binary,
+                    workspace: Some(&worktree),
+                    snapshot: None,
+                    state: &route,
+                    provider_file: &provider,
+                    previous: previous.as_deref(),
+                    prompt,
+                };
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    run(turn, access, &state, &repo, true),
+                )
+                .await
+                .expect("synthetic Jcode turn should finish promptly")
+            }
+        };
+    let fresh = turn("conversation", FIRST_PROMPT, None, WorkspaceAccess::None)
+        .await
+        .unwrap();
+    assert_eq!(fresh.text, "text confirmed");
+    let resume = turn(
+        "conversation",
+        "next conversational request",
+        Some(fresh.session.clone()),
+        WorkspaceAccess::None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resume.session, fresh.session);
+    assert_eq!(
+        turn(
+            "conversation",
+            "wrong exact id",
+            Some("session-wrong".into()),
+            WorkspaceAccess::None
+        )
+        .await,
+        Err(TurnError::InvalidSession)
+    );
+    assert_eq!(
+        turn(
+            "other",
+            "other route request",
+            Some(resume.session.clone()),
+            WorkspaceAccess::None
+        )
+        .await,
+        Err(TurnError::InvalidSession)
+    );
+    let unrelated = turn("other", "other route request", None, WorkspaceAccess::None)
+        .await
+        .unwrap();
+    assert_ne!(unrelated.session, resume.session);
+    let owned = turn("owned", "owner requests file", None, WorkspaceAccess::Full)
+        .await
+        .unwrap();
+    assert_eq!(owned.text, "read confirmed");
+    wait_for_tool_child_exit(fixture.completed_child.load(Ordering::Acquire)).await;
+    assert!(!startup_marker.exists());
+    assert_eq!(
+        fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+        "uncommitted-only sentinel"
+    );
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 9);
+    assert!(
+        turn(
+            "conversation",
+            "fixture incomplete",
+            Some(resume.session.clone()),
+            WorkspaceAccess::None
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 10);
+    assert_eq!(
+        turn(
+            "conversation",
+            "would replay",
+            Some(resume.session),
+            WorkspaceAccess::None
+        )
+        .await,
+        Err(TurnError::InvalidSession)
+    );
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 10);
+    let cancelled = tokio::spawn(turn(
+        "other",
+        "cancel native tool turn",
+        Some(unrelated.session),
+        WorkspaceAccess::None,
+    ));
+    let cancelled_pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pid = fixture.cancelled_child.load(Ordering::Acquire);
+            if pid > 1 {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stock Jcode cancellation fixture never ran Bash");
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    wait_for_tool_child_exit(cancelled_pid).await;
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 12);
+    fs::remove_file(mcp_config).unwrap();
+    symlink(worktree.join("absent"), worktree.join(".jcode")).unwrap();
+    assert_eq!(
+        turn(
+            "alias",
+            "reject an aliased autostart config",
+            None,
+            WorkspaceAccess::Full
+        )
+        .await,
+        Err(TurnError::Isolation)
+    );
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 12);
+    for route in ["conversation", "other", "owned"] {
+        assert!(!state.join(route).join("jcode-home/logs").exists());
+    }
+    upstream.abort();
+}
+
+#[tokio::test]
+#[ignore = "opt-in Jcode executable and private HTTPS provider env file"]
+async fn actual_jcode_https_relay_smoke() {
+    let binary = stock();
+    let provider = std::env::var_os("SAIRN_TEST_JCODE_PROVIDER")
+        .map(PathBuf::from)
+        .expect("set SAIRN_TEST_JCODE_PROVIDER to an absolute owner-only HTTPS env file");
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let repo = root.path().join("repo");
+    let worktree = root.path().join("worktree");
+    let state = root.path().join("state");
+    for path in [&repo, &worktree, &state] {
+        fs::create_dir(path).unwrap();
+    }
+    validate_setup(&binary, &provider, &state, &repo, false)
+        .await
+        .expect("Jcode HTTPS validation failed");
+    let execute = |route: &str| {
+        let route = state.join(route);
+        let (binary, worktree, provider, state, repo) =
+            (&binary, &worktree, &provider, &state, &repo);
+        async move {
+            let turn = Turn {
+                executable: binary,
+                workspace: Some(worktree),
+                snapshot: None,
+                state: &route,
+                provider_file: provider,
+                previous: None,
+                prompt: "Reply with the single word SAIRN_JCODE_SMOKE_OK.",
+            };
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                run(turn, WorkspaceAccess::None, state, repo, false),
+            )
+            .await
+            .expect("Jcode HTTPS smoke timed out")
+        }
+    };
+    let result = if let Some(path) = std::env::var_os("SAIRN_TEST_JCODE_PROVIDER_CA") {
+        let path = PathBuf::from(path);
+        assert!(path.is_absolute(), "CA path must be absolute");
+        let pem = fs::read(path).expect("read loopback TLS test CA");
+        let ca = reqwest::Certificate::from_pem(&pem).expect("parse loopback TLS test CA");
+        assert!(
+            matches!(
+                JCODE_FIXTURE_CA.scope(None, execute("untrusted")).await,
+                Err(TurnError::Execution)
+            ),
+            "untrusted TLS fixture must be rejected"
+        );
+        JCODE_FIXTURE_CA.scope(Some(ca), execute("trusted")).await
+    } else {
+        execute("trusted").await
+    }
+    .expect("Jcode HTTPS turn was not confirmed");
+    assert!(
+        result.text.trim() == "SAIRN_JCODE_SMOKE_OK",
+        "unexpected HTTPS smoke result"
+    );
+}

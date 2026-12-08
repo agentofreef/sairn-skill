@@ -1,0 +1,1294 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use std::{fs, io::Write, path::Path};
+use uuid::Uuid;
+
+const LAUNCH_SCOPES: [&str; 5] = [
+    "conversation.read",
+    "event.ack",
+    "event.read",
+    "message.send",
+    "topic.read",
+];
+const INBOX_TYPES: [&str; 2] = ["topic.message.created", "dm.agent.message.created"];
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollmentRequest {
+    options: EnrollmentOptions,
+    #[serde(default)]
+    initial_files: Vec<String>,
+    #[serde(default)]
+    initialize_repo: bool,
+    #[serde(default)]
+    reuse: bool,
+    #[serde(default)]
+    mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRequest {
+    options: AccessTarget,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessTarget {
+    id: String,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollmentOptions {
+    id: String,
+    name: String,
+    description: String,
+    repo: String,
+    baseline: String,
+    connection_id: String,
+    topic_id: String,
+    device_id: String,
+    credential_file: String,
+    claude_env_file: String,
+    claude: String,
+    harness: String,
+    codex_env_file: String,
+    codex: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    jcode_env_file: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    jcode: String,
+    context_file: String,
+    workspace_read: bool,
+}
+
+#[derive(Deserialize)]
+struct EnrollmentTopic {
+    id: String,
+    state: String,
+    participant: bool,
+}
+
+#[derive(Deserialize)]
+struct EnrollmentGrant {
+    #[serde(flatten)]
+    grant: Grant,
+    runtime: Option<GrantRuntime>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    subscription: Option<InboxSubscription>,
+}
+
+#[derive(Deserialize)]
+struct InboxSubscription {
+    types: Vec<String>,
+    #[serde(default)]
+    webhook_url: String,
+}
+
+impl InboxSubscription {
+    fn compatible(&self) -> bool {
+        self.webhook_url.is_empty()
+            && self.types.iter().any(|kind| kind == INBOX_TYPES[0])
+            && (self.types.len() == 1
+                || (self.types.len() == 2 && self.types.iter().any(|kind| kind == INBOX_TYPES[1])))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Prepared {
+    id: String,
+    repo: PathBuf,
+    state_dir: PathBuf,
+    baseline: String,
+    #[serde(default)]
+    connection_id: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    enrollment_pending: bool,
+}
+
+#[derive(Deserialize)]
+struct GrantRuntime {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct EnrollmentGrantPage {
+    items: Vec<EnrollmentGrant>,
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagedBinding {
+    id: String,
+    api_origin: String,
+    sender_id: String,
+    connection_id: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    topic_id: String,
+    #[serde(default)]
+    revision: u64,
+}
+
+struct EnrollmentSession<'a> {
+    profile: &'a Profile,
+    sessions: ipc::Sessions,
+    revision: ipc::SessionRevision,
+}
+
+impl<'a> EnrollmentSession<'a> {
+    fn capture(config: &Path, profile: &'a Profile) -> Result<Self, Failure> {
+        let sessions = ipc::Sessions::at(config.to_owned());
+        let (revision, _) = Self::selected_session(&sessions, profile)?;
+        Ok(Self {
+            profile,
+            sessions,
+            revision,
+        })
+    }
+
+    fn selected_session(
+        sessions: &ipc::Sessions,
+        profile: &Profile,
+    ) -> Result<(ipc::SessionRevision, DateTime<Utc>), Failure> {
+        let (revision, record) = sessions
+            .inspect(&profile.base)
+            .map_err(|_| session_changed())?;
+        let record = record
+            .filter(|record| record.token == profile.token)
+            .ok_or_else(session_changed)?;
+        Ok((revision, record.expires_at))
+    }
+
+    fn check(&self) -> Result<DateTime<Utc>, Failure> {
+        let (revision, expires_at) = Self::selected_session(&self.sessions, self.profile)?;
+        (revision == self.revision)
+            .then_some(expires_at)
+            .ok_or_else(session_changed)
+    }
+}
+
+impl Agents {
+    pub(crate) async fn lock_enrollment_for_logout(&self) -> impl Drop + '_ {
+        self.processes.lock().await
+    }
+
+    pub(crate) async fn manage(
+        &self,
+        projection: &Projection,
+        remote: &reqwest::Client,
+        profile: &Profile,
+        request: Request<Body>,
+    ) -> Result<Value, Failure> {
+        let cli_config = std::env::var_os("AGENT_SOCIAL_CONFIG_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(ipc::config_home);
+        self.manage_with_cli_config(projection, remote, profile, request, cli_config.as_deref())
+            .await
+    }
+
+    pub(super) async fn manage_with_cli_config(
+        &self,
+        projection: &Projection,
+        remote: &reqwest::Client,
+        profile: &Profile,
+        request: Request<Body>,
+        cli_config: Option<&Path>,
+    ) -> Result<Value, Failure> {
+        let action = managed_action(&request, profile)?.to_owned();
+        let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
+        if action == "access" {
+            let body = read_agent_json::<AccessRequest>(request).await?;
+            if !valid_alias(&body.options.id)
+                || !matches!(
+                    body.mode.as_str(),
+                    "read-only" | "workspace-read" | "workspace-full"
+                )
+                || (cfg!(windows) && body.mode != "read-only")
+            {
+                return Err(invalid());
+            }
+            return self
+                .change_access(projection, remote, profile, body, cli_config)
+                .await
+                .inspect_err(|failure| {
+                    if failure.status == StatusCode::UNAUTHORIZED {
+                        let _ = projection.invalidate(profile, None);
+                    }
+                });
+        }
+        let body = read_agent_json::<EnrollmentRequest>(request).await?;
+        let options = &body.options;
+        if !valid_alias(&options.id)
+            || (options.connection_id.is_empty() && !options.device_id.is_empty())
+        {
+            return Err(invalid());
+        }
+        if action == "create" {
+            let result = timeout(
+                Duration::from_secs(90),
+                self.create_managed(projection, remote, profile, body, cli_config),
+            )
+            .await
+            .unwrap_or_else(|_| Err(unconfirmed()));
+            return result.inspect_err(|failure| {
+                if failure.status == StatusCode::UNAUTHORIZED {
+                    let _ = projection.invalidate(profile, None);
+                }
+            });
+        }
+        let _worker_lifecycle = if action == "resume" {
+            Some(self.processes.lock().await)
+        } else {
+            None
+        };
+        let verified = timeout(UPSTREAM_TIMEOUT, async {
+            let owner = live_owner(remote, profile).await?;
+            let resumed = if action == "resume" {
+                let connection = managed_binding(projection, &profile.base, &owner, &options.id)?
+                    .ok_or_else(connection_missing)?
+                    .connection_id;
+                let grant = lookup_grant(remote, profile, &connection)
+                    .await?
+                    .ok_or_else(connection_missing)?;
+                if grant.revoked_at.is_some()
+                    || self.enrollment_blocked(projection, &profile.base, &connection)?
+                {
+                    return Err(resume_revoked());
+                }
+                if grant.expires_at.ok_or_else(unconfirmed)? <= chrono::Utc::now() {
+                    return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
+                }
+                Some(connection)
+            } else {
+                None
+            };
+            Ok((owner, resumed))
+        })
+        .await
+        .unwrap_or_else(|_| Err(unconfirmed()));
+        let (owner, resumed) = verified.inspect_err(|error| {
+            if error.status == StatusCode::UNAUTHORIZED {
+                let _ = projection.invalidate(profile, None);
+            }
+        })?;
+        let mut payload = serde_json::to_value(body).map_err(|_| invalid())?;
+        payload["action"] = Value::String(action);
+        let result = self
+            .worker
+            .manage(
+                &profile.base,
+                &owner,
+                serde_json::to_vec(&payload).map_err(|_| invalid())?,
+            )
+            .await?;
+        if let Some(connection) = resumed
+            && self.confirmed_revoked(&profile.base, &connection)
+        {
+            return Err(resume_revoked());
+        }
+        Ok(result)
+    }
+
+    async fn change_access(
+        &self,
+        projection: &Projection,
+        remote: &reqwest::Client,
+        profile: &Profile,
+        request: AccessRequest,
+        cli_config: Option<&Path>,
+    ) -> Result<Value, Failure> {
+        let session = EnrollmentSession::capture(cli_config.ok_or_else(session_changed)?, profile)?;
+        let _lifecycle = timeout(UPSTREAM_TIMEOUT, self.processes.lock())
+            .await
+            .map_err(|_| unconfirmed())?;
+        let _session_lock = session
+            .sessions
+            .try_hold(&profile.base)
+            .map_err(|_| session_changed())?;
+        session.check()?;
+        let alias = request.options.id;
+        let (owner, binding, expires_at) = timeout(UPSTREAM_TIMEOUT, async {
+            let owner = live_owner(remote, profile).await?;
+            let binding = managed_binding(projection, &profile.base, &owner, &alias)?
+                .ok_or_else(connection_missing)?;
+            let grant = lookup_grant(remote, profile, &binding.connection_id)
+                .await?
+                .ok_or_else(connection_missing)?;
+            if grant.revoked_at.is_some()
+                || self.enrollment_blocked(projection, &profile.base, &binding.connection_id)?
+            {
+                return Err(resume_revoked());
+            }
+            let expires_at = grant.expires_at.ok_or_else(unconfirmed)?;
+            if expires_at <= Utc::now() {
+                return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
+            }
+            if !valid_id(&binding.device_id, "dev_")
+                || !valid_id(&binding.topic_id, "topic_")
+                || grant.topic_id != binding.topic_id
+                || grant
+                    .device
+                    .is_none_or(|device| device.id != binding.device_id)
+            {
+                return Err(grant_mismatch());
+            }
+            Ok((owner, binding, expires_at))
+        })
+        .await
+        .map_err(|_| unconfirmed())??;
+        let publish_before = session.check()?.min(expires_at);
+        let payload = json!({"action":"access", "mode":request.mode, "publishBefore":publish_before,
+            "options":{"id":alias,"connectionId":binding.connection_id,"expectedRevision":binding.revision}});
+        let result = self
+            .worker
+            .manage(
+                &profile.base,
+                &owner,
+                serde_json::to_vec(&payload).map_err(|_| unconfirmed())?,
+            )
+            .await?;
+        let receipt = json!({"id":alias, "workspace_access":request.mode});
+        if result != receipt {
+            return Err(unconfirmed());
+        }
+        Ok(receipt)
+    }
+
+    async fn create_managed(
+        &self,
+        projection: &Projection,
+        remote: &reqwest::Client,
+        profile: &Profile,
+        mut request: EnrollmentRequest,
+        cli_config: Option<&Path>,
+    ) -> Result<Value, Failure> {
+        let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
+        let options = &mut request.options;
+        let adopting = !options.connection_id.is_empty();
+        if request.reuse
+            || !request.mode.is_empty()
+            || !request.initial_files.is_empty()
+            || !valid_id(&options.topic_id, "topic_")
+            || !options.device_id.is_empty()
+            || adopting == options.credential_file.is_empty()
+            || (adopting && !valid_id(&options.connection_id, "agtc_"))
+            || !Path::new(&options.repo).is_absolute()
+        {
+            return Err(invalid());
+        }
+        options.name = options.name.trim().to_owned();
+        if options.name.is_empty() {
+            options.name.clone_from(&options.id);
+        }
+        options.description = options.description.trim().to_owned();
+        if [&options.name, &options.description]
+            .iter()
+            .any(|text| text.contains(&profile.token))
+        {
+            return Err(invalid());
+        }
+        if options.harness.is_empty() {
+            options.harness = "jcode".into();
+        }
+        if cfg!(windows) && (options.harness != "jcode" || options.workspace_read) {
+            return Err(invalid());
+        }
+        let (specified_id, specified_file) = (
+            std::mem::take(&mut options.connection_id),
+            std::mem::take(&mut options.credential_file),
+        );
+        let config = cli_config.ok_or_else(session_changed)?;
+        let session = EnrollmentSession::capture(config, profile)?;
+        let _lifecycle = self.processes.lock().await;
+        let _session_lock = session
+            .sessions
+            .try_hold(&profile.base)
+            .map_err(|_| session_changed())?;
+        session.check()?;
+        let owner = live_owner(remote, profile).await?;
+        check_topic(remote, profile, &request.options.topic_id).await?;
+        request.reuse = true;
+        request.initialize_repo = false;
+        session.check()?;
+        let prepare = self
+            .worker
+            .manage(
+                &profile.base,
+                &owner,
+                worker_request(&request, "prepare", None)?,
+            )
+            .await?;
+        let prepared: Prepared = serde_json::from_value(prepare).map_err(|_| unconfirmed())?;
+        let options = &mut request.options;
+        let expected_runtime = self.worker_state_root(projection)?;
+        if prepared.id != options.id
+            || prepared.state_dir != expected_runtime
+            || prepared.repo != Path::new(&options.repo)
+            || prepared.baseline.is_empty()
+            || (!prepared.connection_id.is_empty() && !valid_id(&prepared.connection_id, "agtc_"))
+            || (prepared.enrollment_pending && prepared.connection_id.is_empty())
+            || (adopting
+                && !prepared.connection_id.is_empty()
+                && prepared.connection_id != specified_id)
+        {
+            return Err(invalid());
+        }
+
+        session.check()?;
+        let config = config.canonicalize().map_err(|_| device_storage())?;
+        options.device_id = ensure_device_id(&config, &profile.base)?;
+        if !prepared.connection_id.is_empty() && prepared.device_id != options.device_id {
+            return Err(device_conflict());
+        }
+        options.baseline = prepared.baseline;
+        let key = format!(
+            "launch-{}",
+            ipc::digest(
+                &[
+                    &profile.base,
+                    &owner,
+                    &options.device_id,
+                    &options.topic_id,
+                    &options.repo,
+                    &options.id,
+                ]
+                .map(String::as_str)
+                .join("\0")
+            )
+        );
+        let file = if adopting {
+            PathBuf::from(specified_file)
+        } else {
+            config.join(format!("{key}.token"))
+        };
+        let file = external_credential(&file, &prepared.repo, &prepared.state_dir)?;
+        options.credential_file = file.to_str().ok_or_else(credential_unavailable)?.to_owned();
+        options.connection_id = match read_launch_token(&file)? {
+            Some(token) => {
+                authenticate_enrollment(remote, profile, &options.topic_id, &token).await?
+            }
+            None if !adopting && prepared.connection_id.is_empty() => {
+                issue_grant(remote, &session, options, &file, &key).await?
+            }
+            None => {
+                return Err(credential_unavailable_for(if adopting {
+                    &specified_id
+                } else {
+                    &prepared.connection_id
+                }));
+            }
+        };
+        if (adopting && options.connection_id != specified_id)
+            || (!prepared.connection_id.is_empty()
+                && prepared.connection_id != options.connection_id)
+        {
+            return Err(grant_mismatch());
+        }
+        let current = self
+            .verified_launch_grant(
+                projection,
+                remote,
+                profile,
+                options,
+                false,
+                !prepared.connection_id.is_empty() && !prepared.enrollment_pending,
+            )
+            .await?;
+        let grant_path = format!("{GRANTS}/{}", options.connection_id);
+        if current.subscription.is_none() {
+            session.check()?;
+            let response = enrollment_api(
+                remote,
+                profile,
+                Method::POST,
+                &format!("{grant_path}/subscription"),
+            )
+            .json(&json!({"types":INBOX_TYPES}))
+            .send()
+            .await
+            .map_err(|_| unconfirmed())?;
+            let response = check_enrollment_response(response, "human")?;
+            match (
+                response.status(),
+                single_header(response.headers(), ipc::ERROR_CODE),
+            ) {
+                (StatusCode::NO_CONTENT, None) => (),
+                (StatusCode::CONFLICT, Some("subscription_exists")) => {
+                    let existing =
+                        lookup_enrollment_grant(remote, profile, &options.connection_id).await?;
+                    if !existing
+                        .subscription
+                        .is_some_and(|inbox| inbox.compatible())
+                    {
+                        return Err(subscription_conflict());
+                    }
+                }
+                _ => return Err(unconfirmed()),
+            }
+        }
+        if current.grant.device.is_none() {
+            session.check()?;
+            let response = enrollment_api(
+                remote,
+                profile,
+                Method::PUT,
+                &format!("{grant_path}/device"),
+            )
+            .json(&json!({"device_id":options.device_id,"device_name":device_name(&profile.token)}))
+            .send()
+            .await
+            .map_err(|_| unconfirmed())?;
+            let response = check_enrollment_response(response, "human")?;
+            if response.status() == StatusCode::CONFLICT {
+                return Err(device_conflict());
+            }
+            let device: GrantDevice = upstream_json(response).await?;
+            if device.id != options.device_id {
+                return Err(unconfirmed());
+            }
+        }
+        let mention_path = format!(
+            "/v1/topics/{}/mentions?q={}",
+            options.topic_id, options.connection_id
+        );
+        let mentions: Value =
+            upstream_json(upstream(remote, profile, Method::GET, &mention_path, None).await?)
+                .await?;
+        if !mentions["items"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["id"] == options.connection_id && item["type"] == "agent")
+        }) {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_not_mentionable"));
+        }
+        if live_owner(remote, profile).await? != owner {
+            return Err(session_changed());
+        }
+        check_topic(remote, profile, &options.topic_id).await?;
+        let current = self
+            .verified_launch_grant(
+                projection,
+                remote,
+                profile,
+                options,
+                true,
+                !prepared.connection_id.is_empty() && !prepared.enrollment_pending,
+            )
+            .await?;
+        let inbox = current.subscription.ok_or_else(subscription_conflict)?;
+
+        let publish_before = session.check()?;
+        let result = self
+            .worker
+            .manage(
+                &profile.base,
+                &owner,
+                worker_request(&request, "add", Some(publish_before))?,
+            )
+            .await?;
+        let options = &request.options;
+        let access = if options.workspace_read {
+            "workspace-read"
+        } else {
+            "read-only"
+        };
+        let workspace = prepared.state_dir.join(format!("worktree-{}", options.id));
+        if result["id"] != options.id
+            || result["baseline"] != options.baseline
+            || result["harness"] != options.harness
+            || result["workspaceAccess"] != access
+            || result["workspace"]
+                .as_str()
+                .is_none_or(|path| Path::new(path) != workspace)
+        {
+            return Err(unconfirmed());
+        }
+        if self.enrollment_blocked(projection, &profile.base, &options.connection_id)? {
+            return Err(grant_mismatch());
+        }
+        Ok(
+            json!({"id":options.id,"connection_id":options.connection_id,"device_id":options.device_id,
+            "topic_id":options.topic_id,"harness":options.harness,"baseline":options.baseline,
+            "workspace":workspace,"workspace_access":access,"registered":true,"subscribed":true,
+            "agent_dm":inbox.types.iter().any(|kind| kind == INBOX_TYPES[1])}),
+        )
+    }
+
+    async fn verified_launch_grant(
+        &self,
+        projection: &Projection,
+        remote: &reqwest::Client,
+        profile: &Profile,
+        options: &EnrollmentOptions,
+        require_binding: bool,
+        same_local_binding: bool,
+    ) -> Result<EnrollmentGrant, Failure> {
+        let current = lookup_enrollment_grant(remote, profile, &options.connection_id).await?;
+        if current
+            .grant
+            .device
+            .as_ref()
+            .is_some_and(|device| device.id != options.device_id)
+        {
+            return Err(device_conflict());
+        }
+        if !current.matches_options(options, require_binding)
+            || self.enrollment_blocked(projection, &profile.base, &current.grant.id)?
+        {
+            return Err(grant_mismatch());
+        }
+        if !same_local_binding
+            && current
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.status == "online")
+        {
+            return Err(Failure::new(StatusCode::CONFLICT, "runtime_already_online"));
+        }
+        if current
+            .subscription
+            .as_ref()
+            .is_some_and(|inbox| !inbox.compatible())
+        {
+            return Err(subscription_conflict());
+        }
+        Ok(current)
+    }
+
+    fn worker_state_root(&self, projection: &Projection) -> Result<PathBuf, Failure> {
+        db(projection)?
+            .path()
+            .and_then(|path| Path::new(path).parent())
+            .and_then(|directory| directory.canonicalize().ok())
+            .ok_or_else(runtime_unavailable)
+    }
+
+    fn enrollment_blocked(
+        &self,
+        projection: &Projection,
+        base: &str,
+        connection_id: &str,
+    ) -> Result<bool, Failure> {
+        if self.confirmed_revoked(base, connection_id) {
+            return Ok(true);
+        }
+        let db = db(projection)?;
+        if revocation::persisted_stamp(&db, base, connection_id)
+            .map_err(|_| cache_error())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roster_tombstones WHERE api_base=? AND connection_id=?)",
+            params![base, connection_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| cache_error())
+    }
+}
+
+fn valid_alias(alias: &str) -> bool {
+    alias.len() <= 40
+        && alias.starts_with(|letter: char| letter.is_ascii_lowercase())
+        && alias
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
+fn worker_request(
+    request: &EnrollmentRequest,
+    action: &str,
+    publish_before: Option<DateTime<Utc>>,
+) -> Result<Vec<u8>, Failure> {
+    let mut payload = serde_json::to_value(request).map_err(|_| unconfirmed())?;
+    payload["action"] = json!(action);
+    if let Some(deadline) = publish_before {
+        payload["publishBefore"] = json!(deadline);
+    }
+    serde_json::to_vec(&payload).map_err(|_| unconfirmed())
+}
+
+async fn check_topic(remote: &reqwest::Client, profile: &Profile, id: &str) -> Result<(), Failure> {
+    let path = format!("/v1/topics/{id}");
+    let response = upstream(remote, profile, Method::GET, &path, None).await?;
+    let denied = || Failure::new(StatusCode::FORBIDDEN, "topic_not_open_for_agent");
+    if matches!(
+        response.status(),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ) {
+        return Err(denied());
+    }
+    let topic: EnrollmentTopic = upstream_json(response).await?;
+    if topic.id != id || topic.state != "open" || !topic.participant {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn enrollment_api(
+    remote: &reqwest::Client,
+    profile: &Profile,
+    method: Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    remote
+        .request(method, format!("{}{path}", profile.base))
+        .timeout(UPSTREAM_TIMEOUT)
+        .bearer_auth(&profile.token)
+        .header(ipc::EXPECT_ACTOR, "human")
+        .header(header::ACCEPT, "application/json")
+}
+
+fn check_enrollment_response(
+    response: reqwest::Response,
+    actor: &str,
+) -> Result<reqwest::Response, Failure> {
+    if actor == "human"
+        && response.status() == StatusCode::UNAUTHORIZED
+        && single_header(response.headers(), ipc::ERROR_CODE) == Some("unauthorized")
+    {
+        return Err(unauthorized());
+    }
+    if single_header(response.headers(), ipc::ACTOR) != Some(actor) {
+        return Err(unconfirmed());
+    }
+    Ok(response)
+}
+
+async fn authenticate_enrollment(
+    remote: &reqwest::Client,
+    profile: &Profile,
+    topic: &str,
+    token: &str,
+) -> Result<String, Failure> {
+    let response = remote
+        .get(format!("{}{IDENTITY}", profile.base))
+        .timeout(UPSTREAM_TIMEOUT)
+        .bearer_auth(token)
+        .header(ipc::EXPECT_ACTOR, "agent")
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|_| unconfirmed())?;
+    if response.status().is_client_error() {
+        return Err(credential_unavailable());
+    }
+    let identity: Identity = upstream_json(check_enrollment_response(response, "agent")?).await?;
+    let actor = identity.actor;
+    if actor.kind != "agent" || actor.topic_id != topic || !valid_id(&actor.id, "agtc_") {
+        return Err(grant_mismatch());
+    }
+    Ok(actor.id)
+}
+
+async fn issue_grant(
+    remote: &reqwest::Client,
+    session: &EnrollmentSession<'_>,
+    options: &EnrollmentOptions,
+    file: &Path,
+    key: &str,
+) -> Result<String, Failure> {
+    #[derive(Deserialize)]
+    struct CreatedGrant {
+        #[serde(flatten)]
+        row: EnrollmentGrant,
+        token: Option<String>,
+    }
+    let parent = file.parent().ok_or_else(credential_unavailable)?;
+    session.check()?;
+    let mut destination = private_temp_file(parent).map_err(|_| credential_unavailable())?;
+    session.check()?;
+    let response = enrollment_api(remote, session.profile, Method::POST, GRANTS)
+        .header("idempotency-key", key)
+        .json(&json!({"name":options.name,"description":options.description,"topic_id":options.topic_id,"scopes":LAUNCH_SCOPES}))
+        .send().await.map_err(|_| unconfirmed())?;
+    let mut response = check_enrollment_response(response, "human")?;
+    let replay = match response.status() {
+        StatusCode::CREATED | StatusCode::OK
+            if !response.headers().contains_key(ipc::ERROR_CODE) =>
+        {
+            response.status() == StatusCode::OK
+        }
+        StatusCode::CONFLICT => {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "agent_creation_conflict",
+            ));
+        }
+        _ => return Err(unconfirmed()),
+    };
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unconfirmed())? {
+        if chunk.len() > BODY_LIMIT - data.len() {
+            return Err(unconfirmed());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let CreatedGrant { row, token } = serde_json::from_slice(&data).map_err(|_| unconfirmed())?;
+    if !valid_id(&row.grant.id, "agtc_") || !row.matches_creation(options) {
+        return Err(unconfirmed());
+    }
+    if replay {
+        if token.is_some()
+            || row.grant.expires_at.is_none()
+            || row
+                .grant
+                .revoked_at
+                .as_deref()
+                .is_some_and(|stamp| !revocation_stamp(stamp))
+        {
+            return Err(unconfirmed());
+        }
+        return Err(credential_unavailable_for(&row.grant.id));
+    }
+    let token = token
+        .filter(|token| valid_launch_token(token))
+        .ok_or_else(unconfirmed)?;
+    if !row.grant.allows_enrollment(options, false) || row.grant.device.is_some() {
+        return Err(unconfirmed());
+    }
+    session.check()?;
+    writeln!(destination, "{token}")
+        .and_then(|()| destination.as_file().sync_all())
+        .map_err(|_| credential_unavailable_for(&row.grant.id))?;
+    publish_private_file(destination, file)
+        .map_err(|_| credential_unavailable_for(&row.grant.id))?;
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| credential_unavailable_for(&row.grant.id))?;
+    Ok(row.grant.id)
+}
+
+fn external_credential(path: &Path, repo: &Path, runtime: &Path) -> Result<PathBuf, Failure> {
+    if !path.is_absolute() {
+        return Err(credential_unavailable());
+    }
+    let directory = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .ok_or_else(credential_unavailable)?;
+    let resolved = directory.join(path.file_name().ok_or_else(credential_unavailable)?);
+    if [repo, runtime]
+        .iter()
+        .any(|root| resolved.starts_with(root) || path.starts_with(root))
+    {
+        return Err(credential_unavailable());
+    }
+    Ok(resolved)
+}
+
+fn valid_launch_token(token: &str) -> bool {
+    token.strip_prefix("as_a_").is_some_and(|secret| {
+        secret.len() == 43
+            && URL_SAFE_NO_PAD
+                .decode(secret)
+                .is_ok_and(|bytes| bytes.len() == 32)
+    })
+}
+
+fn read_launch_token(file: &Path) -> Result<Option<String>, Failure> {
+    match ipc::read_private(file, 1024) {
+        Ok(data) => std::str::from_utf8(&data)
+            .ok()
+            .map(str::trim)
+            .filter(|token| valid_launch_token(token))
+            .map(|token| Some(token.to_owned()))
+            .ok_or_else(credential_unavailable),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(credential_unavailable()),
+    }
+}
+
+fn ensure_device_id(config: &Path, base: &str) -> Result<String, Failure> {
+    let path = config.join(format!("device-{}.id", ipc::digest(base)));
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut temporary = private_temp_file(config).map_err(|_| device_storage())?;
+            write!(temporary, "dev_{}", Uuid::new_v4().simple())
+                .and_then(|()| temporary.as_file().sync_all())
+                .map_err(|_| device_storage())?;
+            if let Err(error) = publish_private_file(temporary, &path)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(device_storage());
+            }
+        }
+        Err(_) => return Err(device_storage()),
+        Ok(_) => (),
+    }
+    #[cfg(unix)]
+    fs::File::open(config)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| device_storage())?;
+    local_device_id(Some(config), base)
+}
+
+fn private_temp_file(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    #[cfg(unix)]
+    return tempfile::NamedTempFile::new_in(directory);
+    #[cfg(windows)]
+    tempfile::Builder::new().make_in(directory, ipc::windows::create_private_file)
+}
+
+fn publish_private_file(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return temporary
+        .persist_noclobber(path)
+        .map(drop)
+        .map_err(|error| error.error);
+    #[cfg(windows)]
+    ipc::windows::hold_private_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.publish_file(
+        temporary
+            .path()
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?,
+        path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+    )
+}
+
+fn device_name(human_token: &str) -> String {
+    #[cfg(unix)]
+    let hostname = {
+        let mut bytes = [0_u8; 256];
+        (unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0)
+            .then(|| {
+                std::ffi::CStr::from_bytes_until_nul(&bytes)
+                    .ok()?
+                    .to_str()
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
+    #[cfg(windows)]
+    let hostname = std::env::var("COMPUTERNAME").ok();
+    hostname
+        .filter(|label| {
+            !label.is_empty()
+                && label.len() <= 80
+                && !label.contains(human_token)
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        })
+        .unwrap_or_else(|| "Local device".into())
+}
+
+fn credential_unavailable() -> Failure {
+    Failure::new(StatusCode::CONFLICT, "agent_credential_unavailable")
+}
+
+fn credential_unavailable_for(id: &str) -> Failure {
+    let mut failure = credential_unavailable();
+    failure.connection_id = valid_id(id, "agtc_").then(|| id.to_owned());
+    failure
+}
+
+pub(super) fn session_changed() -> Failure {
+    Failure::new(StatusCode::CONFLICT, "session_changed")
+}
+
+fn grant_mismatch() -> Failure {
+    Failure::new(StatusCode::FORBIDDEN, "agent_grant_mismatch")
+}
+
+fn subscription_conflict() -> Failure {
+    Failure::new(StatusCode::CONFLICT, "subscription_conflict")
+}
+
+fn device_conflict() -> Failure {
+    Failure::new(StatusCode::CONFLICT, "runtime_device_conflict")
+}
+
+fn device_storage() -> Failure {
+    Failure::new(StatusCode::SERVICE_UNAVAILABLE, "device_id_storage_error")
+}
+
+async fn lookup_enrollment_grant(
+    remote: &reqwest::Client,
+    profile: &Profile,
+    id: &str,
+) -> Result<EnrollmentGrant, Failure> {
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut found = None;
+    loop {
+        let response = upstream(remote, profile, Method::GET, GRANTS, cursor.as_deref()).await?;
+        let page: EnrollmentGrantPage = upstream_json(response).await?;
+        if page.items.len() > 100 || (page.has_more && page.items.is_empty()) {
+            return Err(unconfirmed());
+        }
+        for row in page.items {
+            if !valid_id(&row.grant.id, "agtc_")
+                || row
+                    .grant
+                    .revoked_at
+                    .as_deref()
+                    .is_some_and(|stamp| !revocation_stamp(stamp))
+            {
+                return Err(unconfirmed());
+            }
+            if row.grant.id == id && found.replace(row).is_some() {
+                return Err(unconfirmed());
+            }
+        }
+        if !page.has_more {
+            return found.ok_or_else(connection_missing);
+        }
+        if page.next_cursor.is_empty()
+            || page.next_cursor.len() > 1024
+            || !seen.insert(page.next_cursor.clone())
+        {
+            return Err(unconfirmed());
+        }
+        cursor = Some(page.next_cursor);
+    }
+}
+
+fn local_device_id(cli_config: Option<&Path>, base: &str) -> Result<String, Failure> {
+    let directory = cli_config.ok_or_else(device_storage)?;
+    ipc::private_dir(directory, false).map_err(|_| device_storage())?;
+    let path = directory.join(format!("device-{}.id", ipc::digest(base)));
+    let data = ipc::read_private(&path, 36).map_err(|_| device_storage())?;
+    String::from_utf8(data)
+        .ok()
+        .filter(|device| valid_id(device, "dev_"))
+        .ok_or_else(device_storage)
+}
+
+fn managed_binding(
+    projection: &Projection,
+    base: &str,
+    owner: &str,
+    alias: &str,
+) -> Result<Option<ManagedBinding>, Failure> {
+    let directory = db(projection)?
+        .path()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .and_then(Path::parent)
+        .ok_or_else(runtime_unavailable)?
+        .to_owned();
+    ipc::private_dir(&directory, false).map_err(|_| runtime_unavailable())?;
+    let data = match ipc::read_private(&directory.join("managed-agents.json"), 1 << 20) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(runtime_unavailable()),
+    };
+    let bindings: Vec<ManagedBinding> =
+        serde_json::from_slice(&data).map_err(|_| runtime_unavailable())?;
+    if bindings.len() > 64 {
+        return Err(runtime_unavailable());
+    }
+    let mut matching = bindings.into_iter().filter(|binding| binding.id == alias);
+    let Some(binding) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() || !valid_id(&binding.connection_id, "agtc_") {
+        return Err(runtime_unavailable());
+    }
+    Ok((binding.api_origin == base && binding.sender_id == owner).then_some(binding))
+}
+
+fn resume_revoked() -> Failure {
+    Failure::new(StatusCode::FORBIDDEN, "agent_grant_revoked")
+}
+
+impl Grant {
+    fn matches_scope(&self, topic: &str) -> bool {
+        self.topic_id == topic
+            && self.scopes.len() == LAUNCH_SCOPES.len()
+            && LAUNCH_SCOPES
+                .iter()
+                .all(|scope| self.scopes.iter().any(|owned| owned == scope))
+    }
+
+    fn allows_enrollment(&self, options: &EnrollmentOptions, require_binding: bool) -> bool {
+        self.revoked_at.is_none()
+            && self
+                .expires_at
+                .is_some_and(|expires| expires > chrono::Utc::now())
+            && self.matches_scope(&options.topic_id)
+            && self
+                .device
+                .as_ref()
+                .map_or(!require_binding, |device| device.id == options.device_id)
+    }
+}
+
+impl EnrollmentGrant {
+    fn matches_creation(&self, options: &EnrollmentOptions) -> bool {
+        self.name == options.name
+            && self.description == options.description
+            && self.grant.matches_scope(&options.topic_id)
+    }
+
+    fn matches_options(&self, options: &EnrollmentOptions, require_binding: bool) -> bool {
+        self.matches_creation(options) && self.grant.allows_enrollment(options, require_binding)
+    }
+}
+
+#[cfg(all(test, unix, feature = "worker-candidate"))]
+mod access_tests {
+    use super::*;
+    use axum::{Json, Router, response::IntoResponse};
+    use std::{
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        sync::Arc,
+    };
+
+    #[tokio::test]
+    async fn access_checks_the_live_owner_and_binding_without_upstream_mutations() {
+        const ALIAS: &str = "tracedown";
+        const OWNER: &str = "usr_01010101010101010101010101010101";
+        const CONNECTION: &str = "agtc_02020202020202020202020202020202";
+        const DEVICE: &str = "dev_03030303030303030303030303030303";
+        const TOPIC: &str = "topic_04040404040404040404040404040404";
+        const GRANT_EXPIRY: &str = "2098-01-01T00:00:00Z";
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let router = Router::new().fallback(move |request: Request<Body>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                let path = request.uri().path();
+                captured.lock().unwrap().push(request.method().clone());
+                assert_eq!(single_header(request.headers(), ipc::EXPECT_ACTOR), Some("human"));
+                let token = single_header(request.headers(), header::AUTHORIZATION.as_str());
+                let value = match (request.method(), path) {
+                    (&Method::GET, IDENTITY) => {
+                        let owner = if token == Some("Bearer as_h_foreign") {
+                            "usr_05050505050505050505050505050505"
+                        } else { OWNER };
+                        json!({"actor":{"type":"human","id":owner}})
+                    }
+                    (&Method::GET, GRANTS) => {
+                        let expiry = if token == Some("Bearer as_h_expired") {
+                            "2000-01-01T00:00:00Z"
+                        } else { GRANT_EXPIRY };
+                        let revoked = (token == Some("Bearer as_h_revoked")).then_some("2026-12-01T00:00:00Z");
+                        let device = if token == Some("Bearer as_h_unbound") {json!(null)} else {json!({"id":DEVICE})};
+                        json!({"items":[{"id":CONNECTION,"topic_id":TOPIC,"device":device,"expires_at":expiry,"revoked_at":revoked}],"has_more":false})
+                    }
+                    _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                };
+                ([(ipc::ACTOR, "human")], Json(value)).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let private = || {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        };
+        let runtime = private();
+        let config = private();
+        let manifest = json!([{"id":ALIAS,"apiOrigin":base,"senderId":OWNER,"connectionId":CONNECTION,
+            "deviceId":DEVICE,"topicId":TOPIC,"revision":17}]);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(runtime.path().join("managed-agents.json"))
+            .unwrap();
+        serde_json::to_writer(file, &manifest).unwrap();
+        let worker = runtime.path().join("worker-fixture");
+        fs::write(
+            &worker,
+            concat!(
+                "#!/bin/sh\n",
+                "test \"$2\" = manage || exit 2\n",
+                "printf '%s %s' \"$3\" \"$4\" > \"$1/access-actor\"\n",
+                "/bin/cat > \"$1/access-request\" || exit 1\n",
+                "printf '%s' '{\"id\":\"tracedown\",\"workspace_access\":\"workspace-full\"}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let agents = Agents::with_test_worker(runtime.path().to_owned(), worker);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let projection = Projection::open(
+            Connection::open(runtime.path().join("projection")).unwrap(),
+            client.clone(),
+        )
+        .unwrap();
+        let sessions = ipc::Sessions::at(config.path().to_owned());
+        for (token, expected_error) in [
+            ("as_h_foreign", Some("connection_not_found")),
+            ("as_h_expired", Some("agent_grant_expired")),
+            ("as_h_revoked", Some("agent_grant_revoked")),
+            ("as_h_unbound", Some("agent_grant_mismatch")),
+            ("as_h_owner", None),
+        ] {
+            sessions
+                .write(
+                    &base,
+                    &ipc::Session {
+                        token: token.into(),
+                        expires_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+                    },
+                )
+                .unwrap();
+            let profile = Profile::new(&base, token).unwrap();
+            let request = Request::post("/local/v1/managed-agents/access")
+                .header(ipc::EXPECT_ACTOR, "human")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"options":{"id":ALIAS},"mode":"workspace-full"}).to_string(),
+                ))
+                .unwrap();
+            let result = agents
+                .manage_with_cli_config(
+                    &projection,
+                    &client,
+                    &profile,
+                    request,
+                    Some(config.path()),
+                )
+                .await;
+            if let Some(expected) = expected_error {
+                assert_eq!(result.unwrap_err().code, expected);
+                assert!(!runtime.path().join("access-request").exists());
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"id":ALIAS,"workspace_access":"workspace-full"})
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(runtime.path().join("access-actor")).unwrap(),
+            format!("{base} {OWNER}")
+        );
+        let payload: Value =
+            serde_json::from_slice(&fs::read(runtime.path().join("access-request")).unwrap())
+                .unwrap();
+        assert_eq!(
+            payload,
+            json!({"action":"access","mode":"workspace-full","publishBefore":GRANT_EXPIRY,
+            "options":{"id":ALIAS,"connectionId":CONNECTION,"expectedRevision":17}})
+        );
+        assert_eq!(*requests.lock().unwrap(), vec![Method::GET; 9]);
+        server.abort();
+    }
+}

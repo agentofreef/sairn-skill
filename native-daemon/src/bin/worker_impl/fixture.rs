@@ -1,0 +1,712 @@
+use super::{
+    codex::{self, Turn, TurnResult},
+    inbox::{
+        self, Decision, Enrollment, Generation, InboxEvent, ReplyPolicy, RouteAccess, SourceMessage,
+    },
+    journal::{Journal, Stage, UNCONFIRMED},
+    local::Local,
+    worker_remote::{
+        AckStage, Delivery, DeliveryRoute, ExactMessage, Heartbeat, InboxCheckpoint, Preparation,
+        RemoteClient, RemoteError, Reply, ReplyMode, TopicAccess, TopicGuard, WorkspacePolicy,
+        WorkspacePresence,
+    },
+    worker_worktree::{self, CancelGitOnDrop},
+};
+use reqwest::Url;
+use serde_json::{Value, json};
+use std::{ffi::CString, io, net::Ipv4Addr, path::Path, time::Duration};
+use tokio::time::{self, Instant};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PRESENCE_INTERVAL: Duration = Duration::from_secs(12);
+
+pub(crate) fn loopback(base: &str) -> bool {
+    Url::parse(base).is_ok_and(|endpoint| {
+        endpoint.scheme() == "http"
+            && endpoint
+                .host_str()
+                .and_then(|host| host.parse::<Ipv4Addr>().ok())
+                .is_some_and(|host| host.is_loopback())
+            && endpoint.port().is_some()
+            && endpoint.path() == "/"
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none()
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && agent_social_local_ipc::normalize_base(base).as_deref() == Some(base)
+    })
+}
+
+pub(crate) fn supports_base(base: &str, release: bool) -> bool {
+    if cfg!(windows) && !cfg!(all(target_pointer_width = "64", feature = "native-worker")) {
+        return false;
+    }
+    loopback(base)
+        || (release
+            && agent_social_local_ipc::normalize_base(base).as_deref() == Some(base)
+            && Url::parse(base).is_ok_and(|url| url.scheme() == "https" && url.path() == "/"))
+}
+
+pub(crate) fn run(
+    directory: &Path,
+    base: &str,
+    connection: &str,
+    supervised: bool,
+    release: bool,
+) -> Result<()> {
+    if !supports_base(base, release) {
+        return Err("invalid Worker API origin".into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (closed, mut parent) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = closed.send(());
+    })?;
+    runtime.block_on(async move {
+        let local = Local::claim(directory, base, connection)?;
+        let owner = field(&local, "senderId")?;
+        let topic = field(&local, "topicId")?;
+        if !(local.config["harness"] == "codex" || release && local.config["harness"] == "jcode")
+            || local.config["workspaceAccess"] == "read-write"
+        {
+            return Err("unsupported Worker harness or workspace access".into());
+        }
+        if local.settings["contextMessages"].as_i64() != Some(0) {
+            return Err("bounded conversation history is not supported by this Worker".into());
+        }
+        let remote = tokio::select! {
+            biased;
+            _ = &mut parent => return Ok(()),
+            result = RemoteClient::new(base, &local.token, owner, connection, topic) => result?,
+        };
+        let enrollment = Enrollment::new(
+            owner,
+            connection,
+            topic,
+            field(&local, "id")?,
+            &local.workspace,
+        )
+        .map_err(|_| "invalid rehearsal enrollment")?;
+        let mut presence_due = supervised.then(Instant::now);
+        let mut preparing = None;
+        let result = tokio::select! {
+            biased;
+            _ = parent => Ok(()),
+            result = drive(&local, enrollment, &remote, &mut presence_due, &mut preparing) => result,
+        };
+        let _ = time::timeout(Duration::from_millis(750), async {
+            tokio::join!(async {
+                if let Some(raw) = preparing
+                    && let Ok(delivery) = remote.restore_delivery(&raw)
+                {
+                    let _ = remote.preparation(&delivery, Preparation::Cancel).await;
+                }
+            }, async {
+                if supervised {
+                    let _ = presence(&local, &remote, false).await;
+                }
+            });
+        }).await;
+        result
+    })
+}
+
+fn field<'config>(local: &'config Local, name: &str) -> Result<&'config str> {
+    local.config[name]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "incomplete rehearsal enrollment".into())
+}
+
+async fn drive(
+    local: &Local,
+    enrollment: Enrollment,
+    remote: &RemoteClient,
+    presence_due: &mut Option<Instant>,
+    preparing: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    loop {
+        local.still_current()?;
+        let result = next(local, &enrollment, remote, presence_due, preparing).await;
+        if matches!(result, Ok(true)) {
+            *preparing = None;
+        }
+        if presence_due.is_none() {
+            return result.map(|_| ());
+        }
+        match result {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<RemoteError>(),
+                    Some(
+                        RemoteError::Transport
+                            | RemoteError::UnconfirmedWrite
+                            | RemoteError::InboxChanged
+                    )
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn next(
+    local: &Local,
+    enrollment: &Enrollment,
+    remote: &RemoteClient,
+    presence_due: &mut Option<Instant>,
+    preparing: &mut Option<Vec<u8>>,
+) -> Result<bool> {
+    let journal = Journal::load(&local.state, field(local, "id")?, &local.identity)?;
+    let checkpoint = remote.checkpoint().await?;
+    if checkpoint.expired_through > journal.data.completed {
+        return Err("Agent Inbox retention gap; reconcile before resuming".into());
+    }
+    let delivery = match &journal.data.pending {
+        Some(pending) => Some(remote.restore_delivery(&serde_json::to_vec(&pending.event)?)?),
+        None => remote.pull(Some(&checkpoint.cursor)).await?.delivery,
+    };
+    if let Some(due) = presence_due
+        && Instant::now() >= *due
+    {
+        presence(local, remote, true).await?;
+        *due = Instant::now() + PRESENCE_INTERVAL;
+    }
+    let Some(delivery) = delivery else {
+        return Ok(false);
+    };
+    let process = process(
+        local, enrollment, remote, checkpoint, delivery, journal, preparing,
+    );
+    if let Some(due) = presence_due {
+        tokio::select! {
+            result = process => result?,
+            result = async {
+                loop {
+                    time::sleep_until(*due).await;
+                    local.still_current()?;
+                    match remote.checkpoint().await {
+                        Ok(_) => presence(local, remote, true).await?,
+                        Err(RemoteError::Transport | RemoteError::InboxChanged) => presence(local, remote, false).await?,
+                        Err(error) => return Err(error.into()),
+                    }
+                    *due = Instant::now() + PRESENCE_INTERVAL;
+                }
+            } => return result,
+        }
+    } else {
+        process.await?;
+    }
+    Ok(true)
+}
+
+async fn presence(local: &Local, remote: &RemoteClient, active: bool) -> Result<()> {
+    let alias = field(local, "id")?;
+    let name = CString::new(format!("managed-{alias}.view.json"))?;
+    let mut view = json!({
+        "id": alias, "repo": local.config["repo"], "workspace": local.workspace,
+        "baseline": local.config["baseline"], "revision": local.config["revision"].as_u64().unwrap_or(0),
+        "status": "connecting", "online": false,
+    });
+    if active {
+        local.still_current()?;
+    } else {
+        local.state.write(&name, &view)?;
+    }
+    if let Some(device_id) = local.config["deviceId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        let workspace = [WorkspacePresence {
+            id: alias,
+            name: alias,
+            policy: WorkspacePolicy::ReadOnly,
+            active,
+        }];
+        let receipt = time::timeout(
+            Duration::from_secs(2),
+            remote.heartbeat(Heartbeat {
+                device_id,
+                active,
+                workspaces: if active { &workspace } else { &[] },
+                agent_dm: true,
+            }),
+        )
+        .await;
+        if active && !matches!(receipt, Ok(Ok(()))) {
+            local.state.write(&name, &view)?;
+            return Ok(());
+        }
+    }
+    if active {
+        local.still_current()?;
+        view["status"] = json!("ready");
+        view["online"] = json!(true);
+        view["inboxReady"] = json!(true);
+        view["lastSeen"] = json!(chrono::Utc::now());
+        local.state.write(&name, &view)?;
+    }
+    Ok(())
+}
+
+async fn process(
+    local: &Local,
+    enrollment: &Enrollment,
+    remote: &RemoteClient,
+    checkpoint: InboxCheckpoint,
+    delivery: Delivery,
+    mut journal: Journal,
+    preparing: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    let event = InboxEvent::parse(delivery.raw()).map_err(|_| "invalid Agent Inbox event")?;
+    if delivery.sequence() <= journal.data.completed {
+        return Err("Inbox checkpoint moved behind the completed local turn".into());
+    }
+    if !matches!(
+        inbox::admit(enrollment, &event, RouteAccess::Unavailable, None),
+        Decision::Retry
+    ) || event.id() != delivery.id()
+        || event.sequence() != delivery.sequence()
+    {
+        return Err("Agent Inbox route rejected".into());
+    }
+    let mut turn_guard = local.turn_lock()?;
+    local.still_current()?;
+    if journal
+        .data
+        .pending
+        .as_ref()
+        .is_some_and(|pending| matches!(pending.stage, Stage::Ack { .. }))
+    {
+        return acknowledge(local, remote, &delivery, &mut journal).await;
+    }
+
+    let (generation, topic_access) = match delivery.route() {
+        DeliveryRoute::Direct {
+            membership_since, ..
+        } if checkpoint.agent_dm => (Generation::Direct { membership_since }, None),
+        DeliveryRoute::Topic { directed: true, .. } => match remote.topic_access(&delivery).await {
+            Ok(access) if access.policy_revision.is_some() => (
+                Generation::Topic {
+                    participation_since: access.participation_since,
+                    grant_started_at: access.extra_grant_started_at,
+                },
+                Some(access),
+            ),
+            Ok(_) => return discard_delivery(local, remote, &delivery, &mut journal).await,
+            Err(error) if stale(error) => {
+                return discard_delivery(local, remote, &delivery, &mut journal).await;
+            }
+            Err(error) => return Err(error.into()),
+        },
+        DeliveryRoute::Topic { .. } => {
+            return discard_delivery(local, remote, &delivery, &mut journal).await;
+        }
+        _ => return Err("Inbox event is outside the rehearsal scope".into()),
+    };
+    let exact = match remote.exact_message(&delivery).await {
+        Ok(message) => message,
+        Err(error) if stale(error) => {
+            return discard_delivery(local, remote, &delivery, &mut journal).await;
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let guard = match &topic_access {
+        Some(access) => json!([access.policy_revision, access.message_deletion_revision]),
+        None => Value::Null,
+    };
+    let scope = local.scope(event.lane(), generation, &guard, exact.actor_id());
+    if journal.data.pending.is_some() && !journal.in_scope(&scope) {
+        return discard_delivery(local, remote, &delivery, &mut journal).await;
+    }
+    let Decision::Ready(admission) = inbox::admit(
+        enrollment,
+        &event,
+        RouteAccess::Verified {
+            connection_id: field(local, "connectionId")?,
+            lane: event.lane(),
+            active: Some(generation),
+        },
+        None,
+    ) else {
+        return Err("Agent Inbox route rejected".into());
+    };
+    let source: SourceMessage = serde_json::from_slice(exact.raw())?;
+    let policy = if local.settings["replyPolicy"] == "disabled"
+        || (topic_access.is_some() && local.settings["newMessages"] == "direct-only")
+    {
+        ReplyPolicy::Disabled
+    } else if topic_access.is_some() {
+        ReplyPolicy::ConfiguredTopic
+    } else {
+        ReplyPolicy::OwnerOnly
+    };
+    let trigger = match admission.trigger(&source, policy) {
+        Decision::Ready(trigger) => Some(trigger),
+        Decision::DiscardStale
+            if topic_access.is_some()
+                && journal
+                    .data
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| matches!(pending.stage, Stage::Ready { .. })) =>
+        {
+            None
+        }
+        Decision::Ignore | Decision::DiscardStale => {
+            return discard_delivery(local, remote, &delivery, &mut journal).await;
+        }
+        _ => return Err("Agent Inbox source is not authorized".into()),
+    };
+
+    if journal.data.pending.is_none() {
+        let trigger = trigger.ok_or("missing Agent Inbox trigger")?;
+        let harness = field(local, "harness")?;
+        let workspace_read = local.may_read_worktree(event.lane(), exact.actor_id());
+        let pin_snapshot = workspace_read && harness == "codex";
+        let repo = Path::new(field(local, "repo")?).to_owned();
+        let baseline = field(local, "baseline")?.to_owned();
+        if harness == "jcode" && baseline.is_empty() {
+            return Err("Jcode requires a committed managed checkout".into());
+        }
+        let branch = field(local, "branch")?.to_owned();
+        let workspace = local.workspace.clone();
+        let previous_base = journal.data.base.clone();
+        let (applied, guard) = {
+            let cancel = CancelGitOnDrop::default();
+            let cancelled = cancel.flag();
+            tokio::task::spawn_blocking(move || {
+                let applied = worker_worktree::sync_with_cancel(
+                    &repo,
+                    &baseline,
+                    &workspace,
+                    &branch,
+                    &previous_base,
+                    pin_snapshot,
+                    &cancelled,
+                );
+                (applied, turn_guard)
+            })
+            .await?
+        };
+        turn_guard = guard;
+        let applied = applied?;
+        journal.data.base = applied.base;
+        local.still_current()?;
+        let fresh = recheck(remote, &delivery, topic_access.as_ref()).await?;
+        if fresh.raw() != exact.raw() {
+            return Err("request changed before model execution".into());
+        }
+        let previous = journal.previous(&scope).map(str::to_owned);
+        let state = local.harness_state(&scope)?;
+        let (executable, provider_file) = match harness {
+            "codex" => (
+                Path::new(field(local, "codex")?).canonicalize()?,
+                Path::new(field(local, "codexEnvFile")?),
+            ),
+            "jcode" => (
+                Path::new(field(local, "jcode")?).to_owned(),
+                Path::new(field(local, "jcodeEnvFile")?),
+            ),
+            _ => return Err("unsupported Worker harness".into()),
+        };
+        let prompt = model_prompt(
+            harness,
+            &trigger.text,
+            &local.settings,
+            &local.token,
+            workspace_read,
+        )?;
+        let turn = Turn {
+            executable: &executable,
+            workspace: Some(admission.worktree()),
+            snapshot: applied.snapshot,
+            state: &state,
+            provider_file,
+            previous: previous.as_deref(),
+            prompt: &prompt,
+        };
+        let prepared = async {
+            remote.ack(&delivery, AckStage::Accepted).await?;
+            *preparing = Some(delivery.raw().to_vec());
+            remote.preparation(&delivery, Preparation::Start).await
+        };
+        match prepared.await {
+            Ok(()) => (),
+            Err(error) if stale(error) || error == RemoteError::PreparationFinished => {
+                return discard_delivery(local, remote, &delivery, &mut journal).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        journal.start(serde_json::from_slice(delivery.raw())?, scope)?;
+        journal.save(&local.state)?;
+        local.still_current()?;
+        let result = {
+            let provider = invoke(local, harness, turn, workspace_read);
+            tokio::pin!(provider);
+            let mut monitor = time::interval(Duration::from_secs(1));
+            let mut refresh = Instant::now() + Duration::from_secs(5);
+            let mut renew = Instant::now() + Duration::from_secs(20);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = monitor.tick() => {
+                        if let Err(error) = local.still_current() {
+                            break Err(error.into());
+                        }
+                        if Instant::now() >= refresh {
+                            if let Err(error) = recheck(remote, &delivery, topic_access.as_ref()).await {
+                                break Err(error.into());
+                            }
+                            refresh = Instant::now() + Duration::from_secs(5);
+                        }
+                        if Instant::now() >= renew {
+                            if let Err(error) = remote.preparation(&delivery, Preparation::Renew).await {
+                                break Err(error.into());
+                            }
+                            renew = Instant::now() + Duration::from_secs(20);
+                        }
+                    }
+                    result = &mut provider => break result,
+                }
+            }
+        };
+        match result {
+            Ok(result) => {
+                let session = if harness == "codex" {
+                    result.session.parse::<Uuid>()?.to_string()
+                } else {
+                    result.session
+                };
+                journal.ready(&result.text, Some(session))?;
+                journal.save(&local.state)?;
+            }
+            Err(error) => {
+                return Err(error);
+            }
+        }
+    } else if journal
+        .data
+        .pending
+        .as_ref()
+        .is_some_and(|pending| matches!(pending.stage, Stage::Started))
+    {
+        journal.ready(UNCONFIRMED, None)?;
+        journal.save(&local.state)?;
+    }
+
+    let result = async {
+        let source = recheck(remote, &delivery, topic_access.as_ref()).await?;
+        if source.actor_id() != exact.actor_id() {
+            return Err(RemoteError::IdentityMismatch);
+        }
+        let Some(Stage::Ready { text, .. }) =
+            journal.data.pending.as_ref().map(|pending| &pending.stage)
+        else {
+            return Err(RemoteError::InvalidInput);
+        };
+        let mode = match &topic_access {
+            Some(access) => ReplyMode::Topic {
+                extra_grant_started_at: access.extra_grant_started_at,
+                guard: TopicGuard {
+                    revision: access
+                        .policy_revision
+                        .as_deref()
+                        .ok_or(RemoteError::InvalidInput)?,
+                    message_deletion_revision: access.message_deletion_revision,
+                    timeline_cursor: None,
+                },
+                request_owner_reply: false,
+            },
+            None => ReplyMode::Direct,
+        };
+        Ok((source, Reply { text, mode }))
+    }
+    .await;
+    let result = match result {
+        Ok((source, reply)) => {
+            let _reply = local.state.reply_lock(field(local, "id")?)?;
+            local.still_current()?;
+            remote.post_reply(&delivery, &source, reply).await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(_) => journal.ack_only(true)?,
+        Err(error) if stale(error) => journal.ack_only(false)?,
+        Err(error) => return Err(error.into()),
+    }
+    journal.save(&local.state)?;
+    let _ = remote.preparation(&delivery, Preparation::Finish).await;
+    let result = acknowledge(local, remote, &delivery, &mut journal).await;
+    drop(turn_guard);
+    result
+}
+
+async fn recheck(
+    remote: &RemoteClient,
+    delivery: &Delivery,
+    topic_access: Option<&TopicAccess>,
+) -> std::result::Result<ExactMessage, RemoteError> {
+    if let Some(expected) = topic_access
+        && remote.topic_access(delivery).await? != *expected
+    {
+        return Err(RemoteError::TopicSuperseded);
+    }
+    remote.exact_message(delivery).await
+}
+
+fn model_prompt(
+    harness: &str,
+    request: &str,
+    settings: &Value,
+    token: &str,
+    workspace_read: bool,
+) -> Result<String> {
+    let mut prompt = json!({"request": request});
+    if harness == "jcode" {
+        if workspace_read {
+            prompt["worktree_guidance"] = json!(
+                "For questions about current files, inspect the assigned worktree with native tools before replying. For a directory inventory, actually enumerate the directory; do not substitute README text or earlier turns. If a tool fails, try another authorized tool and report any remaining gaps."
+            );
+        }
+        if let Some(introduction) = settings["introduction"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+        {
+            prompt["introduction"] = json!(introduction);
+        }
+        if request.contains(token)
+            || prompt["introduction"]
+                .as_str()
+                .is_some_and(|value| value.contains(token))
+        {
+            return Err(codex::TurnError::InvalidPrompt.into());
+        }
+    }
+    Ok(prompt.to_string())
+}
+
+async fn invoke(
+    local: &Local,
+    harness: &str,
+    turn: Turn<'_>,
+    workspace_read: bool,
+) -> Result<TurnResult> {
+    match harness {
+        "codex" if workspace_read => Ok(codex::run_workspace_read(turn).await?),
+        "codex" => Ok(codex::run(turn).await?),
+        "jcode" => Ok(crate::jcode::run(
+            turn,
+            if !workspace_read {
+                crate::jcode::WorkspaceAccess::None
+            } else if local.config["workspaceFull"].as_bool() == Some(true) {
+                crate::jcode::WorkspaceAccess::Full
+            } else {
+                crate::jcode::WorkspaceAccess::Read
+            },
+            &local.directory,
+            Path::new(field(local, "repo")?),
+            loopback(field(local, "apiOrigin")?),
+        )
+        .await?),
+        _ => Err("unsupported Worker harness".into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
+    let request = "Multiline request with \"introduction\":\n- not settings";
+    let settings = json!({"introduction":"Answer as the project historian."});
+    let token = "synthetic Agent credential";
+    let prompt = |harness: &str, request: &str, settings: &Value| {
+        let raw = model_prompt(harness, request, settings, token, false).unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    assert_eq!(
+        prompt("jcode", request, &settings),
+        json!({
+            "request":request, "introduction":"Answer as the project historian."
+        })
+    );
+    assert_eq!(
+        prompt("jcode", request, &json!({"introduction":" \n"})),
+        json!({"request":request})
+    );
+    assert_eq!(
+        prompt("codex", request, &settings),
+        json!({"request":request})
+    );
+    let owner: Value =
+        serde_json::from_str(&model_prompt("jcode", request, &settings, token, true).unwrap())
+            .unwrap();
+    assert_eq!(owner["request"], request);
+    assert!(
+        owner["worktree_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("actually enumerate")
+    );
+    assert!(model_prompt("jcode", token, &settings, token, true).is_err());
+    assert!(
+        model_prompt(
+            "jcode",
+            request,
+            &json!({"introduction":token}),
+            token,
+            true
+        )
+        .is_err()
+    );
+}
+
+fn stale(error: RemoteError) -> bool {
+    matches!(
+        error,
+        RemoteError::StaleGrant
+            | RemoteError::EventUnavailable
+            | RemoteError::TopicSuperseded
+            | RemoteError::RouteUnavailable
+    )
+}
+
+async fn discard_delivery(
+    local: &Local,
+    remote: &RemoteClient,
+    delivery: &Delivery,
+    journal: &mut Journal,
+) -> Result<()> {
+    if journal.data.pending.is_none() {
+        let scope =
+            super::local::fingerprint(&json!(["unavailable", local.identity, delivery.id()]));
+        journal.start(serde_json::from_slice(delivery.raw())?, scope)?;
+    }
+    journal.ack_only(false)?;
+    journal.save(&local.state)?;
+    acknowledge(local, remote, delivery, journal).await
+}
+
+async fn acknowledge(
+    local: &Local,
+    remote: &RemoteClient,
+    delivery: &Delivery,
+    journal: &mut Journal,
+) -> Result<()> {
+    local.still_current()?;
+    match remote.ack(delivery, AckStage::Processed).await {
+        Ok(()) => (),
+        Err(RemoteError::EventUnavailable) => journal.ack_only(false)?,
+        Err(error) => return Err(error.into()),
+    }
+    journal.complete()?;
+    journal.save(&local.state)?;
+    Ok(())
+}

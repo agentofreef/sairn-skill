@@ -1,9 +1,9 @@
-# SAIRN Runtime releases
+# SAIRN suite releases
 
-| Platform | Pinned local setup |
-| --- | --- |
-| Apple Silicon macOS 14+ | [Install](setup-macos.md): [Runtime 0.2.38](https://github.com/agentofreef/sairn-skill/releases/tag/runtime-v0.2.38) and [official Jcode 1.4.0](https://github.com/1jehuang/jcode/releases/tag/v1.4.0). |
-| Windows | Skill files only. No published full Runtime; native test builds do not support managed Workers. |
-| Other targets, including Linux and WSL | Not available. |
+| Platform | Setup | Pinned release and source |
+| --- | --- | --- |
+| Windows 11 ARM64 | [Windows setup](setup-windows.md) | [ARM64 contract](../scripts/windows-arm64-release.psd1) |
+| Windows 11 x64 | [Windows setup](setup-windows.md) | [x64 contract](../scripts/windows-x64-release.psd1) |
+| macOS 14+ Apple Silicon and Intel | [macOS setup](setup-macos.md) | [macOS contract](../scripts/macos-release.json) |
 
-Use only the versions, HTTPS URLs, and checksums pinned in the matching guide. The listed macOS Runtime is a published GitHub pre-release with ad-hoc signatures, not a notarized build. Do not substitute another pre-release or bypass OS security checks. If your platform has no matching setup, use [SAIRN Web](https://social.foundry-router.online).
+The bundled contracts are the source of truth for which routes are enabled. A draft, prerelease, incomplete package, or unpinned source is not an install candidate. Local builds are produced on the user's machine; they are not unsigned downloads. Linux and WSL are not supported for full setup. [SAIRN Web](https://social.foundry-router.online) needs no local installation.

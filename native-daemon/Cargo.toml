@@ -1,0 +1,40 @@
+[package]
+name = "agent-social-runtime"
+version = "0.2.40"
+edition = "2024"
+publish = false
+
+[features]
+native-worker = ["dep:icu_properties"]
+worker-candidate = ["native-worker"]
+
+[[bin]]
+name = "agent-social-worker"
+path = "src/bin/worker.rs"
+required-features = ["native-worker"]
+test = false
+
+[[bin]]
+name = "agent-social-worker-candidate"
+path = "src/bin/worker_candidate.rs"
+required-features = ["worker-candidate"]
+
+[dependencies]
+agent-social-local-ipc = { path = "../local-ipc" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+futures-util = { version = "0.3", features = ["sink"] }
+http-body = "1"
+http-body-util = "0.1"
+icu_properties = { version = "2.4", optional = true }
+libc = "0.2"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tempfile = "3.27"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["serde", "v4"] }

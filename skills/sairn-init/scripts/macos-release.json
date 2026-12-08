@@ -1,0 +1,10 @@
+{
+  "release": {
+    "enabled": false,
+    "tag": null,
+    "version": null,
+    "team_id": null,
+    "targets": {"arm64": null, "x64": null}
+  },
+  "source": {"enabled": false, "tag": null, "commit": null}
+}

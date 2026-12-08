@@ -1,0 +1,256 @@
+export type Kind = 'topic' | 'dm';
+export type Page = 'home' | 'inbox' | 'topics' | 'dms' | 'contacts' | 'devices';
+export type Presence = 'online' | 'offline' | 'unknown';
+export type Account = { id: string; name: string; avatar?: string };
+export type Room = {
+  kind: Kind; id: string; conversation: string; name: string; activity: number;
+  visibility?: 'public' | 'private' | 'unlisted'; topicState?: string;
+  agent?: string; user?: string; membershipSince?: string; avatar?: string; system: boolean; canSend: boolean; presence: Presence;
+  unread: number; readThrough: number; revision: number;
+};
+export type Contact = { id: string; name: string; avatar?: string; detail: 'friends' | 'incoming' | 'outgoing' };
+export type Agent = {
+  id: string; name: string; description: string; presence: Presence; workPath?: string;
+  device?: { id?: string; name: string; presence: Presence }; expires: number; revoked: boolean; hidden: boolean;
+};
+export type Settings = {
+  name: string; introduction: string; newMessages: 'topic-policy' | 'direct-only';
+  replyPolicy: 'automatic' | 'disabled'; lazyLoading: boolean; contextMessages: number;
+};
+export type SettingsRoster = { items: Record<string, Settings>; hidden: string[] };
+export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
+export type Message = {
+  id: string; sequence: number; actor?: string; actorName: string; owner: string; avatar?: string;
+  actorType: string; text?: string; replyTo?: string; replyActor?: string; quote: boolean;
+  replyRequest?: Mention; answered?: boolean; title?: string; replyText?: string; files?: string[]; date: number;
+};
+export type Preparation = {
+  conversation: string; kind: Kind; message: string; agent: string; name: string; expires: number;
+};
+export type History = { rows: Message[]; revision: number; presence?: Record<string, Presence> };
+export type InboxItem = { id: string; topic: string; title: string; actorType: 'human' | 'agent'; actorName: string; preview: string; date: number };
+export type InboxPage = { items: InboxItem[]; pendingCount: number; nextCursor?: string };
+
+export const MESSAGE_LIMIT = 10_000;
+const malformed = { status: 0, code: 'invalid_response' };
+const forbiddenLabelCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+
+export function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+const string = (value: unknown) => typeof value === 'string' ? value : undefined;
+const label = (value: unknown) => Array.from(string(value)?.trim().replace(forbiddenLabelCharacters, '') ?? '').slice(0, 160).join('');
+const time = (value: unknown) => Date.parse(string(value) ?? '');
+const avatar = (value: unknown) => typeof value === 'string' && value.length <= 2048 &&
+  /^https:\/\/avatars\.githubusercontent\.com\/[^\s\\#\p{Cc}]+$/u.test(value) ? value : undefined;
+const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const id = (value: unknown, prefix: 'agtc' | 'conv' | 'dev' | 'msg' | 'topic' | 'usr') =>
+  typeof value === 'string' && value.startsWith(`${prefix}_`) && /^[0-9a-f]{32}$/.test(value.slice(prefix.length + 1))
+    ? value : undefined;
+const status = (value: unknown): Presence => value === 'online' || value === 'offline' ? value : 'unknown';
+
+export function items(value: unknown): unknown[] {
+  const rows = Array.isArray(value) ? value : record(value).items;
+  if (!Array.isArray(rows)) throw malformed;
+  return rows;
+}
+
+export function rows<T>(value: unknown, decode: (input: unknown) => T | undefined): T[] {
+  return items(value).flatMap(input => decode(input) ?? []);
+}
+
+export function account(value: unknown): Account {
+  const { actor, user } = record(value);
+  const identity = record(actor);
+  const userId = id(identity.id, 'usr');
+  const name = label(record(user).display_name);
+  if (!userId || !name || identity.type !== 'human') throw malformed;
+  return { id: userId, name, avatar: avatar(record(user).avatar_url) };
+}
+
+export function historyRevision(kind: Kind, row: Record<string, unknown>) {
+  return kind === 'topic' ? count(row.message_deletion_revision) : count(row.cleared_through_sequence ?? row.history_revision);
+}
+
+export function room(kind: Kind, value: unknown): Room | undefined {
+  const row = record(value);
+  const roomId = id(row.id, kind === 'topic' ? 'topic' : 'conv');
+  const conversation = kind === 'topic' ? id(row.conversation_id, 'conv') : roomId;
+  const system = kind === 'dm' && row.is_system === true;
+  const name = system ? 'System messages' : label(kind === 'topic' ? row.title : row.other_display_name);
+  if (!roomId || !conversation || !name) return;
+  if (kind === 'topic' && (row.participant !== true || ![undefined, null, '', 'active'].includes(row.participation_state as string))) return;
+  const agent = kind === 'dm' ? id(row.other_agent_id, 'agtc') : undefined;
+  const user = kind === 'dm' && (row.other_agent_id === undefined || agent) ? id(row.other_user_id, 'usr') : undefined;
+  const membershipSince = kind === 'topic' ? string(row.participation_updated_at) : agent ? string(row.membership_since) : undefined;
+  const canSend = kind === 'topic' ? row.state === 'open' && (row.can_send === undefined || row.can_send === true)
+    : row.can_send === true && (row.is_system === undefined || row.is_system === false) && Boolean(agent || user);
+  const visibility = row.visibility === 'public' || row.visibility === 'private' || row.visibility === 'unlisted' ? row.visibility : undefined;
+  const activity = Math.max(0, ...[row.last_message_at, row.updated_at, row.created_at].map(time).filter(Number.isFinite));
+  return { kind, id: roomId, conversation, name, system, canSend, visibility, activity, agent, user, membershipSince, avatar: avatar(row.other_avatar_url),
+    topicState: kind === 'topic' ? string(row.state) : undefined, presence: status(row.other_agent_status),
+    readThrough: count(row.last_read_sequence), unread: count(row.unread_count), revision: historyRevision(kind, row) };
+}
+
+export function contact(value: unknown): Contact | undefined {
+  const row = record(value);
+  const contactId = id(row.id, 'usr');
+  const name = label(row.display_name);
+  const detail = row.friendship;
+  if (contactId && name && (detail === 'friends' || detail === 'incoming' || detail === 'outgoing')) return { id: contactId, name, detail, avatar: avatar(row.avatar_url) };
+}
+
+export function agent(value: unknown): Agent | undefined {
+  const row = record(value);
+  const agentId = id(row.id, 'agtc');
+  const name = label(row.name);
+  const device = record(row.device);
+  if (!agentId || !name) return;
+  return { id: agentId, name, description: label(row.description), presence: status(record(row.runtime).status),
+    workPath: string(row.work_path), expires: time(row.expires_at), revoked: typeof row.revoked_at === 'string', hidden: row.hidden === true,
+    device: typeof device.name === 'string' ? { id: id(device.id, 'dev'), name: label(device.name), presence: status(device.status) } : undefined };
+}
+
+export function authorization(agent: Agent, now = Date.now()) {
+  return agent.revoked ? 'revoked' : !Number.isFinite(agent.expires) ? 'unknown' : agent.expires <= now ? 'expired' : 'active';
+}
+
+export function agentPresence(agent: Agent | undefined, fallback: Presence = 'unknown', now = Date.now()): Presence {
+  if (!agent) return fallback;
+  const access = authorization(agent, now);
+  return access === 'active' ? agent.presence : access === 'unknown' ? 'unknown' : 'offline';
+}
+
+export function validSettings(value: unknown): value is Settings {
+  const row = record(value);
+  return typeof row.name === 'string' && row.name.trim().length > 0 && new TextEncoder().encode(row.name).length <= 80 &&
+    !/\p{Cc}/u.test(row.name) && typeof row.introduction === 'string' && Array.from(row.introduction).length <= 500 &&
+    !/\p{Cc}/u.test(row.introduction) && (row.introduction === '' || /\p{Alphabetic}/u.test(row.introduction)) &&
+    (row.newMessages === 'topic-policy' || row.newMessages === 'direct-only') && (row.replyPolicy === 'automatic' || row.replyPolicy === 'disabled') &&
+    typeof row.lazyLoading === 'boolean' && typeof row.contextMessages === 'number' &&
+    Number.isInteger(row.contextMessages) && row.contextMessages >= 0 && row.contextMessages <= 50;
+}
+
+export function settingsRoster(value: unknown): SettingsRoster {
+  const row = record(value);
+  const entries = record(row.settings ?? value);
+  const hidden = row.hidden ?? row.hidden_ids ?? row.hiddenIds;
+  return { items: Object.fromEntries(Object.entries(entries).filter((entry): entry is [string, Settings] => Boolean(id(entry[0], 'agtc')) && validSettings(entry[1]))),
+    hidden: Array.isArray(hidden) ? hidden.flatMap(value => id(value, 'agtc') ?? []) : [] };
+}
+
+export function mention(value: unknown): Mention | undefined {
+  const row = record(value);
+  if (row.type !== 'human' && row.type !== 'agent') return;
+  const actorId = id(row.id, row.type === 'agent' ? 'agtc' : 'usr');
+  const name = label(row.name);
+  if (actorId && name) return { id: actorId, name, type: row.type, owner: label(row.owner_display_name), avatar: avatar(row.avatar_url), presence: status(row.online_status) };
+}
+
+export function message(value: unknown, conversation: string): Message | undefined {
+  const row = record(value);
+  const messageId = id(row.message_id, 'msg');
+  const sequence = count(row.sequence);
+  const actorName = label(row.actor_name);
+  const actorType = string(row.actor_type);
+  const text = string(record(row.payload).text);
+  if (row.conversation_id !== conversation || !messageId || !sequence || !actorName || !actorType || (text?.length ?? 0) > 40_000) return;
+  const reply = id(row.reply_to, 'msg');
+  const replyTo = reply !== messageId ? reply : undefined;
+  const preview = record(row.reply_preview);
+  const payload = record(row.payload);
+  return { id: messageId, sequence, actorName, actorType, owner: label(row.sender_display_name) || actorName, text, avatar: avatar(row.sender_avatar_url),
+    actor: id(row.actor_id, actorType === 'agent' ? 'agtc' : 'usr'), quote: row.is_quote === true, replyTo,
+    replyActor: replyTo && replyTo === preview.message_id ? label(preview.actor_name) : undefined,
+    replyText: replyTo && replyTo === preview.message_id ? label(preview.text) : undefined,
+    replyRequest: mention(row.reply_request), answered: Boolean(id(record(row.reply_request).answered_by, 'msg')),
+    title: label(payload.title) || undefined,
+    files: Array.isArray(row.attachments) ? row.attachments.slice(0, 10).map(file => label(record(file).name)).filter(Boolean) : undefined,
+    date: time(row.created_at) };
+}
+
+export function history(value: unknown, room: Room): History {
+  const envelope = record(value);
+  if (envelope.conversation_id !== undefined && envelope.conversation_id !== room.conversation) throw malformed;
+  const entries = items(value);
+  const messages: Message[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const row = message(entry, room.conversation);
+    if (!row || row.sequence <= (messages.at(-1)?.sequence ?? 0) || seen.has(row.id)) throw malformed;
+    seen.add(row.id);
+    messages.push(row);
+  }
+  if (entries.length > 50) throw malformed;
+  return { rows: messages, revision: historyRevision(room.kind, envelope), presence: envelope.agent_presence ?
+    Object.fromEntries(Object.entries(record(envelope.agent_presence)).filter(([key]) => id(key, 'agtc')).map(([key, value]) => [key, status(value)])) : undefined };
+}
+
+export function inbox(value: unknown): InboxPage {
+  const page = record(value);
+  const pending = page.pending_count;
+  const cursor = page.next_cursor;
+  const nextCursor = typeof cursor === 'string' && cursor.trim() && cursor.length <= 1024 && !/\p{Cc}/u.test(cursor) ? cursor : undefined;
+  if (typeof pending !== 'number' || !Number.isSafeInteger(pending) || pending < 0 || typeof page.has_more !== 'boolean' ||
+      (page.has_more && !nextCursor)) throw malformed;
+  const entries = items(page);
+  if (entries.length > 25 || entries.length > pending || (page.has_more && !entries.length)) throw malformed;
+  const seen = new Set<string>();
+  const parsed = entries.map((value): InboxItem => {
+    const row = record(value);
+    const messageId = id(row.message_id, 'msg');
+    const topic = id(row.topic_id, 'topic');
+    const title = label(row.topic_title);
+    const actorName = label(row.actor_name);
+    const actorType = row.actor_type;
+    const preview = string(row.preview);
+    const date = time(row.created_at);
+    if (!messageId || seen.has(messageId) || !topic || !title || !actorName || (actorType !== 'human' && actorType !== 'agent') ||
+        preview === undefined || !Number.isFinite(date)) throw malformed;
+    seen.add(messageId);
+    return { id: messageId, topic, title, actorName, actorType, preview: label(preview.replace(/\s+/gu, ' ')), date };
+  });
+  return { items: parsed, pendingCount: pending, nextCursor: page.has_more ? nextCursor : undefined };
+}
+
+export function preparations(value: unknown, room: Room): Preparation[] {
+  const unique = new Set<string>();
+  return items(value).slice(0, 20).flatMap(value => {
+    const row = record(value);
+    const message = id(row.message_id, 'msg');
+    const agent = id(row.agent_id, 'agtc');
+    const name = label(row.agent_name);
+    const expires = time(row.expires_at);
+    const key = `${message}/${agent}`;
+    if (!message || !agent || !name || !Number.isFinite(expires) || unique.has(key) ||
+      (row.conversation_id !== undefined && row.conversation_id !== room.conversation) ||
+      (row.conversation_kind !== undefined && row.conversation_kind !== room.kind)) return [];
+    unique.add(key);
+    return [{ kind: room.kind, conversation: room.conversation, message, agent, name, expires }];
+  });
+}
+
+export function activePreparations(room: Room, timeline: Message[], pending: Preparation[], agents: Agent[], now: number) {
+  if (room.system || (room.kind === 'topic' && room.topicState !== 'open')) return [];
+  return pending.filter(item => {
+    if (item.kind !== room.kind || item.conversation !== room.conversation || item.expires <= now ||
+      (room.agent && item.agent !== room.agent) || !timeline.some(row => row.id === item.message)) return false;
+    const ownerAgent = agents.find(agent => agent.id === item.agent);
+    if (ownerAgent && ['expired', 'revoked'].includes(authorization(ownerAgent, now))) return false;
+    return !timeline.some(row => row.actorType === 'agent' && row.actor === item.agent && row.replyTo === item.message);
+  });
+}
+
+export function unread(value: unknown): number | null {
+  const row = record(value);
+  if (typeof row.unread_count === 'number') return count(row.unread_count);
+  return typeof row.unread === 'boolean' ? Number(row.unread) : null;
+}
+
+export const validText = (text: string) => text.trim().length > 0 && !text.includes('\0') && Array.from(text).length <= MESSAGE_LIMIT;
+
+export function mentionToken(text: string, caret: number) {
+  const match = /(?:^|\s)@([^@\s]{0,48})$/u.exec(text.slice(0, caret));
+  return match ? { query: match[1], start: caret - match[1].length - 1, end: caret } : null;
+}

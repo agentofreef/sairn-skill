@@ -1,0 +1,856 @@
+#!/bin/bash
+set -eu
+umask 077
+unset DEVELOPER_DIR
+
+if [[ ${1:-} = --help || ${1:-} = -h ]]; then
+    /bin/cat <<'HELP'
+Usage: bash install-macos.sh (--yes | --verify) [--desktop-only]
+       [--source-dir CHECKOUT --source-revision REVIEWED_COMMIT] [--add-to-path]
+
+macOS 14+, native Apple Silicon or Intel, as the GUI user (not sudo).
+--yes installs absent components, starts only a fresh Runtime, and opens Desktop.
+--verify checks an existing signed release without activating or launching it.
+--desktop-only leaves Runtime, Jcode and shell profiles untouched.
+--add-to-path also approves adding ~/.local/bin to the login shell's profile.
+Runtime state: ~/Library/Application Support/agent-social/runtime
+Desktop: ~/Applications/SAIRN.app. CLI/Jcode: ~/.local/bin.
+The bundled pins select the approved release first. If staging or verification
+fails before installation, --yes tries reviewed source: the pinned public tag
+or an exact reviewed commit from a standalone checkout. --verify never builds.
+Repeat source setup reuses only a verified, owner-private build for that pin.
+For a build-only smoke test in a disposable macOS GUI guest, run from the
+reviewed checkout: /bin/bash scripts/build-macos.sh /absolute/new-output
+Only that direct builder accepts SAIRN_JCODE_SOURCE_CACHE (an owner-trusted
+local Git checkout with the pinned Jcode commit). Init does not pass it through.
+HELP
+    exit 0
+fi
+if [[ ${1:-} != --yes && ${1:-} != --verify ]]; then
+    printf '%s\n' 'Start with --yes after approval, or use --verify or --help.' >&2
+    exit 2
+fi
+
+if [[ $(/usr/bin/uname -s) != Darwin || $(/usr/bin/id -u) = 0 ]]; then
+    printf '%s\n' 'Run as the macOS GUI user, without sudo.' >&2
+    exit 1
+fi
+os_version=$(/usr/bin/sw_vers -productVersion)
+if [[ ${os_version%%.*} -lt 14 || $(/usr/sbin/sysctl -in sysctl.proc_translated) = 1 ]]; then
+    printf '%s\n' 'macOS 14+ and a native shell are required (no Rosetta).' >&2
+    exit 1
+fi
+if ! /usr/bin/xcode-select -p >/dev/null 2>&1 || ! /usr/bin/xcrun --find python3 >/dev/null 2>&1 \
+    || ! /usr/bin/xcrun --find git >/dev/null 2>&1 || ! /usr/bin/xcrun --find clang >/dev/null 2>&1; then
+    if [[ ${1:-} = --yes ]] && /usr/bin/xcode-select --install; then
+        printf '%s\n' 'Apple’s Command Line Tools installer was requested. Finish its normal approval prompt and rerun.' >&2
+    else
+        printf '%s\n' 'Apple Command Line Tools / Xcode Python are unavailable. Install or repair them through Apple, then rerun.' >&2
+    fi
+    exit 1
+fi
+
+exec /usr/bin/python3 -I -B - "$0" "$@" <<'PY'
+import argparse
+import ctypes
+import hashlib
+import http.client
+import json
+import os
+import plistlib
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unicodedata
+import zipfile
+from pathlib import Path
+
+REPO = 'agentofreef/sairn-skill'
+RUNTIME, WORKER = 'agent-social-runtime', 'agent-social-worker'
+BINARIES = ('sairn', RUNTIME, WORKER, 'jcode')
+HELPER = 'activate-rust-runtime-macos.sh'
+APP, BUNDLE_ID = 'SAIRN.app', 'com.agentofreef.sairn'
+JCODE_COMMIT = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1'
+PATCHES = {
+    'jcode-v1.4.0-stdin.patch': '89c9e57b1ca327c2b203e7be1a93d63bf83d0d6feb72bcf2d0768b9c10b478a8',
+    'jcode-v1.4.0-stdin-no-logs.patch': 'be298d95a6a8aa3ceaffa0786f34faa5cedcb9c25442ec51900a7b5cf18a8cc8',
+}
+ARCHES = {'arm64': 'arm64', 'x86_64': 'x64'}
+NODE = '22.22.3'
+NODE_SHA = {
+    'arm64': '0da7ff74ef8611328c8212f17943368713a2ad953fb7d89a8c8a0eae87c23207',
+    'x64': '45830ba752fa0d892c6dcd640946669801293cac820a33591ded40ac075198ec',
+}
+RUSTUP = '1.28.2'
+RUSTUP_SHA = {
+    'arm64': '20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5',
+    'x64': '9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496',
+}
+SYSTEM = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
+UID = os.geteuid()
+LOCK = ('127.0.0.1', 28041)
+LABEL = 'com.agentofreef.agent-social-runtime'
+VERSION = r'(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}'
+DIGEST = '[0-9a-f]{64}'
+JCODE_VERSION = r'jcode v1\.4\.0-sairn\.1 \(([0-9a-f]{7,40})\)'
+SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
+                http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile,
+                plistlib.InvalidFileException, subprocess.TimeoutExpired)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def run(*argv, env=None, cwd=None, timeout=30, check=True, capture=True):
+    result = subprocess.run(argv, env=SYSTEM if env is None else env, cwd=cwd, timeout=timeout,
+                            stdin=subprocess.DEVNULL, capture_output=capture, text=True)
+    if check:
+        require(result.returncode == 0, f'{Path(argv[0]).name} failed (exit {result.returncode})')
+    return result
+
+
+def output(*argv, **kwargs):
+    return run(*argv, **kwargs).stdout.strip()
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def check_digest(path, expected):
+    require(matches(DIGEST, expected) and digest(path) == expected, f'SHA-256 mismatch: {path.name}')
+
+
+def download(url, dest):
+    response = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
+                   '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15', '--max-time', '600',
+                   '--output', dest, '--', url, timeout=610, check=False)
+    require(response.returncode == 0, f'download failed for {url}: {response.stderr.strip()}')
+
+
+def release_target(pins, arch, kinds=('runtime', 'desktop')):
+    version, tag, team = (pins[key] for key in ('version', 'tag', 'team_id'))
+    require(matches(VERSION, version) and matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag)
+            and matches(r'[A-Z0-9]{10}', team), 'incomplete macOS release version, tag or publisher pin')
+    target = pins['targets'][arch]
+    require(isinstance(target, dict), 'missing native macOS asset pins')
+    if 'runtime' in kinds:
+        require(matches(DIGEST, target.get('jcode_sha256')), 'missing native macOS Jcode pin')
+    for kind in kinds:
+        suffix = '.tar.gz' if kind == 'runtime' else '.zip'
+        asset = target[kind]
+        name = asset.get('name')
+        require(matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) and name.endswith(suffix)
+                and asset.get('url') == f'https://github.com/{REPO}/releases/download/{tag}/{name}'
+                and matches(DIGEST, asset.get('sha256')), f'invalid macOS {kind} asset pin')
+    return target
+
+
+def check_release(published, tag, target, kinds=('runtime', 'desktop')):
+    require(published.get('tag_name') == tag and published.get('draft') is False
+            and published.get('prerelease') is False and isinstance(published.get('published_at'), str)
+            and published['published_at'], 'the pinned GitHub release is not public and stable')
+    for kind in kinds:
+        pin = target[kind]
+        assets = [asset for asset in published['assets'] if asset.get('name') == pin['name']]
+        require(len(assets) == 1 and assets[0].get('state') == 'uploaded'
+                and assets[0].get('browser_download_url') == pin['url']
+                and assets[0].get('digest') == f'sha256:{pin["sha256"]}', f'GitHub {kind} asset does not match the pin')
+
+
+def unpack_runtime(archive, directory, version, arch, jcode_sha):
+    payload = set(BINARIES) | {HELPER, 'JCODE-LICENSE.txt', 'release.json', 'SHA256SUMS.txt'}
+    directory.mkdir()
+    with tarfile.open(archive, 'r:gz') as package:
+        seen = set()
+        for entry in package:
+            if entry.name == '.' and entry.isdir():
+                continue
+            name = entry.name.removeprefix('./')
+            require(name in payload and name not in seen and entry.isfile() and not entry.issparse(),
+                    'unexpected or linked entry in the Runtime archive')
+            seen.add(name)
+            with package.extractfile(entry) as source, (directory / name).open('xb') as dest:
+                shutil.copyfileobj(source, dest)
+            if name in BINARIES:
+                (directory / name).chmod(0o700)
+    require(seen == payload, 'incomplete Runtime archive')
+    manifest = json.loads((directory / 'release.json').read_text())
+    require(all(manifest.get(key) == value for key, value in (
+        ('version', version), ('arch', arch), ('jcode_revision', JCODE_COMMIT))), 'Runtime manifest does not match the pins')
+    verified = set()
+    for line in (directory / 'SHA256SUMS.txt').read_text().splitlines():
+        checksum = re.fullmatch(rf'({DIGEST}) [ *]([A-Za-z0-9._-]+)', line)
+        require(checksum and checksum[2] in payload - {'SHA256SUMS.txt'} - verified, 'unexpected Runtime checksum entry')
+        check_digest(directory / checksum[2], checksum[1])
+        verified.add(checksum[2])
+    require(verified == payload - {'SHA256SUMS.txt'}, 'incomplete Runtime checksums')
+    check_digest(directory / 'jcode', jcode_sha)
+
+
+def unpack_desktop(archive, directory):
+    with zipfile.ZipFile(archive) as package:
+        paths, leaves, parents = {}, {}, set()
+        for entry in package.infolist():
+            raw = entry.orig_filename
+            parts = tuple(raw.rstrip('/').split('/'))
+            mode = stat.S_IFMT(entry.external_attr >> 16)
+            require(raw == entry.filename == '/'.join(parts) + ('/' if entry.is_dir() else '')
+                    and parts[0] == APP and (len(parts) > 1 or entry.is_dir())
+                    and all(part.isprintable() and part not in ('', '.', '..') and '\\' not in part for part in parts)
+                    and mode in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG), 'unexpected or linked entry in the Desktop archive')
+            for length in range(1, len(parts) + 1):
+                prefix = parts[:length]
+                key = tuple(unicodedata.normalize('NFD', part.casefold()) for part in prefix)
+                require(paths.setdefault(key, prefix) == prefix, 'aliased Desktop archive path')
+                if length < len(parts):
+                    require(leaves.get(key) is not False, 'a Desktop archive file is used as a parent')
+                    parents.add(key)
+            require(key not in leaves and (entry.is_dir() or key not in parents),
+                    'duplicate or conflicting Desktop archive path')
+            leaves[key] = entry.is_dir()
+        require((APP, 'Contents', 'Info.plist') in paths.values(), 'missing Desktop bundle')
+    directory.mkdir()
+    run('/usr/bin/ditto', '-x', '-k', '--qtn', archive, directory)
+    require(list(directory.iterdir()) == [directory / APP], 'unexpected Desktop payload')
+
+
+def quarantine(path):
+    if run('/usr/bin/xattr', '-p', 'com.apple.quarantine', path, check=False).returncode:
+        run('/usr/bin/xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};SAIRN Init;', path)
+
+
+def stage_release(pins, stage, machine, desktop_only):
+    kinds = ('desktop',) if desktop_only else ('runtime', 'desktop')
+    target = release_target(pins, ARCHES[machine], kinds)
+    listing = stage / 'github-release.json'
+    download(f'https://api.github.com/repos/{REPO}/releases/tags/{pins["tag"]}', listing)
+    check_release(json.loads(listing.read_text()), pins['tag'], target, kinds)
+    for kind in kinds:
+        pin = target[kind]
+        archive = stage / pin['name']
+        download(pin['url'], archive)
+        check_digest(archive, pin['sha256'])
+        if kind == 'runtime':
+            unpack_runtime(archive, stage / 'runtime', pins['version'], ARCHES[machine], target['jcode_sha256'])
+            for name in BINARIES:
+                quarantine(stage / 'runtime' / name)
+        else:
+            quarantine(archive)
+            unpack_desktop(archive, stage / 'desktop')
+            quarantine(stage / 'desktop' / APP)
+    return pins['version'], pins['team_id'], stage / 'runtime', stage / 'desktop' / APP
+
+
+def git_env(home):
+    return dict(SYSTEM, HOME=str(home), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='https:file')
+
+
+def source_pin(pins, args):
+    if args.source_dir:
+        require(matches('[0-9a-f]{40}', args.source_revision), 'standalone source requires an exact reviewed commit SHA')
+        return {'commit': args.source_revision, 'checkout': str(args.source_dir.resolve(strict=True))}
+    require(pins.get('enabled') is True, 'no approved macOS release or public source tag; supply a reviewed standalone checkout and commit')
+    tag, ref = pins['tag'], pins['commit']
+    require(matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag) and matches('[0-9a-f]{40}', ref), 'incomplete public source pin')
+    return {'commit': ref, 'tag': tag}
+
+
+def checkout_source(pin, stage):
+    ref = pin['commit']
+    origin = pin.get('checkout', f'https://github.com/{REPO}.git')
+
+    require(run('/usr/bin/git', '--version', check=False).returncode == 0,
+            'Apple Git is unavailable in the selected Xcode/Command Line Tools; repair them through Apple')
+    require(run('/usr/bin/xcrun', '--find', 'clang', check=False).returncode == 0, 'the selected Xcode/Command Line Tools lack clang')
+    env = git_env(stage)
+    if 'checkout' in pin:
+        require(output('/usr/bin/git', '-C', origin, 'rev-parse', '--show-toplevel', env=env) == origin,
+                'source directory is not the root of a standalone checkout')
+    checkout = stage / 'source'
+    run('/usr/bin/git', 'init', '-q', '--template=', checkout, env=env)
+    git = ('/usr/bin/git', '-C', checkout, '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null')
+    run(*git, 'fetch', '-q', '--depth=1', '--no-tags', '--no-recurse-submodules', origin,
+        ref if 'checkout' in pin else f'refs/tags/{pin["tag"]}', env=env, timeout=600, capture=False)
+    require(output(*git, 'rev-parse', 'FETCH_HEAD^{commit}', env=env) == ref, 'source commit does not match the reviewed pin')
+    run(*git, 'checkout', '-q', '--detach', '--no-recurse-submodules', ref, env=env)
+    required = ('native-cli/Cargo.lock', 'native-daemon/Cargo.lock', 'local-ipc/Cargo.lock',
+                'desktop-tauri/package-lock.json', 'release-versions.json', 'scripts/build-macos.sh')
+    for name in (*required, *(f'third_party/{patch}' for patch in PATCHES)):
+        path = checkout / name
+        require(path.is_file() and path.resolve() == path, f'missing standalone source file: {name}')
+    for patch, checksum in PATCHES.items():
+        check_digest(checkout / 'third_party' / patch, checksum)
+    print(f'Reviewed source commit: {ref}', flush=True)
+    return checkout
+
+
+def build_tools(stage, machine, home):
+    arch = ARCHES[machine]
+    host = f'{"aarch64" if arch == "arm64" else "x86_64"}-apple-darwin'
+    build_home = stage / 'build-home'
+    build_home.mkdir()
+    cargo_home = build_home / '.cargo'
+    env = dict(git_env(build_home), CARGO_HOME=str(cargo_home), RUSTUP_HOME=str(build_home / '.rustup'),
+               CARGO_TERM_COLOR='never', RUSTUP_DIST_SERVER='https://static.rust-lang.org',
+               RUSTUP_UPDATE_ROOT='https://static.rust-lang.org/rustup')
+    search = os.environ.get('PATH', '') + os.pathsep + str(home / '.cargo/bin')
+    rustup = shutil.which('rustup', path=search)
+    rust = Path(rustup).parent if rustup else None
+    if not (rust and (rust / 'cargo').is_file() and machine in output('/usr/bin/lipo', '-archs', rustup, check=False).split()):
+        print('Bootstrapping official rustup in the build staging directory.', flush=True)
+        installer = stage / 'rustup-init'
+        download(f'https://static.rust-lang.org/rustup/archive/{RUSTUP}/{host}/rustup-init', installer)
+        check_digest(installer, RUSTUP_SHA[arch])
+        installer.chmod(0o700)
+        run(installer, '-y', '--no-modify-path', '--profile', 'minimal', '--default-host', host,
+            '--default-toolchain', 'none', env=env, timeout=1200, capture=False)
+        rust = cargo_home / 'bin'
+    node_path = shutil.which('node', path=search)
+    node = Path(node_path).parent if node_path else None
+    if node and (node / 'npm').is_file():
+        reported = output(node_path, '-p', 'process.arch+":"+process.versions.node', check=False)
+        found = re.fullmatch(rf'{arch}:([0-9]+)\.([0-9]+)\.([0-9]+)', reported)
+    else:
+        found = None
+    if not found or tuple(map(int, found.groups())) < (22, 12, 0):
+        print(f'Bootstrapping official Node.js {NODE} in the build staging directory.', flush=True)
+        name = f'node-v{NODE}-darwin-{arch}'
+        archive = stage / f'{name}.tar.gz'
+        download(f'https://nodejs.org/dist/v{NODE}/{archive.name}', archive)
+        check_digest(archive, NODE_SHA[arch])
+        run('/usr/bin/tar', '-xzf', archive, '-C', stage)
+        node = stage / name / 'bin'
+    env['PATH'] = f'{rust}:{node}:{SYSTEM["PATH"]}'
+    require(machine in output('/usr/bin/lipo', '-archs', rust / 'rustup').split()
+            and output(node / 'node', '-p', 'process.arch', env=env) == arch, 'bootstrapped tools are not native')
+    return env
+
+
+def stage_source(pin, stage, machine, home):
+    checkout = checkout_source(pin, stage)
+    version = json.loads((checkout / 'release-versions.json').read_text())['desktop']
+    require(matches(VERSION, version), 'source checkout has no stable Desktop suite version')
+    env = build_tools(stage, machine, home)
+    artifacts = stage / 'built'
+    print(f'Building SAIRN {version} and patched Jcode 1.4.0 from reviewed source.', flush=True)
+    run('/bin/bash', 'scripts/build-macos.sh', artifacts, ARCHES[machine], cwd=checkout, env=env, timeout=None, capture=False)
+    return version, None, artifacts / 'runtime', artifacts / APP
+
+
+def ready_suite(candidate, stage, machine, desktop_only, fresh_runtime):
+    version, team, runtime, app = candidate
+    identity = verify_app(app, machine, version, team)
+    if not desktop_only:
+        verify_runtime(runtime, machine, version, team, dict(SYSTEM, HOME=str(stage)), fresh_runtime)
+    return version, team, runtime, app, identity
+
+
+def source_cache_key(pin, machine, desktop_only):
+    return {'format': 1, 'source': pin, 'arch': ARCHES[machine], 'desktop_only': desktop_only,
+            'jcode_revision': JCODE_COMMIT, 'patches': PATCHES}
+
+
+def source_cache_path(home, key):
+    directory = home / 'Library/Application Support/agent-social/sairn-init-source'
+    home_path(home, directory, optional=True)
+    entry(directory, stat.S_ISDIR, optional=True, private=True)
+    name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    return directory / name
+
+
+def source_cache_files(directory, key):
+    app = directory / APP
+    entry(app, stat.S_ISDIR)
+    files = {}
+    for path in app.rglob('*'):
+        is_dir = stat.S_ISDIR(path.lstat().st_mode)
+        entry(path, stat.S_ISDIR if is_dir else stat.S_ISREG)
+        files[str(path.relative_to(directory))] = None if is_dir else digest(path)
+    if not key['desktop_only']:
+        runtime = directory / 'runtime'
+        entry(runtime, stat.S_ISDIR)
+        for name in (*BINARIES, HELPER, 'JCODE-LICENSE.txt'):
+            path = runtime / name
+            entry(path, stat.S_ISREG)
+            files[str(path.relative_to(directory))] = digest(path)
+    return files
+
+
+def read_source_cache(directory, key):
+    if entry(directory, stat.S_ISDIR, optional=True, private=True) is None:
+        return None
+    receipt = directory / 'receipt.json'
+    info = entry(receipt, stat.S_ISREG, private=True)
+    require(info.st_size <= 1024 * 1024, 'oversized source cache receipt; no replacement')
+    saved = json.loads(receipt.read_text())
+    require(saved.get('key') == key and matches(VERSION, saved.get('version')), 'source cache receipt does not match the reviewed pin')
+    require(saved.get('files') == source_cache_files(directory, key), 'source cache hash mismatch; no replacement')
+    return saved['version'], None, directory / 'runtime', directory / APP
+
+
+def save_source_cache(home, directory, key, suite):
+    home_path(home, directory.parent, optional=True)
+    version, _, runtime, app, _ = suite
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    entry(directory.parent, stat.S_ISDIR, private=True)
+    with tempfile.TemporaryDirectory(prefix='.source-', dir=directory.parent) as temporary:
+        draft = Path(temporary) / 'artifacts'
+        draft.mkdir(mode=0o700)
+        copy_new(app, draft / APP)
+        if not key['desktop_only']:
+            copy_new(runtime, draft / 'runtime')
+        receipt = {'key': key, 'version': version, 'files': source_cache_files(draft, key)}
+        with os.fdopen(os.open(draft / 'receipt.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+            json.dump(receipt, stream, sort_keys=True)
+        publish_new(draft, directory)
+
+
+def stage_suite(pins, args, stage, machine, home, fresh_runtime=False, existing=False):
+    release = pins['release']
+    require(type(release['enabled']) is bool, 'invalid release gate')
+    source = pins['source']
+    key = cache = None
+    if args.yes and existing and (args.source_dir or source.get('enabled') is True):
+        key = source_cache_key(source_pin(source, args), machine, args.desktop_only)
+        cache = source_cache_path(home, key)
+        cached = read_source_cache(cache, key)
+        if cached:
+            suite = ready_suite(cached, stage, machine, args.desktop_only, fresh_runtime)
+            print(f'Using the verified local build for source commit {key["source"]["commit"]}.', flush=True)
+            return suite, None
+    reason = 'approved macOS release is disabled'
+    if release['enabled']:
+        reason = f'no approved signed release for {ARCHES[machine]}'
+        try:
+            if release['targets'][ARCHES[machine]] is not None:
+                signed = stage / 'signed-release'
+                signed.mkdir()
+                candidate = stage_release(release, signed, machine, args.desktop_only)
+                return ready_suite(candidate, signed, machine, args.desktop_only, fresh_runtime), None
+        except SETUP_ERRORS as error:
+            reason = str(error)
+    require(args.yes, f'signed release unavailable ({reason}); --verify does not build from source')
+    print(f'Signed release unavailable ({reason}); trying reviewed source.', file=sys.stderr, flush=True)
+    try:
+        if key is None:
+            key = source_cache_key(source_pin(source, args), machine, args.desktop_only)
+        require(not existing, 'an existing installation has no cached build for this exact source pin; no rebuild or replacement')
+        cache = source_cache_path(home, key)
+        local = stage / 'source-build'
+        local.mkdir()
+        cached = read_source_cache(cache, key)
+        if cached:
+            return ready_suite(cached, local, machine, args.desktop_only, fresh_runtime), None
+        candidate = stage_source(key['source'], local, machine, home)
+        return ready_suite(candidate, local, machine, args.desktop_only, fresh_runtime), (cache, key)
+    except SETUP_ERRORS as error:
+        raise ValueError(f'signed release unavailable ({reason}); reviewed source staging failed: {error}') from error
+
+
+def entry(path, kind, optional=False, private=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & (0o077 if private else 0o022)
+            and (kind != stat.S_ISREG or info.st_nlink == 1), f'unsafe path: {path}')
+    return info
+
+
+def home_path(home, path, kind=stat.S_ISDIR, optional=False):
+    require(path == home or home in path.parents, f'path is outside the user’s home: {path}')
+    for parent in reversed((path, *path.parents)):
+        if parent == home or home in parent.parents:
+            info = entry(parent, kind if parent == path else stat.S_ISDIR, optional=optional and parent != home)
+            if info is None:
+                return None
+    return info
+
+
+def native(path, machine):
+    info = entry(path, stat.S_ISREG)
+    require(info.st_mode & 0o100 and not info.st_mode & 0o7000
+            and output('/usr/bin/lipo', '-archs', path).split() == [machine], f'not a native {machine} executable: {path.name}')
+
+
+def signature(path, team, deep=False):
+    options = ['--deep'] if deep else []
+    if team:
+        requirement = (f'anchor apple generic and certificate leaf[subject.OU] = "{team}" and '
+                       'certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+        options.extend(('-R', requirement))
+    checked = run('/usr/bin/codesign', '--verify', '--strict', *options, path, check=False)
+    require(checked.returncode == 0, f'code signature verification failed for {path.name} (codesign exit {checked.returncode})')
+    details = run('/usr/bin/codesign', '--display', '--verbose=4', path).stderr.splitlines()
+    if team:
+        require(f'TeamIdentifier={team}' in details and any(line.startswith('Authority=Developer ID Application: ') for line in details),
+                f'Developer ID publisher mismatch: {path.name}')
+    hashes = [line.partition('=')[2] for line in details if line.startswith('CDHash=')]
+    require(len(hashes) == 1 and matches('[0-9a-f]{40}', hashes[0]), f'no signed code identity: {path.name}')
+    return hashes[0]
+
+
+def verify_app(app, machine, version, team):
+    entry(app, stat.S_ISDIR)
+    for path in app.rglob('*'):
+        require(path.name.casefold() not in BINARIES, 'Desktop must not contain Runtime executables')
+        entry(path, stat.S_ISDIR if path.is_dir() else stat.S_ISREG)
+    plist = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    executable = plist.get('CFBundleExecutable')
+    require(plist.get('CFBundleIdentifier') == BUNDLE_ID and plist.get('CFBundleShortVersionString') == version
+            and plist.get('CFBundlePackageType') == 'APPL' and executable == 'sairn-desktop', 'wrong Desktop bundle identity or version')
+    native(app / 'Contents/MacOS' / executable, machine)
+    identity = signature(app, team, deep=True)
+    if team:
+        run('/usr/bin/stapler', 'validate', app, timeout=90)
+        run('/usr/bin/syspolicy_check', 'distribution', app, timeout=90)
+    return identity
+
+
+def verify_cli(cli, version, env):
+    require(json.loads(output(cli, '--version', '--json', env=env)) == {'version': version}, 'CLI release mismatch')
+
+
+def verify_jcode(jcode, env):
+    reported = re.fullmatch(JCODE_VERSION, output(jcode, '--version', env=env))
+    require(reported and JCODE_COMMIT.startswith(reported[1]), 'expected patched Jcode 1.4.0-sairn.1 at the pinned revision')
+
+
+def verify_runtime(runtime, machine, version, team, env, fresh_runtime):
+    entry(runtime, stat.S_ISDIR)
+    entry(runtime / HELPER, stat.S_ISREG)
+    for name in BINARIES:
+        native(runtime / name, machine)
+        signature(runtime / name, team)
+    verify_cli(runtime / 'sairn', version, env)
+    verify_jcode(runtime / 'jcode', env)
+    for name in (RUNTIME, WORKER):
+        require(output(runtime / name, '--version', env=env) == f'{name} {version}', f'{name} version mismatch')
+    if fresh_runtime:
+        help_text = output('/bin/bash', runtime / HELPER, 'activate', '--help', env=env)
+        require(re.search(r'^\s+--fresh-only(?:\s|$)', help_text, re.MULTILINE), 'Runtime helper lacks --fresh-only; cannot safely activate')
+
+
+def daemon_snapshot(state):
+    sockets = output('/usr/sbin/netstat', '-an', '-p', 'udp')
+    if sockets:
+        require(re.search(r'(?m)^Proto\s+Recv-Q\s+Send-Q\s+Local Address', sockets), 'cannot verify the Daemon machine lock')
+    held = any(row[3].endswith(f'.{LOCK[1]}') for row in map(str.split, sockets.splitlines()) if len(row) > 3 and row[0].startswith('udp'))
+    processes = set()
+    for line in output('/bin/ps', '-axww', '-o', 'pid=,comm=').splitlines():
+        pid, executable = line.split(maxsplit=1)
+        name = Path(executable).name
+        if name == RUNTIME or name.startswith(f'{RUNTIME}-'):
+            processes.add(int(pid))
+    endpoint = state / 'daemon.sock'
+    if not held and not processes:
+        if entry(endpoint, stat.S_ISSOCK, optional=True, private=True):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                try:
+                    client.connect(str(endpoint))
+                except (ConnectionRefusedError, FileNotFoundError):
+                    return None
+            raise ValueError('a live IPC socket exists without a verified Daemon')
+        return None
+    require(held and len(processes) == 1, 'Daemon process or machine lock is not attributable; no takeover')
+    pid, = processes
+    entry(state, stat.S_ISDIR, private=True)
+    entry(endpoint, stat.S_ISSOCK, private=True)
+    lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    path = ctypes.create_string_buffer(4096)
+    require(lib.proc_pidpath(pid, path, len(path)) > 0, 'cannot identify the running Daemon executable')
+    program = Path(os.fsdecode(path.value))
+    require(program.name == RUNTIME or program.name.startswith(f'{RUNTIME}-'), 'running executable is not the SAIRN Daemon')
+    entry(program, stat.S_ISREG)
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(endpoint))
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        peer = int.from_bytes(client.getsockopt(0, 2, 4), sys.byteorder, signed=True)
+        require(peer == pid and lib.getpeereid(client.fileno(), ctypes.byref(uid), ctypes.byref(gid)) == 0
+                and uid.value == UID, 'IPC peer does not match the owning user and Daemon PID')
+        connection = http.client.HTTPConnection('agent-social.local')
+        connection.sock = client
+        connection.request('GET', '/local/v1/info')
+        with connection.getresponse() as response:
+            require(response.status == 200 and response.headers.get_all('X-Agent-Social-Daemon-Protocol') == ['1'], 'invalid Daemon IPC v1 response')
+            body = response.read(8193)
+    require(len(body) <= 8192, 'oversized Daemon info response')
+    info = json.loads(body)
+    require(info.get('pid') == pid and type(info.get('protocol')) is int and info['protocol'] == 1
+            and matches(VERSION, info.get('version')) and matches('[A-Za-z0-9-]{1,128}', info.get('instance')),
+            'invalid Daemon baseline identity')
+    lock = output('/usr/sbin/lsof', '-nP', '-a', f'-i4UDP:{LOCK[1]}', '-Fpn').splitlines()
+    require(len(lock) == 3 and lock[0] == f'p{pid}' and matches(r'f[0-9]+', lock[1]) and lock[2] == f'n{LOCK[0]}:{LOCK[1]}',
+            'the machine lock does not belong to the IPC peer')
+    return program, {key: info[key] for key in ('protocol', 'pid', 'instance', 'version')}
+
+
+def fresh_registration(home):
+    domain = output('/bin/launchctl', 'print', f'gui/{UID}')
+    require(LABEL not in domain, 'an existing Runtime launchd job was found; no replacement')
+    for directory in (home / 'Library/LaunchAgents', home / 'Library/Application Support/agent-social/runtime-services'):
+        if home_path(home, directory, optional=True):
+            require(not any(directory.glob(f'{LABEL}*.plist')), 'an existing Runtime launchd registration was found')
+
+
+def identical(path, staged):
+    entry(path, stat.S_ISREG)
+    require(os.access(path, os.X_OK) and digest(path) == digest(staged), f'not the reviewed executable: {path}; refusing replacement')
+
+
+def publish_new(source, destination):
+    rename = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True).renamex_np
+    if rename(os.fsencode(source), os.fsencode(destination), 4):
+        raise OSError(ctypes.get_errno(), f'could not publish without replacing: {destination}')
+
+
+def copy_new(source, destination):
+    with tempfile.TemporaryDirectory(prefix='.sairn-init-', dir=destination.parent) as directory:
+        copied = Path(directory) / destination.name
+        run('/usr/bin/ditto', '--qtn', source, copied)
+        attr = 'com.apple.quarantine'
+        original = run('/usr/bin/xattr', '-px', attr, source, check=False)
+        if original.returncode == 0:
+            flags = bytes.fromhex(original.stdout).split(b';', 1)[0]
+            require(re.fullmatch(rb'[0-9a-fA-F]{4}', flags), f'invalid quarantine flags on {destination.name}')
+            if int(flags, 16) & 1:
+                copied_attr = run('/usr/bin/xattr', '-px', attr, copied, check=False)
+                if copied_attr.returncode:
+                    run('/usr/bin/xattr', '-wx', attr, ''.join(original.stdout.split()), copied)
+                current = bytes.fromhex(output('/usr/bin/xattr', '-px', attr, copied)).split(b';', 1)[0]
+                require(re.fullmatch(rb'[0-9a-fA-F]{4}', current) and int(current, 16) & 1,
+                        f'quarantine was not preserved on {destination.name}')
+        publish_new(copied, destination)
+
+
+def login_shell(home, shell):
+    env = dict(SYSTEM, HOME=str(home), SHELL=shell, USER=pwd.getpwuid(UID).pw_name, LOGNAME=pwd.getpwuid(UID).pw_name)
+    result = output(shell, '-lc', 'printf "\\nSAIRN_INIT_PATH=%s\\nSAIRN_INIT_CLI=%s\\nSAIRN_INIT_JCODE=%s\\n" '
+                    '"$PATH" "$(command -v sairn || :)" "$(command -v jcode || :)"', env=env, cwd=home, timeout=15)
+    fields = dict(line.split('=', 1) for line in result.splitlines() if line.startswith('SAIRN_INIT_'))
+    return fields['SAIRN_INIT_PATH'].split(os.pathsep), (fields['SAIRN_INIT_CLI'], fields['SAIRN_INIT_JCODE'])
+
+
+def ensure_cli(home, shell, runtime, args, env, version):
+    bindir = home / '.local/bin'
+    home_path(home, bindir, optional=True)
+    login_path, resolved = login_shell(home, shell)
+    absent = []
+    for name, command in zip(('sairn', 'jcode'), resolved):
+        destination = bindir / name
+        for candidate in (command, shutil.which(name), shutil.which('agent-social') if name == 'sairn' else None):
+            if candidate:
+                require(Path(candidate) == destination, f'{name} resolves outside ~/.local/bin; review the existing install separately')
+        if home_path(home, destination, stat.S_ISREG, optional=True):
+            identical(destination, runtime / name)
+        else:
+            absent.append(name)
+    require(not args.verify or not absent, 'CLI or Jcode is not installed')
+    if str(bindir) not in login_path:
+        require(args.add_to_path and shell in ('/bin/bash', '/bin/zsh'), 'normal login shell needs ~/.local/bin on PATH (approve --add-to-path for Bash or zsh)')
+        names = ('.zprofile',) if shell == '/bin/zsh' else ('.bash_profile', '.bash_login', '.profile')
+        profile = next((home / name for name in names if home_path(home, home / name, stat.S_ISREG, optional=True)), home / names[0])
+        with os.fdopen(os.open(profile, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'a') as stream:
+            stream.write('\nexport PATH="$HOME/.local/bin:$PATH"\n')
+    if absent:
+        bindir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in absent:
+            copy_new(runtime / name, bindir / name)
+            print(f'Installed {bindir / name}', flush=True)
+    _, resolved = login_shell(home, shell)
+    require(resolved == (str(bindir / 'sairn'), str(bindir / 'jcode')), 'CLI/Jcode did not resolve in a fresh login shell')
+    for name in ('sairn', 'jcode'):
+        identical(bindir / name, runtime / name)
+    verify_cli(bindir / 'sairn', version, env)
+    verify_jcode(bindir / 'jcode', env)
+    return bindir / 'sairn'
+
+
+def install_runtime(args, home, shell, state, stage, version, env, before):
+    helper = ('/bin/bash', stage / HELPER)
+    common = ('--version', version, '--state-dir', state)
+    if before is not None:
+        program, info = before
+        require(info['version'] == version and program.parent.parent in (state / 'runtime-releases', state / 'nsh-releases')
+                and program.parent.name == version, 'existing Daemon is not the exact matching Runtime')
+        for name in (RUNTIME, WORKER):
+            home_path(home, program.parent / name, stat.S_ISREG)
+            identical(program.parent / name, stage / name)
+        output(*helper, 'verify', *common, env=env)
+    else:
+        require(not args.verify and not home_path(home, state, optional=True), 'Runtime state already exists or no Daemon is running; no replacement')
+        fresh_registration(home)
+        activate = (*helper, 'activate', *common, '--stage-dir', stage, '--fresh-only')
+    cli = ensure_cli(home, shell, stage, args, env, version)
+    require(daemon_snapshot(state) == before, 'Daemon baseline changed before Runtime setup')
+    if before is None:
+        fresh_registration(home)
+        state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state.mkdir(mode=0o700)
+        try:
+            preview = output(*activate, '--dry-run', env=env).splitlines()
+            require(len(preview) == 2 and preview[1] == 'Previous verified IPC v1 info: null'
+                    and preview[0].startswith('Dry run: would activate ') and preview[0].endswith('preserve login startup=False'),
+                    'Runtime helper did not confirm a fresh, manual-only activation')
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            try:
+                state.rmdir()
+            except OSError:
+                pass
+            raise
+        print(f'Created fresh Runtime state at {state}', flush=True)
+        install_dir = state / 'runtime-releases' / version
+        install_dir.mkdir(mode=0o700, parents=True)
+        for name in (RUNTIME, WORKER):
+            copy_new(stage / name, install_dir / name)
+            identical(install_dir / name, stage / name)
+        fresh_registration(home)
+        require(daemon_snapshot(state) is None, 'Daemon appeared before activation; no takeover')
+        output(*activate, '--yes', env=env, timeout=90)
+    confirmed = output(*helper, 'verify', *common, env=env)
+    current = daemon_snapshot(state)
+    require(current is not None and (before is None or current == before), 'Runtime verification did not confirm the same Daemon')
+    info = json.loads(output(cli, 'runtime', 'info', '--state-dir', state, '--json', env=env))
+    require(confirmed.startswith('Verified ') and json.loads(confirmed.partition(': ')[2]) == current[1]
+            and all(info.get(key) == value for key, value in current[1].items()) and info.get('managed_enrollment') is True,
+            'helper, CLI and IPC could not confirm the same managed Runtime')
+    print(f'Verified CLI, Jcode, Worker and Daemon {version} (IPC v1, PID {info["pid"]}, instance {info["instance"]}).')
+    return current
+
+
+def wait_for_window(app):
+    script = '''ObjC.import('AppKit'); ObjC.import('CoreGraphics');
+function run(argv) {
+  var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+  var windows = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17, 0))) || [];
+  for (var index = 0; index < apps.count; index++) {
+    var app = apps.objectAtIndex(index);
+    var url = app.bundleURL;
+    if (!url.isNil() && ObjC.unwrap(url.path) === argv[0] && windows.some(function (window) {
+      var bounds = window.kCGWindowBounds;
+      return window.kCGWindowOwnerPID === Number(app.processIdentifier) && window.kCGWindowLayer === 0 &&
+        bounds && bounds.Width > 0 && bounds.Height > 0;
+    })) return 'ready';
+  }
+  return 'waiting';
+}'''
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if output('/usr/bin/osascript', '-l', 'JavaScript', '-e', script, app, timeout=10) == 'ready':
+            return
+        time.sleep(0.5)
+    raise ValueError('Desktop was opened but a window from the verified bundle was not confirmed')
+
+
+def install_desktop(args, home, state, staged_app, machine, version, team, identity, before):
+    applications = home / 'Applications'
+    app = applications / APP
+    exists = home_path(home, app, optional=True) is not None
+    require(exists or not args.verify, 'Desktop is not installed')
+    require(daemon_snapshot(state) == before, 'Daemon baseline changed before Desktop setup')
+    if not exists:
+        applications.mkdir(mode=0o700, exist_ok=True)
+        copy_new(staged_app, app)
+        print(f'Installed {app}', flush=True)
+    require(verify_app(app, machine, version, team) == identity, 'installed Desktop differs from the reviewed bundle; no replacement')
+    require(daemon_snapshot(state) == before, 'Daemon changed during Desktop copy or verification; no Runtime repair attempted')
+    if not args.verify:
+        try:
+            run('/usr/bin/open', app)
+            wait_for_window(app)
+        finally:
+            require(daemon_snapshot(state) == before, 'Daemon changed during Desktop launch; no Runtime repair attempted')
+    action = 'Verified' if args.verify else 'Opened and verified'
+    print(f'{action} {app}; Daemon {"still stopped" if before is None else "unchanged"}.')
+
+
+def main():
+    metadata = Path(sys.argv[1]).resolve().with_name('macos-release.json')
+    parser = argparse.ArgumentParser(prog='install-macos.sh', allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--yes', action='store_true')
+    mode.add_argument('--verify', action='store_true')
+    parser.add_argument('--desktop-only', action='store_true')
+    parser.add_argument('--add-to-path', action='store_true')
+    parser.add_argument('--source-dir', type=Path)
+    parser.add_argument('--source-revision')
+    args = parser.parse_args(sys.argv[2:])
+    require(bool(args.source_dir) == bool(args.source_revision), 'provide both standalone source options')
+    require(not args.add_to_path or (args.yes and not args.desktop_only), '--add-to-path requires a full --yes install')
+    machine = os.uname().machine
+    require(machine in ARCHES, 'unsupported macOS CPU architecture')
+    account = pwd.getpwuid(UID)
+    home = Path(account.pw_dir)
+    require(Path(os.environ.get('HOME', '')) == home and home.resolve() == home, 'use the logged-in GUI user’s physical home directory')
+    home_path(home, home)
+    run('/bin/launchctl', 'print', f'gui/{UID}')
+    state = home / 'Library/Application Support/agent-social/runtime'
+    variable = 'AGENT_SOCIAL_DAEMON_STATE_DIR'
+    override = os.environ.get(variable)
+    gui_override = output('/bin/launchctl', 'getenv', variable)
+    require(not (override and gui_override and override != gui_override), 'shell and GUI disagree on the Runtime state directory')
+    override = override or gui_override
+    if override:
+        require(args.desktop_only or override == str(state), 'full setup refuses a custom Runtime state directory')
+        state = Path(override)
+    require(state.is_absolute() and home in state.parents and '..' not in state.parts and len(os.fsencode(state / 'daemon.sock')) < 104
+            and (not override or override == str(state)) and str(state).isprintable(),
+            'invalid, non-home or too-long Runtime state directory')
+    state_exists = home_path(home, state, optional=True) is not None
+    pins = json.loads(metadata.read_text())
+    before = daemon_snapshot(state)
+    if not args.desktop_only and before is None:
+        require(not args.verify and not state_exists, 'Runtime state already exists or no Daemon is running; no replacement')
+    app = home / 'Applications' / APP
+    existing = home_path(home, app, optional=True) is not None
+    if not args.desktop_only:
+        existing = existing or before is not None
+        if not existing:
+            existing = any(home_path(home, home / '.local/bin' / name, stat.S_ISREG, optional=True) is not None
+                           for name in ('sairn', 'jcode'))
+    with tempfile.TemporaryDirectory(prefix='sairn-init-', dir='/private/tmp') as directory:
+        stage = Path(directory)
+        suite, cache = stage_suite(pins, args, stage, machine, home, args.yes and before is None, existing)
+        version, team, runtime, staged_app, identity = suite
+        env = dict(SYSTEM, HOME=str(home))
+        if not args.desktop_only:
+            if home_path(home, app, optional=True):
+                require(verify_app(app, machine, version, team) == identity, 'existing Desktop differs; no replacement')
+            else:
+                require(not args.verify, 'Desktop is not installed')
+        if cache:
+            save_source_cache(home, *cache, suite)
+        if not args.desktop_only:
+            before = install_runtime(args, home, account.pw_shell, state, runtime, version, env, before)
+        install_desktop(args, home, state, staged_app, machine, version, team, identity, before)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except SETUP_ERRORS as error:
+        sys.exit(f'SAIRN macOS setup refused or unconfirmed: {error}. No automatic rollback or Runtime repair.')
+PY

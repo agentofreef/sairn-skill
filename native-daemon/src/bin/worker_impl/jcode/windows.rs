@@ -1,0 +1,847 @@
+use super::{
+    Chat, DEFAULT_MODEL,
+    chat::{private_json, private_text},
+    fixture_endpoint, session_id,
+};
+use crate::{
+    codex::{Turn, TurnError, TurnResult, model_endpoint},
+    state::{State, open_private_root},
+};
+use agent_social_local_ipc::{
+    self as ipc,
+    windows::{
+        HeldNtfsDir, PrivateDir, create_private_file, hold_ntfs_dir, hold_private_dir, spawn_job,
+    },
+};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    sync::watch,
+    time::timeout,
+};
+use uuid::Uuid;
+
+#[path = "windows_relay.rs"]
+mod relay;
+
+const PROFILE: &str = "sairn-runtime";
+const FIXTURE_KEY: &str = "fixture-only";
+const WINDOWS_JCODE_SHA256: Option<&str> = option_env!("SAIRN_WINDOWS_JCODE_SHA256");
+const BINARY_CAP: u64 = 256 << 20;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_DIR_NOT_EMPTY: i32 = 145;
+const MAX_PROVIDER: u64 = 32 << 10;
+const MAX_BINDING: usize = 1 << 20;
+const MAX_PROMPT: usize = 128 << 10;
+const MAX_TEXT: usize = 64 << 10;
+const MAX_REPORT: u64 = 512 << 10;
+const TURN_TIMEOUT: Duration = Duration::from_secs(240);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SCRATCH_NAME: &str = "jcode-turn";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+#[derive(Clone)]
+struct Provider {
+    key: String,
+    endpoint: Url,
+    model: String,
+}
+
+fn parse_provider(raw: &[u8], allow_loopback: bool) -> Option<Provider> {
+    let (mut key, mut base, mut model) = (None, None, None);
+    for line in std::str::from_utf8(raw).ok()?.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line
+            .strip_prefix("export ")
+            .unwrap_or(line)
+            .split_once('=')?;
+        let field = match name.trim() {
+            "OPENAI_TOKEN" | "OPENAI_API_KEY" => &mut key,
+            "OPENAI_BASE_URL" => &mut base,
+            "JCODE_MODEL" => &mut model,
+            _ => return None,
+        };
+        let mut value = value.trim();
+        if let Some(mark) = value
+            .chars()
+            .next()
+            .filter(|mark| matches!(mark, '\'' | '"'))
+        {
+            value = value.strip_prefix(mark)?.strip_suffix(mark)?;
+        }
+        if field.replace(value).is_some() {
+            return None;
+        }
+    }
+    let key = key?;
+    let base = base?;
+    let key_body = key.trim_end_matches('=');
+    let model = model.unwrap_or(DEFAULT_MODEL);
+    if key.len() > 4096
+        || key_body.is_empty()
+        || !key_body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~+/-".contains(&byte))
+        || base.contains(key)
+        || model.len() > 192
+        || !model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+        || model.contains(key)
+    {
+        return None;
+    }
+    let endpoint = model_endpoint(base, "chat/completions").or_else(|| {
+        if allow_loopback && key == FIXTURE_KEY {
+            fixture_endpoint(base)
+        } else {
+            None
+        }
+    })?;
+    Some(Provider {
+        key: key.to_owned(),
+        endpoint,
+        model: model.to_owned(),
+    })
+}
+
+struct CheckedWorkspace {
+    path: PathBuf,
+    directory: HeldNtfsDir,
+}
+
+impl CheckedWorkspace {
+    fn open(path: &Path) -> Result<Self, TurnError> {
+        let directory = hold_ntfs_dir(path).map_err(|_| TurnError::Isolation)?;
+        let path = fs::canonicalize(path).map_err(|_| TurnError::Isolation)?;
+        Ok(Self { path, directory })
+    }
+
+    fn scope(&self) -> (&Path, (u64, u64)) {
+        (&self.path, self.directory.identity())
+    }
+}
+
+struct Boundary {
+    runtime: HeldNtfsDir,
+    _private_runtime: PrivateDir,
+    repo: CheckedWorkspace,
+    workspace: Option<CheckedWorkspace>,
+    _private_checkout: Option<PrivateDir>,
+}
+
+fn strict_child(root: &HeldNtfsDir, child: &HeldNtfsDir) -> io::Result<bool> {
+    Ok(root.identity() != child.identity() && root.contains(child)?)
+}
+
+fn overlaps(first: &HeldNtfsDir, second: &HeldNtfsDir) -> io::Result<bool> {
+    Ok(first.contains(second)? || second.contains(first)?)
+}
+
+impl Boundary {
+    fn open(runtime: &Path, repo: &Path, workspace: Option<&Path>) -> Result<Self, TurnError> {
+        let (_private_runtime, runtime) =
+            open_private_root(runtime).map_err(|_| TurnError::InvalidState)?;
+        let runtime = hold_ntfs_dir(&runtime).map_err(|_| TurnError::InvalidState)?;
+        let repo = CheckedWorkspace::open(repo)?;
+        let isolation = |_| TurnError::Isolation;
+        if overlaps(&repo.directory, &runtime).map_err(isolation)? {
+            return Err(TurnError::Isolation);
+        }
+        let (workspace, _private_checkout) = if let Some(path) = workspace {
+            let (private, path) = open_private_root(path).map_err(isolation)?;
+            let checkout = CheckedWorkspace::open(&path)?;
+            if !strict_child(&runtime, &checkout.directory).map_err(isolation)? {
+                return Err(TurnError::Isolation);
+            }
+            (Some(checkout), Some(private))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            runtime,
+            _private_runtime,
+            repo,
+            workspace,
+            _private_checkout,
+        })
+    }
+
+    fn excludes(&self, parent: &HeldNtfsDir) -> io::Result<bool> {
+        Ok(self.runtime.contains(parent)? || self.repo.directory.contains(parent)?)
+    }
+
+    fn turn_state(&self, path: &Path) -> Result<State, TurnError> {
+        let invalid = |_| TurnError::InvalidState;
+        let state = State::open(path).map_err(invalid)?;
+        let directory = hold_ntfs_dir(state.path()).map_err(invalid)?;
+        if !strict_child(&self.runtime, &directory).map_err(invalid)? {
+            return Err(TurnError::InvalidState);
+        }
+        if let Some(workspace) = &self.workspace
+            && overlaps(&workspace.directory, &directory).map_err(invalid)?
+        {
+            return Err(TurnError::InvalidState);
+        }
+        Ok(state)
+    }
+
+    fn provider(&self, path: &Path, allow_loopback: bool) -> Result<Provider, TurnError> {
+        let error = || TurnError::InvalidProvider;
+        let parent = path.parent().ok_or_else(error)?;
+        let (_guard, canonical) = open_private_root(parent).map_err(|_| error())?;
+        let directory = hold_ntfs_dir(&canonical).map_err(|_| error())?;
+        if self.excludes(&directory).map_err(|_| error())? {
+            return Err(error());
+        }
+        let data = ipc::read_private(path, MAX_PROVIDER).map_err(|_| error())?;
+        parse_provider(&data, allow_loopback).ok_or_else(error)
+    }
+
+    fn executable(&self, path: &Path) -> Result<File, TurnError> {
+        let invalid = || TurnError::JcodeStockRequired;
+        let mut parts = path.components();
+        if !path.is_absolute()
+            || !parts.next_back().is_some_and(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| !name.contains([':', '\0']) && !name.ends_with([' ', '.']))
+            })
+        {
+            return Err(invalid());
+        }
+        let parent = path.parent().ok_or_else(invalid)?;
+        let directory = hold_ntfs_dir(parent).map_err(|_| invalid())?;
+        if self.excludes(&directory).map_err(|_| invalid())? {
+            return Err(invalid());
+        }
+        open_binary(path)
+    }
+}
+
+fn open_binary(path: &Path) -> Result<File, TurnError> {
+    let invalid = |_| TurnError::JcodeStockRequired;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(invalid)?;
+    let meta = file.metadata().map_err(invalid)?;
+    if !meta.is_file()
+        || meta.len() > BINARY_CAP
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(TurnError::JcodeStockRequired);
+    }
+    Ok(file)
+}
+
+fn verify_binary(file: &File) -> Result<(), TurnError> {
+    let expected = WINDOWS_JCODE_SHA256.ok_or(TurnError::JcodeStockRequired)?;
+    let mut digest = Sha256::new();
+    let count = io::copy(&mut file.take(BINARY_CAP + 1), &mut digest)
+        .map_err(|_| TurnError::JcodeStockRequired)?;
+    if count > BINARY_CAP || format!("{:x}", digest.finalize()) != expected {
+        return Err(TurnError::JcodeStockRequired);
+    }
+    Ok(())
+}
+
+pub(super) async fn validate_setup(
+    executable: &Path,
+    provider: &Path,
+    runtime: &Path,
+    repo: &Path,
+    allow_loopback: bool,
+) -> Result<(), TurnError> {
+    let boundary = Boundary::open(runtime, repo, None)?;
+    boundary.provider(provider, allow_loopback)?;
+    let file = boundary.executable(executable)?;
+    tokio::task::spawn_blocking(move || verify_binary(&file))
+        .await
+        .map_err(|_| TurnError::JcodeStockRequired)?
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    repo: (PathBuf, (u64, u64)),
+    workspace: Option<(PathBuf, (u64, u64))>,
+    endpoint: String,
+    model: String,
+    #[serde(default)]
+    credential_hash: String,
+}
+
+impl Scope {
+    fn new(boundary: &Boundary, provider: &Provider) -> Self {
+        let (repo_path, repo_id) = boundary.repo.scope();
+        Self {
+            repo: (repo_path.to_owned(), repo_id),
+            workspace: boundary.workspace.as_ref().map(|workspace| {
+                let (path, identity) = workspace.scope();
+                (path.to_owned(), identity)
+            }),
+            endpoint: provider.endpoint.to_string(),
+            model: provider.model.clone(),
+            credential_hash: ipc::digest(&provider.key),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    scope: Scope,
+    session: Option<SavedSession>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSession {
+    snapshot: Value,
+    journal: Vec<Value>,
+}
+
+fn clear_paths(record: &mut Value) -> Result<(), TurnError> {
+    let object = record.as_object_mut().ok_or(TurnError::InvalidSession)?;
+    if object.get("is_debug").is_some_and(|value| value != false) {
+        return Err(TurnError::InvalidSession);
+    }
+    for field in ["working_dir", "original_working_dir"] {
+        object.remove(field);
+    }
+    Ok(())
+}
+
+impl SavedSession {
+    fn id(&self) -> Option<&str> {
+        self.snapshot["id"].as_str().filter(|id| session_id(id))
+    }
+
+    fn normalize(&mut self) -> Result<(), TurnError> {
+        clear_paths(&mut self.snapshot)?;
+        for line in &mut self.journal {
+            clear_paths(line.get_mut("meta").ok_or(TurnError::InvalidSession)?)?;
+        }
+        Ok(())
+    }
+
+    fn install(mut self, sessions: &Path, previous: &str, key: &str) -> Result<(), TurnError> {
+        if self.id() != Some(previous) || self.has_private_data(key) {
+            return Err(TurnError::InvalidSession);
+        }
+        self.normalize()?;
+        let bytes = serde_json::to_vec(&self.snapshot).map_err(|_| TurnError::InvalidSession)?;
+        write_private(&sessions.join(format!("{previous}.json")), &bytes)?;
+        if !self.journal.is_empty() {
+            let mut journal = Vec::new();
+            for line in &self.journal {
+                serde_json::to_writer(&mut journal, line).map_err(|_| TurnError::InvalidSession)?;
+                journal.push(b'\n');
+            }
+            write_private(
+                &sessions.join(format!("{previous}.journal.jsonl")),
+                &journal,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn load(sessions: &Path, id: &str, key: &str) -> Result<Self, TurnError> {
+        let snapshot = ipc::read_private(&sessions.join(format!("{id}.json")), MAX_BINDING as u64)
+            .map_err(|_| TurnError::InvalidSession)?;
+        let persisted = ipc::read_private(
+            &sessions.join(format!("{id}.journal.jsonl")),
+            MAX_BINDING as u64 - snapshot.len() as u64,
+        );
+        let journal = match persisted {
+            Ok(raw) => std::str::from_utf8(&raw)
+                .map_err(|_| TurnError::InvalidSession)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .map_err(|_| TurnError::InvalidSession)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(TurnError::InvalidSession),
+        };
+        let snapshot = serde_json::from_slice(&snapshot).map_err(|_| TurnError::InvalidSession)?;
+        let mut result = Self { snapshot, journal };
+        if result.id() != Some(id) || result.has_private_data(key) {
+            return Err(TurnError::InvalidSession);
+        }
+        result.normalize()?;
+        Ok(result)
+    }
+
+    fn has_private_data(&self, key: &str) -> bool {
+        private_json(&self.snapshot, &[key])
+            || self.journal.iter().any(|line| private_json(line, &[key]))
+    }
+
+    fn confirms(&self, prompt: &str, response: &str) -> bool {
+        let Some(base) = self.snapshot["messages"].as_array() else {
+            return false;
+        };
+        let mut messages = base
+            .iter()
+            .chain(
+                self.journal
+                    .iter()
+                    .flat_map(|line| line["append_messages"].as_array().into_iter().flatten()),
+            )
+            .filter(|message| message["display_role"].is_null());
+        let mut previous = None;
+        let mut latest = messages.next();
+        for message in messages {
+            previous = latest;
+            latest = Some(message);
+        }
+        let matches = |message: &Value, role: &str, expected: &str| {
+            message["role"] == role
+                && message["content"].as_array().is_some_and(|blocks| {
+                    let text: String = blocks
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str())
+                        .collect();
+                    text.trim() == expected.trim()
+                })
+        };
+        previous.is_some_and(|message| matches(message, "user", prompt))
+            && latest.is_some_and(|message| matches(message, "assistant", response))
+    }
+}
+
+impl Binding {
+    fn open(state: &State, scope: Scope, previous: Option<&str>) -> Result<Self, TurnError> {
+        let raw = state
+            .read(c"binding.json")
+            .map_err(|_| TurnError::InvalidState)?;
+        let mut binding = if let Some(value) = raw {
+            let existing: Self =
+                serde_json::from_value(value).map_err(|_| TurnError::InvalidState)?;
+            if existing.scope.repo != scope.repo || existing.scope.workspace != scope.workspace {
+                return Err(TurnError::InvalidState);
+            }
+            if existing.scope != scope {
+                return Ok(Self {
+                    scope,
+                    session: None,
+                });
+            }
+            existing
+        } else {
+            Self {
+                scope,
+                session: None,
+            }
+        };
+        if let Some(previous) = previous {
+            if binding.session.as_ref().and_then(SavedSession::id) != Some(previous) {
+                return Err(TurnError::InvalidSession);
+            }
+        } else {
+            binding.session = None;
+        }
+        Ok(binding)
+    }
+
+    fn save(&self, state: &State) -> Result<(), TurnError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| TurnError::InvalidState)?;
+        if bytes.len() > MAX_BINDING {
+            return Err(TurnError::InvalidState);
+        }
+        state
+            .write(c"binding.json", self)
+            .map_err(|_| TurnError::InvalidState)
+    }
+}
+
+struct Scratch {
+    path: PathBuf,
+    cleanup_attempted: bool,
+}
+
+impl Scratch {
+    fn new(parent: &Path) -> Result<Self, TurnError> {
+        let invalid = |_| TurnError::Isolation;
+        let directory = hold_private_dir(parent).map_err(invalid)?;
+        let path = parent.join(SCRATCH_NAME);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                drop(hold_private_dir(&path).map_err(invalid)?);
+                Self {
+                    path: path.clone(),
+                    cleanup_attempted: true,
+                }
+                .remove()
+                .map_err(invalid)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return Err(TurnError::Isolation),
+        }
+        directory
+            .create_dir(OsStr::new(SCRATCH_NAME))
+            .map_err(invalid)?;
+        Ok(Self {
+            path,
+            cleanup_attempted: false,
+        })
+    }
+
+    fn guarded(path: &Path) -> Result<PrivateDir, TurnError> {
+        ipc::private_dir(path, true).map_err(|_| TurnError::Isolation)?;
+        hold_private_dir(path).map_err(|_| TurnError::Isolation)
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        let start = Instant::now();
+        loop {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DIR_NOT_EMPTY)
+                    ) && start.elapsed() < CLEANUP_TIMEOUT =>
+                {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn close(mut self) -> Result<(), TurnError> {
+        self.cleanup_attempted = true;
+        self.remove().map_err(|_| TurnError::Isolation)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.cleanup_attempted {
+            let _ = self.remove();
+        }
+    }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<(), TurnError> {
+    let mut file = create_private_file(path).map_err(|_| TurnError::Isolation)?;
+    file.write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| TurnError::Isolation)
+}
+
+fn system_dir() -> Result<PathBuf, TurnError> {
+    let mut path = [0u16; 260];
+    let length =
+        unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 || length >= path.len() {
+        return Err(TurnError::Isolation);
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..length])))
+}
+
+fn command(
+    binary: &Path,
+    home: &Path,
+    runtime: &Path,
+    cwd: &Path,
+    previous: Option<&str>,
+    relay_authority: &str,
+) -> Result<Command, TurnError> {
+    let system = system_dir()?;
+    let proxy = format!("http://{relay_authority}");
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("SystemRoot", &system)
+        .env("WINDIR", &system)
+        .env("PATH", system.join("System32"))
+        .env("JCODE_RUNTIME_DIR", runtime)
+        .env("JCODE_HOME", home)
+        .envs([
+            ("JCODE_NON_INTERACTIVE", "1"),
+            ("JCODE_NO_AUTO_UPDATE", "1"),
+            ("JCODE_NO_TELEMETRY", "1"),
+            ("JCODE_NO_BROWSER", "1"),
+            ("JCODE_DISABLE_POWER_INHIBIT", "1"),
+            ("JCODE_DISABLE_CLAUDE_MCP", "1"),
+            ("JCODE_HOOKS_DISABLED", "1"),
+            ("JCODE_RUN_MCP", "0"),
+            ("JCODE_RUN_AUTO_POKE", "0"),
+            ("JCODE_AUTO_POKE", "0"),
+            ("NO_PROXY", "127.0.0.1"),
+        ])
+        .current_dir(cwd)
+        .args([
+            "--quiet",
+            "--no-update",
+            "--no-selfdev",
+            "--provider-profile",
+            PROFILE,
+            "--tool-profile",
+            "none",
+            "--disable-base-tools",
+            "--socket",
+        ])
+        .arg(runtime.join("turn.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for name in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        command.env(name, home);
+    }
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command.env(name, &proxy);
+    }
+    if let Some(previous) = previous {
+        command.args(["--resume", previous]);
+    }
+    command.args(["run", "--json", "--stdin"]);
+    Ok(command)
+}
+
+#[derive(Deserialize)]
+struct Report {
+    session_id: String,
+    provider: String,
+    model: String,
+    text: String,
+}
+
+async fn execute(
+    turn: &Turn<'_>,
+    source: File,
+    provider: &Provider,
+    previous: Option<SavedSession>,
+    scratch: &Scratch,
+    before_launch: impl FnOnce() -> Result<(), TurnError>,
+) -> Result<(TurnResult, SavedSession), TurnError> {
+    let binary = scratch.path.join("jcode.exe");
+    let home = scratch.path.join("home");
+    let cwd = scratch.path.join("cwd");
+    let runtime = scratch.path.join("runtime");
+    let sessions = home.join("sessions");
+    let _guards = [
+        hold_private_dir(&scratch.path).map_err(|_| TurnError::Isolation)?,
+        Scratch::guarded(&home)?,
+        Scratch::guarded(&cwd)?,
+        Scratch::guarded(&runtime)?,
+        Scratch::guarded(&sessions)?,
+    ];
+    {
+        let mut image = create_private_file(&binary).map_err(|_| TurnError::Isolation)?;
+        let count = io::copy(&mut source.take(BINARY_CAP + 1), &mut image)
+            .map_err(|_| TurnError::Isolation)?;
+        if count > BINARY_CAP {
+            return Err(TurnError::JcodeStockRequired);
+        }
+        image.sync_all().map_err(|_| TurnError::Isolation)?;
+    }
+    let executable = open_binary(&binary)?;
+    verify_binary(&executable)?;
+    if let (Some(previous), Some(saved)) = (turn.previous, previous) {
+        saved.install(&sessions, previous, &provider.key)?;
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|_| TurnError::Relay)?;
+    let SocketAddr::V4(address) = listener.local_addr().map_err(|_| TurnError::Relay)? else {
+        return Err(TurnError::Relay);
+    };
+    if address.port() == 80 {
+        return Err(TurnError::Relay);
+    }
+    let capability = Uuid::new_v4().simple().to_string();
+    write_private(
+        &home.join("config.toml"),
+        format!(
+            "[features]\nmemory = false\nswarm = false\n\n[providers.{PROFILE}]\n\
+         type = \"openai-compatible\"\nauth = \"none\"\nrequires_api_key = false\n\
+         base_url = \"http://{address}/{capability}/v1\"\ndefault_model = \"{}\"\n",
+            provider.model
+        )
+        .as_bytes(),
+    )?;
+
+    let mut command = command(
+        &binary,
+        &home,
+        &runtime,
+        &cwd,
+        turn.previous,
+        &address.to_string(),
+    )?;
+    let chat = Arc::new(Chat::text_only());
+    chat.arm()?;
+    before_launch()?;
+    let mut child = spawn_job(&mut command).map_err(|_| TurnError::Isolation)?;
+    drop(command);
+    let pid = child.id().ok_or(TurnError::Isolation)?;
+    let mut stdin = child.stdin.take().ok_or(TurnError::Execution)?;
+    let stdout = child.stdout.take().ok_or(TurnError::Execution)?;
+    let (cancel, cancelled) = watch::channel(());
+    let app = (relay::Relay {
+        address,
+        capability: &capability,
+        pid,
+        chat: chat.clone(),
+        provider: provider.clone(),
+        cancel: cancelled,
+    })
+    .router()?;
+    let result = timeout(TURN_TIMEOUT, async { tokio::select! {
+        biased;
+        output = async {
+            let send = async move {
+                stdin.write_all(turn.prompt.as_bytes()).await.map_err(|_| TurnError::Execution)?;
+                stdin.shutdown().await.map_err(|_| TurnError::Execution)
+            };
+            let collect = async {
+                let mut bytes = Vec::new();
+                stdout.take(MAX_REPORT + 1).read_to_end(&mut bytes).await.map_err(|_| TurnError::Execution)?;
+                if bytes.len() as u64 > MAX_REPORT {
+                    return Err(TurnError::Execution);
+                }
+                Ok(bytes)
+            };
+            let wait = async {
+                let status = child.wait().await.map_err(|_| TurnError::Execution)?;
+                child.terminate_job().map_err(|_| TurnError::Isolation)?;
+                if !status.success() {
+                    return Err(TurnError::Execution);
+                }
+                Ok(())
+            };
+            let ((), output, ()) = tokio::try_join!(send, collect, wait)?;
+            Ok(output)
+        } => output,
+        _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => Err(TurnError::Relay),
+    }}).await.unwrap_or(Err(TurnError::TimedOut));
+    drop(cancel);
+    if result.is_err() {
+        child.terminate_job().map_err(|_| TurnError::Isolation)?;
+        timeout(CLEANUP_TIMEOUT, child.wait())
+            .await
+            .map_err(|_| TurnError::TimedOut)?
+            .map_err(|_| TurnError::Isolation)?;
+    }
+    drop(child);
+    drop(executable);
+    let output = result?;
+    let report: Report = serde_json::from_slice(&output).map_err(|_| TurnError::Execution)?;
+    if report.provider != PROFILE
+        || report.model != provider.model
+        || !session_id(&report.session_id)
+        || turn.previous.is_some_and(|id| id != report.session_id)
+        || report.text.trim().is_empty()
+        || report.text.len() > MAX_TEXT
+        || private_text(&report.text, &[&provider.key])
+        || !chat.confirmed()
+    {
+        return Err(TurnError::Execution);
+    }
+    let session = SavedSession::load(&sessions, &report.session_id, &provider.key)?;
+    if !session.confirms(turn.prompt, &report.text) {
+        return Err(TurnError::InvalidSession);
+    }
+    Ok((
+        TurnResult {
+            text: report.text,
+            session: report.session_id,
+        },
+        session,
+    ))
+}
+
+pub(super) async fn run(
+    mut turn: Turn<'_>,
+    runtime: &Path,
+    repo: &Path,
+    allow_loopback: bool,
+) -> Result<TurnResult, TurnError> {
+    if turn.prompt.len() > MAX_PROMPT || turn.prompt.trim().is_empty() {
+        return Err(TurnError::InvalidPrompt);
+    }
+    if turn.previous.is_some_and(|id| !session_id(id)) {
+        return Err(TurnError::InvalidSession);
+    }
+    let boundary = Boundary::open(runtime, repo, turn.workspace)?;
+    let provider = boundary.provider(turn.provider_file, allow_loopback)?;
+    if private_text(turn.prompt, &[&provider.key]) {
+        return Err(TurnError::InvalidPrompt);
+    }
+    let binary = boundary.executable(turn.executable)?;
+    let state = boundary.turn_state(turn.state)?;
+    let _lock = state.lock_jcode_turn().map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            TurnError::Busy
+        } else {
+            TurnError::InvalidState
+        }
+    })?;
+    let mut binding = Binding::open(&state, Scope::new(&boundary, &provider), turn.previous)?;
+    let previous = binding.session.take();
+    turn.previous = previous.as_ref().and(turn.previous);
+    let scratch = Scratch::new(state.path())?;
+    let (result, session) = execute(&turn, binary, &provider, previous, &scratch, || {
+        binding.save(&state)
+    })
+    .await?;
+    scratch.close()?;
+    binding.session = Some(session);
+    binding.save(&state)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;

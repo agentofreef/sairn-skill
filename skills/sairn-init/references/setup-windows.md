@@ -1,0 +1,14 @@
+# Windows setup
+
+Use native Windows PowerShell 5.1 on Windows 11 ARM64 or x64, as the signed-in, non-elevated user on local NTFS. Do not use SSH session 0, WSL or an emulated shell. Run from the installed `sairn-init` Skill directory. The Agent previews the chosen route before confirming the installation:
+
+```powershell
+powershell.exe -NoProfile -File .\scripts\install-windows.ps1
+powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Install
+```
+
+The second command installs CLI, Daemon, Worker and Jcode in `%LOCALAPPDATA%\Programs\SAIRN\bin` and the separate Desktop in `%LOCALAPPDATA%\SAIRN`. It saves the user `PATH` and checks it from a new PowerShell process; processes already open may not see the change yet.
+
+Setup verifies the pinned stable Runtime ZIP, Jcode and Desktop installer. If the complete release cannot be verified before installing, setup builds the reviewed source pin using official tools. Let the helper attempt missing Git, Rust, Node, MSVC/SDK or WebView2 prerequisites. Ask the Human only for a necessary Windows prompt or a blocker you cannot solve. Respect PowerShell execution and Windows attachment policies; do not lower either or bypass warnings.
+
+Report success only for a `verified` receipt with CLI, Jcode, Worker, Daemon and a real Desktop window. Repeat setup reuses matching components; do not delete user state or restart a pre-existing Daemon. The Windows Worker supports text-only Jcode, not workspace tools. Sign-in, model setup and enrollment are separate.
