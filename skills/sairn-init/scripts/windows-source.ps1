@@ -57,6 +57,8 @@ function New-WindowsBuildEnvironment([string] $Work) {
     New-PrivateDirectory "$Work\temp"
     New-PrivateDirectory "$Work\cargo"
     [IO.File]::WriteAllText("$Work\empty.config", '')
+    [IO.File]::WriteAllText("$Work\user.npmrc", '')
+    [IO.File]::WriteAllText("$Work\global.npmrc", '')
     $system = [Environment]::SystemDirectory
     $environment = @{
         Path = "$system;$([Environment]::GetFolderPath('Windows'))"
@@ -65,7 +67,7 @@ function New-WindowsBuildEnvironment([string] $Work) {
         TEMP = "$Work\temp"; TMP = "$Work\temp"
         CARGO_HOME = "$Work\cargo"; CARGO_TARGET_DIR = "$Work\target"; RUSTUP_HOME = "$profileDir\.rustup"
         GIT_CONFIG_NOSYSTEM = '1'; GIT_CONFIG_GLOBAL = "$Work\empty.config"; GIT_TERMINAL_PROMPT = '0'; GCM_INTERACTIVE = 'Never'
-        NPM_CONFIG_USERCONFIG = "$Work\empty.config"; NPM_CONFIG_GLOBALCONFIG = "$Work\empty.config"
+        NPM_CONFIG_USERCONFIG = "$Work\user.npmrc"; NPM_CONFIG_GLOBALCONFIG = "$Work\global.npmrc"
         NPM_CONFIG_CACHE = "$Work\npm-cache"; NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org/'
     }
     foreach ($name in 'SystemRoot', 'SystemDrive', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
@@ -476,8 +478,13 @@ function Save-WindowsSourcePackage($Candidate) {
 function Remove-WindowsStage([string] $Path) {
     $attributes = Get-PlainAttributes $Path
     if ($null -eq $attributes) { return }
+    if ($attributes -band [IO.FileAttributes]::ReadOnly) {
+        [IO.File]::SetAttributes($Path, [IO.FileAttributes] ($attributes -band (-bnot [int] [IO.FileAttributes]::ReadOnly)))
+    }
     if ($attributes -band [IO.FileAttributes]::Directory) {
         foreach ($entry in [IO.Directory]::GetFileSystemEntries($Path)) { Remove-WindowsStage $entry }
+        [IO.Directory]::Delete($Path)
+    } else {
+        [IO.File]::Delete($Path)
     }
-    Remove-Item -LiteralPath $Path -Force -Confirm:$false -ErrorAction Stop
 }

@@ -40,7 +40,7 @@ Assert-Equal (. $route -Platform x64) 'Build'
 Assert-Equal (. $route -SourceRoot 'C:\reviewed source' -Platform arm64 -ClangCl 'C:\LLVM\bin\clang-cl.exe') 'Build'
 Assert-Equal (. $route -Install -SourceRoot 'C:\reviewed source' -Platform arm64) 'LocalInstall'
 
-$functions = @('Test-StableVersion', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Get-WindowsPlatform', 'New-WindowsInstallPayload')
+$functions = @('Test-StableVersion', 'Get-PlainAttributes', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Get-WindowsPlatform', 'New-WindowsInstallPayload')
 foreach ($definition in $installer.EndBlock.Statements) {
     if ($definition -is [Management.Automation.Language.FunctionDefinitionAst] -and $definition.Name -in $functions) {
         . ([scriptblock]::Create($definition.Extent.Text))
@@ -136,6 +136,21 @@ Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t repla
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('sairn-setup-tests-' + [Guid]::NewGuid().ToString('N'))
 [void] [IO.Directory]::CreateDirectory($temp)
 try {
+    $profileDir = [Environment]::GetFolderPath('UserProfile')
+    function New-PrivateDirectory([string] $Path) { [void] [IO.Directory]::CreateDirectory($Path) }
+    $buildEnvironment = New-WindowsBuildEnvironment $temp
+    Assert-Equal ($buildEnvironment.NPM_CONFIG_USERCONFIG -ine $buildEnvironment.NPM_CONFIG_GLOBALCONFIG) $true
+    foreach ($name in 'NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG') {
+        Assert-Equal ([IO.File]::ReadAllText($buildEnvironment[$name])) ''
+    }
+    $stage = Join-Path $temp 'stage[1]'
+    [void] [IO.Directory]::CreateDirectory("$stage\nested")
+    $nestedFile = "$stage\nested\build.log"
+    [IO.File]::WriteAllText($nestedFile, 'test')
+    [IO.File]::SetAttributes($nestedFile, 'ReadOnly, Hidden')
+    Remove-WindowsStage $stage
+    Assert-Equal ([IO.Directory]::Exists($stage)) $false
+
     Set-Content -LiteralPath (Join-Path $temp 'input') -Value 'first snapshot' -Encoding UTF8
     $fingerprint = Get-WindowsSourceFingerprint $temp
     Assert-Equal (Get-WindowsSourceFingerprint $temp) $fingerprint
@@ -166,8 +181,7 @@ try {
     $scenario = 'tampered'
     Assert-Throws { Get-ReusableWindowsSource $localPlan '0.2.40' 'trusted-local-checkout' $null $fingerprint } 'file hash does not match'
 } finally {
-    Get-ChildItem -LiteralPath $temp -File | Remove-Item
-    Remove-Item -LiteralPath $temp -ErrorAction Stop
+    Remove-WindowsStage $temp
 }
 
 Write-Output 'Windows setup tests passed.'

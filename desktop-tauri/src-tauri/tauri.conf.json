@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SAIRN",
-  "version": "0.2.40",
+  "version": "0.2.41",
   "identifier": "com.agentofreef.sairn",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,6 +30,6 @@
     "targets": ["app"],
     "icon": ["icons/sairn.icns", "icons/symbol-32.png"],
     "resources": ["licenses/OFL-KaTeX.txt"],
-    "macOS": { "bundleVersion": "100", "minimumSystemVersion": "14.0" }
+    "macOS": { "bundleVersion": "101", "minimumSystemVersion": "14.0" }
   }
 }
