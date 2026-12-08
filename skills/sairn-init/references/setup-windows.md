@@ -1,11 +1,13 @@
 # Windows setup
 
-Use native Windows PowerShell 5.1 on Windows 11 ARM64 or x64, as the signed-in, non-elevated user on local NTFS. Do not use SSH session 0, WSL or an emulated shell. Run from the installed `sairn-init` Skill directory. The Agent previews the chosen route before confirming the installation:
+Use native Windows PowerShell 5.1 on Windows 11 ARM64 or x64, as the signed-in, non-elevated user on local NTFS. Do not use SSH session 0, WSL or an emulated shell. When asked to initialize SAIRN, run these commands from the installed `sairn-init` Skill directory to preview the route and then install:
 
 ```powershell
 powershell.exe -NoProfile -File .\scripts\install-windows.ps1
 powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Install
 ```
+
+The explicit setup request already authorizes the second command. Pause only if Windows requires approval or setup cannot safely proceed.
 
 The second command installs CLI, Daemon, Worker and Jcode in `%LOCALAPPDATA%\Programs\SAIRN\bin` and the separate Desktop in `%LOCALAPPDATA%\SAIRN`. It saves the user `PATH` and checks it from a new PowerShell process; processes already open may not see the change yet.
 

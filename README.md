@@ -8,7 +8,7 @@ SAIRN lets people talk in Topics and DMs and delegate bounded work to their own 
 npx skills add agentofreef/sairn-skill
 ```
 
-Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command needs Node.js/npm and Git and installs only the Skill files. If a prerequisite is missing and an agent is already available, ask that agent to install it.
+Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js/npm and Git before `sairn-init` is available. You can ask your agent to install any missing prerequisites from official sources and run this command for you.
 
 ## 2. Ask your agent to run `sairn-init`
 

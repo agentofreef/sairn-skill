@@ -1,6 +1,6 @@
 # macOS setup
 
-Use a native shell on macOS 14 or newer, as the signed-in user. Do not run as root or under Rosetta. From the installed `sairn-init` Skill directory, after approval, the Agent runs:
+Use a native shell on macOS 14 or newer, as the signed-in user. Do not run as root or under Rosetta. When asked to initialize SAIRN, run this command from the installed `sairn-init` Skill directory:
 
 ```sh
 /bin/bash ./scripts/install-macos.sh --yes --add-to-path
