@@ -104,11 +104,56 @@ function Install-WindowsPrerequisite(
     $winget = Join-Path $package[0].InstallLocation 'winget.exe'
     $arguments = 'install --id "{0}" --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity' -f $Id
     if ($Platform) { $arguments += ' --architecture "{0}"' -f $Platform }
+    if ($Id -ceq 'Git.Git') { $arguments += ' --scope user --custom "/o:PathOption=BashOnly"' }
     if ($Id -ceq 'Microsoft.EdgeWebView2Runtime') { $arguments += ' --scope user' }
     if ($Id -ceq 'OpenJS.NodeJS.24') { $arguments += ' --scope machine' }
     if ($Overrides) { $arguments += ' --override "{0}"' -f $Overrides }
     $result = Read-Command $winget $arguments -WorkingDirectory $localAppData -TimeoutMs 3600000
     if ($result.ExitCode -ne 0) { throw "WinGet could not install $Id (exit $($result.ExitCode)). $($result.Out) $($result.Error)" }
+}
+
+function Get-WindowsWorkerGit {
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    foreach ($name in 'ProgramW6432', 'ProgramFiles', 'LOCALAPPDATA') {
+        $root = [Environment]::GetEnvironmentVariable($name)
+        if (!$root) { continue }
+        $perUser = $name -ceq 'LOCALAPPDATA'
+        $expected = if ($perUser) { $localAppData } else { $programFiles }
+        if ($root -ine $expected) { throw "Unexpected $name for the managed Worker Git lookup." }
+        $gitRoot = if ($perUser) { "$root\Programs\Git" } else { "$root\Git" }
+        $path = Get-LocalPath "$gitRoot\bin\git.exe"
+        if ($path.Contains(';')) { throw "Unsafe Git path: $path" }
+        $bin = [IO.Path]::GetDirectoryName($path)
+        if (!(Test-InstallDirectories $bin)) { continue }
+        $attributes = Get-PlainAttributes $path
+        if ($null -eq $attributes) { continue }
+        if ($attributes -band [IO.FileAttributes]::Directory) { throw "Expected a Git executable: $path" }
+        foreach ($entry in $gitRoot, $bin, $path) { Assert-InstallAcl $entry -TrustedWrites }
+        $file = Get-Item -LiteralPath $path -Force
+        $signature = Get-AuthenticodeSignature -LiteralPath $path
+        if ($file.LinkType -or $file.VersionInfo.FileDescription -cne 'Git for Windows' -or
+            $signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+            throw "Expected a regular, validly signed Git for Windows executable: $path"
+        }
+        $system = [Environment]::SystemDirectory
+        $windows = [IO.Path]::GetDirectoryName($system)
+        $probe = Read-Command $path '--version' -WorkingDirectory $system -ChildEnvironment @{
+            PATH = $system; SystemRoot = $windows; WINDIR = $windows; NoDefaultCurrentDirectoryInExePath = '1'
+        }
+        if ($probe.ExitCode -ne 0 -or $probe.Out -cnotmatch '\Agit version [0-9]+\.[0-9]+\.[0-9]+\.windows\.[0-9]+\z') {
+            throw "The managed Worker could not verify Git for Windows at $path. Repair the official installation and retry."
+        }
+        return $path
+    }
+}
+
+function Restore-WindowsGit([string] $Platform) {
+    $git = Get-WindowsWorkerGit
+    if ($git) { return $git }
+    Install-WindowsPrerequisite 'Git.Git' $Platform
+    $git = Get-WindowsWorkerGit
+    if (!$git) { throw 'Git for Windows was not found in a standard Git\bin\git.exe install path after WinGet recovery.' }
+    $git
 }
 
 function Get-WindowsNode([string[]] $Candidates) {
@@ -357,15 +402,7 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
         $sourceKind = 'trusted-local-checkout'
     }
 
-    if (!$SourceRoot -or !$ReuseInstalled) {
-        $gitPaths = @("$([Environment]::GetFolderPath('ProgramFiles'))\Git\cmd\git.exe", "$localAppData\Programs\Git\cmd\git.exe")
-        $git = Get-WindowsTool $gitPaths
-        if (!$git) {
-            Install-WindowsPrerequisite 'Git.Git' $plan.HostPlatform
-            $git = Get-WindowsTool $gitPaths
-            if (!$git) { throw 'Git for Windows was not found in a standard install path.' }
-        }
-    }
+    if (!$SourceRoot -or !$ReuseInstalled) { $git = Restore-WindowsGit $plan.HostPlatform }
     $gitFlags = @('-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'http.sslVerify=true', '-c', 'http.followRedirects=false',
         '-c', 'credential.helper=', '-c', 'core.autocrlf=false', '-c', 'core.symlinks=false')
     $commit = $null

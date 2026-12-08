@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFile, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const { existsSync } = require('node:fs');
 const { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
@@ -65,6 +66,10 @@ async function main() {
   const daemonPath = join(bin, 'agent-social-runtime.exe');
   const workerPath = join(bin, 'agent-social-worker.exe');
   const jcode = resolve(jcodeArg);
+  const git = [process.env.ProgramW6432, process.env.ProgramFiles,
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs')]
+    .filter(Boolean).map(root => join(root, 'Git', 'bin', 'git.exe')).find(path => existsSync(path));
+  assert.ok(git, 'Expected a standard machine-wide or per-user Git for Windows install');
   for (const path of [cliPath, daemonPath, workerPath, jcode]) {
     const bytes = await readFile(path);
     assert.equal(bytes.toString('ascii', 0, 2), 'MZ');
@@ -294,7 +299,6 @@ async function main() {
     assert.equal((await cli(['auth', 'login'])).user.id, owner);
     await mkdir(repo);
     await writeFile(provider, `OPENAI_BASE_URL=${base}/v1\nOPENAI_TOKEN=${providerToken}\nJCODE_MODEL=${model}\n`, { flag: 'wx' });
-    const git = join(process.env.ProgramFiles, 'Git', 'cmd', 'git.exe');
     const projectGit = (...args) => execute(git, ['-C', repo, '-c', 'core.hooksPath=NUL', ...args], {
       env: { ...env, GIT_CONFIG_GLOBAL: 'NUL', GIT_CONFIG_NOSYSTEM: '1' }, windowsHide: true, timeout: 10000,
     });

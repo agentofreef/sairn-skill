@@ -596,7 +596,7 @@ if (!$BuildOnly) {
             RuntimeExists = $runtimeExists
             DesktopExists = $desktopExists
             LocalBuildReceiptPresent = $reuseSource
-            Changes = 'After approval, start or reuse the per-user Daemon, open Desktop and add bin to user PATH. A fresh source build may install missing official prerequisites; no login startup.'
+            Changes = 'After approval, recover missing official prerequisites, start or reuse the per-user Daemon, open Desktop and add bin to user PATH; no login startup.'
         } | ConvertTo-Json -Depth 5
         return
     }
@@ -616,6 +616,8 @@ try {
         New-WindowsSourcePayload -Platform $platform -Stage "$scratch\source" -SourceRoot $SourceRoot -ClangCl $ClangCl -ReuseInstalled:$reuseSource
     } else { New-WindowsInstallPayload $releasePlan $scratch $releaseRejection -ReuseSource:$reuseSource }
     if ($reuseSource -and $candidate.Origin -ceq 'signed-release') { throw 'The verified release will not replace an existing local build.' }
+    $phase = 'Git for Windows preflight'
+    [void] (Restore-WindowsGit $platform)
     $phase = 'WebView2 preflight'
     Restore-WindowsWebView2 $platform
     $localSource = $candidate.Origin -ceq 'local-source'

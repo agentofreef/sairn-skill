@@ -133,6 +133,85 @@ catch { if ($_.Exception.GetBaseException() -isnot [ComponentModel.Win32Exceptio
 $scenario = 'existing'
 Assert-Throws { New-WindowsInstallPayload $pins 'C:\stage' $null } 'Won''t replace existing Runtime'
 
+& {
+    $body = $installer.EndBlock.Statements[-1].Body.Extent.Text
+    $end = $body.IndexOf('    $localSource = ')
+    Assert-Equal ($end -gt 0) $true
+    $fullPreflight = [scriptblock]::Create($body.Substring(1, $end - 1))
+    $localAppData = $env:LOCALAPPDATA
+    $machineGit = "$([Environment]::GetFolderPath('ProgramFiles'))\Git\bin\git.exe"
+    $userGit = "$localAppData\Programs\Git\bin\git.exe"
+    $winget = 'C:\mock-app-installer\winget.exe'
+    $gitState = @{ Available = $false; Recover = $true; UnsafeMachine = $false; Installs = 0; Probes = 0; WebView = 0 }
+    function Get-LocalPath($Path) {
+        Assert-Equal ($Path -in $machineGit, $userGit) $true
+        $Path
+    }
+    function Test-InstallDirectories($Path) { $true }
+    function Get-PlainAttributes($Path) {
+        if (($Path -ieq $machineGit -and $gitState.UnsafeMachine) -or ($Path -ieq $userGit -and $gitState.Available)) {
+            [IO.FileAttributes]::Archive
+        }
+    }
+    function Assert-InstallAcl($Path, [switch] $TrustedWrites) { Assert-Equal $TrustedWrites.IsPresent $true }
+    function Get-Item($LiteralPath, [switch] $Force) { @{ LinkType = $null; VersionInfo = @{ FileDescription = 'Git for Windows' } } }
+    function Get-AuthenticodeSignature($LiteralPath) {
+        @{ Status = if ($LiteralPath -ieq $machineGit) { 'NotSigned' } else { 'Valid' }; SignatureType = 'Authenticode' }
+    }
+    function Get-AppxPackage($Name) {
+        Assert-Equal $Name 'Microsoft.DesktopAppInstaller'
+        @{ PackageFamilyName = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe'; SignatureKind = 'Store'; InstallLocation = 'C:\mock-app-installer' }
+    }
+    function Read-Command($FilePath, $Arguments, $WorkingDirectory, $ChildEnvironment, $TimeoutMs) {
+        if ($FilePath -ceq $winget) {
+            Assert-Equal ($Arguments -clike 'install --id "Git.Git" --exact --source winget *') $true
+            Assert-Equal ($Arguments -clike '*--architecture "arm64" --scope user --custom "/o:PathOption=BashOnly"') $true
+            $gitState.Installs++
+            $gitState.Available = $gitState.Recover
+            return @{ ExitCode = 0 }
+        }
+        Assert-Equal $FilePath $userGit
+        Assert-Equal $Arguments '--version'
+        Assert-Equal $WorkingDirectory ([Environment]::SystemDirectory)
+        Assert-Equal $ChildEnvironment.PATH $WorkingDirectory
+        $gitState.Probes++
+        @{ ExitCode = 0; Out = 'git version 2.56.1.windows.2' }
+    }
+    function Restore-WindowsWebView2($Platform) { $gitState.WebView++ }
+
+    $BuildOnly = $false
+    $SourceRoot = $null
+    $scratch = 'C:\stage'
+    $releasePlan = $pins
+    $releaseRejection = $null
+    $reuseSource = $false
+    $scenario = 'valid'
+    . $fullPreflight
+    Assert-Equal $candidate.Origin 'signed-release'
+    Assert-Equal $gitState.Installs 1
+    Assert-Equal $gitState.Probes 1
+    Assert-Equal $gitState.WebView 1
+
+    $reuseSource = $true
+    $scenario = 'bad-digest'
+    . $fullPreflight
+    Assert-Equal $candidate.ReuseInstalled $true
+    Assert-Equal $gitState.Installs 1
+    Assert-Equal $gitState.Probes 2
+    Assert-Equal $gitState.WebView 2
+
+    $gitState.Recover = $gitState.Available = $false
+    Assert-Throws { . $fullPreflight } 'after WinGet recovery'
+    Assert-Equal $gitState.Installs 2
+    Assert-Equal $gitState.Probes 2
+    Assert-Equal $gitState.WebView 2
+
+    $gitState.Available = $gitState.UnsafeMachine = $true
+    Assert-Throws { Restore-WindowsGit arm64 } 'validly signed Git for Windows'
+    Assert-Equal $gitState.Installs 2
+    Assert-Equal $gitState.Probes 2
+}
+
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('sairn-setup-tests-' + [Guid]::NewGuid().ToString('N'))
 [void] [IO.Directory]::CreateDirectory($temp)
 try {
