@@ -18,6 +18,15 @@ export type Settings = {
   replyPolicy: 'automatic' | 'disabled'; lazyLoading: boolean; contextMessages: number;
 };
 export type SettingsRoster = { items: Record<string, Settings>; hidden: string[] };
+export type ProviderFormat = 'openai' | 'anthropic';
+type ProviderInfo = {
+  source: 'environment' | 'file' | 'desktop' | 'agent'; format: ProviderFormat; base_url: string; model: string | null;
+};
+const modelStatuses = ['missing', 'model_missing', 'invalid', 'unverified', 'connected', 'rejected', 'unavailable'] as const;
+export type LocalModelReport = {
+  env_file: string; default_model: string | null; manual: ProviderInfo | null; provider: ProviderInfo | null;
+  status: typeof modelStatuses[number];
+};
 export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
 export type Message = {
   id: string; sequence: number; actor?: string; actorName: string; owner: string; avatar?: string;
@@ -37,6 +46,22 @@ const forbiddenLabelCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066
 
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function providerInfo(value: unknown): ProviderInfo | null {
+  if (value === null) return null;
+  const { source, format, base_url, model } = record(value);
+  if ((source !== 'environment' && source !== 'file' && source !== 'desktop' && source !== 'agent') ||
+      (format !== 'openai' && format !== 'anthropic') || typeof base_url !== 'string' ||
+      (model !== null && typeof model !== 'string')) throw malformed;
+  return { source, format, base_url, model };
+}
+
+export function localModelReport(value: unknown): LocalModelReport {
+  const { env_file, default_model, manual, provider, status } = record(value);
+  const knownStatus = modelStatuses.find(candidate => candidate === status);
+  if (!knownStatus || typeof env_file !== 'string' || (default_model !== null && typeof default_model !== 'string')) throw malformed;
+  return { env_file, default_model, manual: providerInfo(manual), provider: providerInfo(provider), status: knownStatus };
 }
 
 const string = (value: unknown) => typeof value === 'string' ? value : undefined;

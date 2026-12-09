@@ -40,13 +40,14 @@ Assert-Equal (. $route -Platform x64) 'Build'
 Assert-Equal (. $route -SourceRoot 'C:\reviewed source' -Platform arm64 -ClangCl 'C:\LLVM\bin\clang-cl.exe') 'Build'
 Assert-Equal (. $route -Install -SourceRoot 'C:\reviewed source' -Platform arm64) 'LocalInstall'
 
-$functions = @('Test-StableVersion', 'Get-PlainAttributes', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Get-WindowsPlatform', 'New-WindowsInstallPayload', 'Complete-UserPath')
+$functions = @('Test-StableVersion', 'Get-PlainAttributes', 'Assert-ReleasePins', 'Get-AssetUrl', 'Assert-PublishedAsset', 'Assert-Hash', 'Get-WindowsPlatform', 'New-WindowsInstallPayload', 'Complete-UserPath')
 foreach ($definition in $installer.EndBlock.Statements) {
     if ($definition -is [Management.Automation.Language.FunctionDefinitionAst] -and $definition.Name -in $functions) {
         . ([scriptblock]::Create($definition.Extent.Text))
     }
 }
 . (Join-Path $setup 'windows-source.ps1')
+. (Join-Path $setup 'windows-desktop.ps1')
 
 Assert-Equal (Get-WindowsPlatform 0xaa64) 'arm64'
 Assert-Equal (Get-WindowsPlatform 0x8664) 'x64'
@@ -89,9 +90,14 @@ $pins = @{
     Runtime = @{ Name = 'runtime.zip'; Sha256 = $sha; SignerSha256 = $sha }
     Jcode = @{ Name = 'jcode.exe'; VersionOutput = 'jcode v1.4.0-sairn.1'; Sha256 = $sha; SignerSha256 = $sha }
     Desktop = @{ Name = 'desktop.exe'; Sha256 = $sha; SignerSha256 = $sha; UninstallKey = 'SAIRN'
-        AppSha256 = $sha; AppSignerSha256 = $sha; UninstallerSha256 = $sha; UninstallerSignerSha256 = $sha }
+        AppSha256 = $sha; AppSignerSha256 = $sha; UninstallerSha256 = $sha; UninstallerSignerSha256 = $sha; NoticeSha256 = $sha }
 }
 Assert-ReleasePins $pins
+$pins.Desktop.Remove('NoticeSha256')
+Assert-Throws { Assert-ReleasePins $pins } 'NoticeSha256'
+$pins.Desktop.NoticeSha256 = 'g' * 64
+Assert-Throws { Assert-ReleasePins $pins } 'NoticeSha256'
+$pins.Desktop.NoticeSha256 = $sha
 $tag = "runtime-v$($pins.Version)"
 $metadata = [pscustomobject]@{ tag_name = $tag; draft = $false; prerelease = $false; published_at = '2026-12-08T00:00:00Z'; assets = @([pscustomobject]@{
         name = 'runtime.zip'; state = 'uploaded'; digest = "sha256:$sha"; browser_download_url = Get-AssetUrl $tag 'runtime.zip'
@@ -276,6 +282,18 @@ try {
     Assert-Throws { Get-ReusableWindowsSource $localPlan '0.2.40' 'trusted-local-checkout' $null ('2' * 64) } 'does not match the selected source'
     $scenario = 'tampered'
     Assert-Throws { Get-ReusableWindowsSource $localPlan '0.2.40' 'trusted-local-checkout' $null $fingerprint } 'file hash does not match'
+
+    function Test-InstallDirectories($Path) { [IO.Directory]::Exists($Path) }
+    $licenses = Join-Path $desktopDir 'licenses'
+    $notice = Join-Path $licenses 'OFL-KaTeX.txt'
+    [void] [IO.Directory]::CreateDirectory($licenses)
+    [IO.File]::WriteAllText($notice, 'pinned notice')
+    $noticeSha256 = (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash
+    Assert-DesktopNotice $desktopDir $noticeSha256
+    [IO.File]::WriteAllText($notice, 'changed notice')
+    Assert-Throws { Assert-DesktopNotice $desktopDir $noticeSha256 } 'SHA-256 mismatch: OFL-KaTeX.txt'
+    [IO.File]::Delete($notice)
+    Assert-Throws { Assert-DesktopNotice $desktopDir $noticeSha256 } 'missing its license notice'
 } finally {
     Remove-WindowsStage $temp
 }

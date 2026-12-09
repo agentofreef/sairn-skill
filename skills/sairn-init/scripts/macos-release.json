@@ -6,5 +6,5 @@
     "team_id": null,
     "targets": {"arm64": null, "x64": null}
   },
-  "source": {"enabled": true, "tag": "source-v0.2.45", "commit": "14de368d193b58d7a248d8c89b465240a10de54b"}
+  "source": {"enabled": true, "tag": "source-v0.2.45", "commit": "14de368d193b58d7a248d8c89b465240a10de54b", "jcode": {}}
 }

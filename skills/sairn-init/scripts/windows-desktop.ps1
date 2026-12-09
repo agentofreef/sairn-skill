@@ -43,6 +43,17 @@ function Assert-DesktopProductVersion([string] $App, [string] $Version, [uint16]
     }
 }
 
+function Assert-DesktopNotice([string] $DesktopDir, [string] $Sha256) {
+    $licenses = [IO.Path]::Combine($DesktopDir, 'licenses')
+    $notice = [IO.Path]::Combine($licenses, 'OFL-KaTeX.txt')
+    $attributes = if (Test-InstallDirectories $licenses) { Get-PlainAttributes $notice }
+    if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::Directory)) {
+        throw 'The existing Desktop install is missing its license notice.'
+    }
+    Assert-InstallAcl $notice
+    Assert-Hash $notice $Sha256
+}
+
 function Get-ExistingDesktop([string] $DesktopDir, [string] $Version, [hashtable] $DesktopPins) {
     $expectedDir = "$([Environment]::GetFolderPath('LocalApplicationData'))\SAIRN"
     if (![string]::Equals($DesktopDir, $expectedDir, [StringComparison]::OrdinalIgnoreCase) -or
@@ -89,6 +100,7 @@ function Get-ExistingDesktop([string] $DesktopDir, [string] $Version, [hashtable
     Assert-Signer $uninstaller $DesktopPins['UninstallerSignerSha256']
     Assert-Hash $app $DesktopPins['AppSha256']
     Assert-Hash $uninstaller $DesktopPins['UninstallerSha256']
+    Assert-DesktopNotice $DesktopDir $DesktopPins['NoticeSha256']
     Assert-DesktopProductVersion $app $Version
     $true
 }

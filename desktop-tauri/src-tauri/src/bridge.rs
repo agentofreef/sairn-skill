@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url, form_urlencoded};
 
-use crate::client::{Client, ClientError, ScopedClient, UNREAD_ROUTE, invalid_response};
+use crate::client::{
+    Client, ClientError, MODEL_CHECK_ROUTE, MODEL_ROUTE, ScopedClient, UNREAD_ROUTE,
+    invalid_response,
+};
 
 const SETTINGS: &str = "/local/v1/agents";
 type Result<T = Value> = std::result::Result<T, ClientError>;
@@ -98,6 +101,11 @@ enum Operation {
         id: String,
         sequence: u64,
     },
+    LocalModel,
+    SaveLocalModel {
+        settings: ModelUpdate,
+    },
+    CheckLocalModel,
     Settings,
     SaveSettings {
         id: String,
@@ -110,6 +118,80 @@ enum Operation {
     RemoveAgent {
         id: String,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModelUpdate {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    model: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    manual: Option<ManualProvider>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ManualProvider {
+    format: ProviderFormat,
+    base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ProviderFormat {
+    Openai,
+    Anthropic,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProviderSource {
+    Environment,
+    File,
+    Desktop,
+    Agent,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ModelStatus {
+    Missing,
+    ModelMissing,
+    Invalid,
+    Unverified,
+    Connected,
+    Rejected,
+    Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProviderInfo {
+    source: ProviderSource,
+    format: ProviderFormat,
+    base_url: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    model: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModelReport {
+    env_file: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    default_model: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    manual: Option<ProviderInfo>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    provider: Option<ProviderInfo>,
+    status: ModelStatus,
+}
+
+impl ModelReport {
+    fn projection(value: Value) -> Result {
+        let report: Self = serde_json::from_value(value).map_err(|_| invalid_response())?;
+        serde_json::to_value(report).map_err(|_| invalid_response())
+    }
 }
 
 #[derive(Deserialize)]
@@ -612,6 +694,19 @@ impl Desktop {
                     .await
             }
             Read { .. } => Err(invalid()),
+            LocalModel => {
+                ModelReport::projection(client.request("GET", MODEL_ROUTE, false, None).await?)
+            }
+            SaveLocalModel { settings } => ModelReport::projection(
+                client
+                    .request("PUT", MODEL_ROUTE, false, Some(json!(settings)))
+                    .await?,
+            ),
+            CheckLocalModel => ModelReport::projection(
+                client
+                    .request("POST", MODEL_CHECK_ROUTE, false, None)
+                    .await?,
+            ),
             Settings => client.request("GET", SETTINGS, false, None).await,
             SaveSettings {
                 id,

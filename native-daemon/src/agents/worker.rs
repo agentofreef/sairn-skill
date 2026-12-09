@@ -187,6 +187,14 @@ impl WorkerProgram {
             )),
             Some(3) => Err(super::connection_missing()),
             Some(4) => Err(super::enrollment::session_changed()),
+            Some(5) => Err(Failure::new(
+                StatusCode::BAD_REQUEST,
+                "jcode_model_settings_required",
+            )),
+            Some(6) => Err(Failure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_jcode_env_file",
+            )),
             _ => Err(unconfirmed()),
         }
     }
@@ -269,6 +277,17 @@ impl WorkerProgram {
             ] {
                 if let Some(value) = std::env::var_os(variable) {
                     command.env(variable, value);
+                }
+            }
+        }
+        if matches!(arguments.first(), Some(&("run" | "manage"))) {
+            for name in agent_social_runtime::llm::ENVIRONMENT
+                .iter()
+                .copied()
+                .chain(["AGENT_SOCIAL_CONFIG_DIR"])
+            {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
                 }
             }
         }
@@ -439,8 +458,39 @@ mod management_group_tests {
         ffi::CString,
         fs::{self, OpenOptions},
         io::Read,
-        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{OpenOptionsExt, PermissionsExt},
+        },
     };
+
+    #[tokio::test]
+    async fn management_reports_fixed_provider_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("worker-fixture");
+        fs::write(
+            &executable,
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'untrusted provider output'\nexit \"$4\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = WorkerProgram {
+            directory: directory.path().to_owned(),
+            executable: Some(executable),
+        };
+        for (exit_code, expected) in [
+            ("5", "jcode_model_settings_required"),
+            ("6", "invalid_jcode_env_file"),
+        ] {
+            let failure = worker
+                .manage("https://example.invalid", exit_code, b"{}".to_vec())
+                .await
+                .unwrap_err();
+            assert_eq!(failure.status, StatusCode::BAD_REQUEST);
+            assert_eq!(failure.code, expected);
+            assert!(failure.connection_id.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn management_reaps_helper_and_kills_descendant_without_stdout() {

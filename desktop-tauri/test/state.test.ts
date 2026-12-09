@@ -76,6 +76,43 @@ function fixture(overrides: Partial<Record<Request['op'], (request: Request) => 
   return { desktop: relaunch(), calls, overrides, relaunch, storage };
 }
 
+test('local model settings keep credentials out of view state and discard a probe from a replaced session', async () => {
+  const provider = { source: 'desktop', format: 'openai', base_url: 'https://provider.invalid/v1', model: 'fixture-model' };
+  const report = { env_file: '/private/jcode.env', default_model: 'fixture-model', manual: provider, provider, status: 'unverified' };
+  const check = deferred();
+  const { desktop, calls, overrides } = fixture({
+    local_model: () => ({ ...report, manual: { ...provider, key: 'never-rendered' } }),
+    save_local_model: () => report,
+    check_local_model: () => check.promise,
+  });
+  assert.equal(await desktop.localModel({ op: 'local_model' }), false);
+  assert.equal(calls.length, 0);
+  await desktop.refresh();
+  desktop.navigate('devices');
+  assert.ok(!calls.some(call => call.op === 'check_local_model'));
+  assert.equal(await desktop.localModel({ op: 'local_model' }), true);
+  assert.deepEqual(desktop.get().localModel.report, report);
+
+  const settings = { model: 'fixture-model', manual: { format: 'openai', base_url: provider.base_url, key: 'new-synthetic-key' } } as const;
+  assert.equal(await desktop.localModel({ op: 'save_local_model', settings }), true);
+  assert.deepEqual(calls.at(-1), { op: 'save_local_model', revision, settings });
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /synthetic-key|never-rendered/);
+
+  overrides.check_local_model = () => { throw { status: 409, code: 'model_settings_changed' }; };
+  assert.equal(await desktop.localModel({ op: 'check_local_model' }), false);
+  assert.deepEqual(desktop.get().localModel, { report, notice: 'localModelCheckChanged' });
+  assert.equal(await desktop.localModel({ op: 'local_model' }), true);
+  overrides.check_local_model = () => check.promise;
+  const probing = desktop.localModel({ op: 'check_local_model' });
+  assert.deepEqual(calls.at(-1), { op: 'check_local_model', revision });
+  assert.equal(await desktop.localModel({ op: 'local_model' }), false);
+  overrides.session = () => ({ revision: 'replacement', version: '0.1.76' });
+  await desktop.refresh();
+  check.resolve({ ...report, status: 'connected' });
+  assert.equal(await probing, false);
+  assert.deepEqual(desktop.get().localModel, {});
+});
+
 test('Inbox opens before IPC, pages the pending count, and keeps data across transient failures only', async () => {
   const first = deferred();
   const { desktop, calls, overrides } = fixture({ inbox: () => first.promise });

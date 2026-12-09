@@ -20,6 +20,8 @@ pub(crate) enum SetError {
     Missing,
     Changed,
     SessionExpired,
+    JcodeModelSettingsRequired,
+    InvalidJcodeEnvFile,
 }
 
 #[derive(Deserialize)]

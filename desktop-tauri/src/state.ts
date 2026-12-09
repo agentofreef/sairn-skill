@@ -1,7 +1,7 @@
-import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
+import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
 import {
-  account, agent, authorization, contact, history, inbox, mention, message, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
-  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type Mention, type Page, type Preparation, type Room, type SettingsRoster,
+  account, agent, authorization, contact, history, inbox, localModelReport, mention, message, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
+  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Page, type Preparation, type Room, type SettingsRoster,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
 
@@ -15,6 +15,7 @@ export type View = {
   phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean;
   account?: Account; topics: Room[]; dms: Room[]; contacts: Contact[]; devices: Agent[];
   loaded: Partial<Record<Directory, true>>; unread: number | null; preparations: Preparation[]; settings?: SettingsRoster;
+  localModel: { report?: LocalModelReport; pending?: LocalModelRequest['op']; notice?: string };
   inbox: { data?: InboxPage; cursors: string[]; failed?: boolean }; inboxSource?: InboxSource;
   selected: Partial<Record<Kind | 'device', string>>; histories: Record<string, History>; drafts: Record<string, Draft>;
   topicViews: Record<string, Record<string, DiscussionSlot>>; topicDrafts: Record<string, Record<string, TopicDraft>>;
@@ -26,7 +27,7 @@ export type View = {
 export const emptyDraft: Draft = { text: '', phase: 'ready' };
 const noAccount = (version = '', phase: View['phase'] = 'boot'): View => ({
   phase, version, page: 'home', syncing: false, topics: [], dms: [], contacts: [], devices: [], loaded: {}, unread: null,
-  inbox: { cursors: [] }, inboxSource: undefined,
+  inbox: { cursors: [] }, inboxSource: undefined, localModel: {},
   preparations: [], selected: {}, histories: {}, drafts: {}, topicViews: {}, topicDrafts: {}, denied: new Set(), removed: new Set(), hidden: new Set(), unconfirmedRemovals: new Set(), loginBusy: false,
 });
 const directory = (kind: Kind) => kind === 'topic' ? 'topics' : 'dms';
@@ -849,6 +850,27 @@ export class Desktop {
       if (this.selection === selection) this.select('dm', started.id);
       return true;
     } catch {
+      return false;
+    }
+  }
+
+  async localModel(request: LocalModelRequest): Promise<boolean> {
+    const scope = this.scope;
+    const { report, pending } = this.view.localModel;
+    if (!scope || this.view.page !== 'devices' || pending) return false;
+    this.set({ localModel: { report, pending: request.op } });
+    try {
+      const result = await this.call(scope, request);
+      if (this.scope !== scope) return false;
+      this.set({ localModel: { report: localModelReport(result), notice: request.op === 'save_local_model' ? 'localModelSaved' : undefined } });
+      return true;
+    } catch (error) {
+      if (this.scope !== scope) return false;
+      const detail = failure(error);
+      const notice = request.op === 'local_model' ? 'localModelLoadFailed' : request.op === 'check_local_model'
+        ? (detail.code === 'model_settings_changed' ? 'localModelCheckChanged' : 'localModelCheckFailed')
+        : detail.status === 400 || detail.status === 422 ? 'localModelSaveInvalid' : 'localModelSaveUnconfirmed';
+      this.set({ localModel: { report: accessDenied(detail) ? undefined : report, notice } });
       return false;
     }
   }

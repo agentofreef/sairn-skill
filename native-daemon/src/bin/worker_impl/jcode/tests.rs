@@ -277,6 +277,12 @@ async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
                 repo.clone(),
             );
             async move {
+                let snapshot = prepare_provider(&provider, &state, &repo, Some(&worktree), true)?;
+                let saved = (prompt == FIRST_PROMPT).then(|| {
+                    let saved = fs::read_to_string(&provider).unwrap();
+                    put(&provider, saved.replace(MODEL, "different-model"));
+                    saved
+                });
                 let turn = Turn {
                     executable: &binary,
                     workspace: Some(&worktree),
@@ -286,12 +292,16 @@ async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
                     previous: previous.as_deref(),
                     prompt,
                 };
-                tokio::time::timeout(
+                let result = tokio::time::timeout(
                     Duration::from_secs(15),
-                    run(turn, access, &state, &repo, true),
+                    run_prepared(turn, access, &state, &repo, snapshot),
                 )
                 .await
-                .expect("synthetic Jcode turn should finish promptly")
+                .expect("synthetic Jcode turn should finish promptly");
+                if let Some(saved) = saved {
+                    put(&provider, saved);
+                }
+                result
             }
         };
     let fresh = turn("conversation", FIRST_PROMPT, None, WorkspaceAccess::None)

@@ -796,14 +796,10 @@ impl ManagedConfig {
             && safe_text(&self.name, 80)
             && valid_introduction(&self.description)
             && safe_text(&self.baseline, 255)
-            && [
-                self.repo.as_str(),
-                executable,
-                env_file,
-                &self.credential_file,
-            ]
-            .into_iter()
-            .all(absolute_path)
+            && [self.repo.as_str(), executable, &self.credential_file]
+                .into_iter()
+                .all(absolute_path)
+            && (absolute_path(env_file) || self.harness == "jcode" && env_file.is_empty())
             && (self.context_file.is_empty()
                 || (safe_text(&self.context_file, 512)
                     && !self.context_file.contains(['\\', ':'])

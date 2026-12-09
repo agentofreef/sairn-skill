@@ -25,6 +25,7 @@ use std::{
 };
 use url::form_urlencoded;
 
+mod model_status;
 #[cfg(windows)]
 mod windows_body;
 
@@ -112,6 +113,7 @@ const fn managed_agent(name: &'static str, route: &'static str) -> Spec {
 const PAGE: &str = "cursor=CURSOR limit=N";
 const AGENT_CONNECTIONS: &str = "/v1/agent/connections";
 const HUMAN_INBOX: &str = "/v1/me/inbox";
+const LOCAL_MODEL: &str = "/local/v1/model";
 const COMMANDS: &[Spec] = &[
     command("version", "", "", Action::Version),
     command("doctor", "", "", Action::Doctor),
@@ -127,6 +129,12 @@ const COMMANDS: &[Spec] = &[
         "",
         "state-dir=DIR",
         Action::OperatorRead("/local/v1/bindings"),
+    ),
+    command(
+        "model status",
+        "",
+        "state-dir=DIR",
+        Action::OperatorRead(LOCAL_MODEL),
     ),
     command("auth status", "", "", Action::Get("/v1/me")),
     command("auth login", "", "", Action::Login),
@@ -279,6 +287,9 @@ fn help(group: &str) -> Reply {
             Action::OperatorRead("/local/v1/bindings") => {
                 "List local bindings for the configured API origin. No bearer is sent."
             }
+            Action::OperatorRead(LOCAL_MODEL) => {
+                "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure and test in Desktop: Devices → Local model."
+            }
             Action::OperatorRead(_) => "Read this Runtime's status. No bearer is sent.",
             Action::Get(AGENT_CONNECTIONS) => {
                 "List one page of the signed-in human's Agent connections."
@@ -287,7 +298,7 @@ fn help(group: &str) -> Reply {
                 "Read one live page of pending Topic reply requests. Explicit tokens and Agent-only mode are not supported."
             }
             Action::CreateAgent => {
-                "Register a managed Agent for an open Topic (Jcode by default). --repo requires a committed local Git baseline."
+                "Register a managed Agent for an open Topic. Jcode uses the device model settings unless --jcode-env-file pins a private file. --repo requires a committed local Git baseline."
             }
             Action::ManagedAgent(ACCESS_AGENT) => {
                 "Change a managed Agent's local access. Full worktree access is Jcode-only."
@@ -484,7 +495,15 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         }
         Action::Api => raw_call(operands[0], operands[1], wire, &options)?,
     };
-    let scope = if matches!(spec.action, Action::Info) {
+    let read_model = matches!(spec.action, Action::OperatorRead(LOCAL_MODEL));
+    let model_context = |error| {
+        if read_model {
+            model_status::unchecked(error)
+        } else {
+            error
+        }
+    };
+    let scope = if read_model || matches!(spec.action, Action::Info) {
         None
     } else {
         Some(Scope::select(
@@ -512,24 +531,27 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         None => ipc::state_dir(),
     }
     .ok_or_else(|| {
-        Error::new(
+        model_context(Error::new(
             2,
             "invalid_config",
             "Set AGENT_SOCIAL_DAEMON_STATE_DIR, or set HOME on Unix or LOCALAPPDATA on Windows.",
-        )
+        ))
     })?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| {
-            Error::new(
+            model_context(Error::new(
                 1,
                 "runtime_error",
                 "Could not initialize the local Daemon client.",
-            )
+            ))
         })?
         .block_on(async {
             let (mut daemon, info) = Daemon::connect(&directory).await?;
+            if read_model {
+                return model_status::public_report(daemon.request_local(call).await?);
+            }
             let Some(scope) = scope else {
                 return Ok(Reply::Json(info));
             };
@@ -591,6 +613,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             reply.redact(scope.token());
             Ok(reply)
         })
+        .map_err(model_context)
 }
 
 fn managed_slug<'args>(options: &Options<'args>) -> Result<&'args str> {
@@ -644,16 +667,14 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
         .ok_or_else(|| Error::usage("Supply a canonical Topic ID with --topic-id."))?;
     let harness = flag("harness").unwrap_or("jcode");
     let workspace_read = options.contains_key("workspace-read");
-    let (env_flag, env_name, env_field, other_flags) = match harness {
+    let (env_flag, env_field, other_flags) = match harness {
         "jcode" => (
             "jcode-env-file",
-            "jcode.env",
             "jcodeEnvFile",
             ["codex", "codex-env-file"],
         ),
         "codex" => (
             "codex-env-file",
-            "codex.json",
             "codexEnvFile",
             ["jcode", "jcode-env-file"],
         ),
@@ -691,19 +712,22 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
         ))
     })?;
     let provider = match flag(env_flag) {
-        Some(file) => path(file)?,
-        None => env::var_os("AGENT_SOCIAL_CONFIG_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(ipc::config_home)
-            .and_then(|dir| std::path::absolute(dir).ok())
-            .ok_or_else(|| Error::usage(&format!("Supply the private --{env_flag} path.")))?
-            .join(env_name),
+        Some(file) => json!(path(file)?),
+        None if harness == "jcode" => json!(""),
+        None => json!(
+            env::var_os("AGENT_SOCIAL_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(ipc::config_home)
+                .and_then(|dir| std::path::absolute(dir).ok())
+                .ok_or_else(|| Error::usage(&format!("Supply the private --{env_flag} path.")))?
+                .join("codex.json")
+        ),
     };
     let mut fields = json!({"id":id,"name":flag("name").map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id),
         "description":description,"topicId":topic,"repo":repo,"harness":harness,"workspaceRead":workspace_read});
     fields[harness] = json!(executable);
-    fields[env_field] = json!(provider);
+    fields[env_field] = provider;
     if let Some(baseline) = flag("baseline") {
         fields["baseline"] = json!(baseline);
     }

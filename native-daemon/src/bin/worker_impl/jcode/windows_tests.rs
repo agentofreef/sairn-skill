@@ -1,5 +1,6 @@
 use super::*;
 use crate::jcode::WorkspaceAccess;
+const FIXTURE_KEY: &str = "fixture-only";
 use axum::{
     Json, Router,
     http::{HeaderMap, header},
@@ -195,8 +196,9 @@ async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
 
 #[test]
 fn provider_requires_https_except_the_explicit_local_fixture() {
-    let parse =
-        |base, key, allow_loopback| parse_provider(config(base, key).as_bytes(), allow_loopback);
+    let parse = |base, key, allow_loopback| {
+        Provider::explicit(config(base, key).as_bytes(), allow_loopback).ok()
+    };
     assert_eq!(
         parse("https://models.example/openai/v1/", "fixture-key", false)
             .unwrap()
@@ -228,8 +230,9 @@ fn rotating_the_provider_credential_discards_the_session_without_crossing_worktr
     let boundary = Boundary::open(&layout.runtime, &layout.repo, Some(&layout.checkout)).unwrap();
     let state = boundary.turn_state(&layout.state).unwrap();
     let _lock = state.lock_jcode_turn().unwrap();
-    let provider =
-        |key| parse_provider(config("https://models.example/v1", key).as_bytes(), false).unwrap();
+    let provider = |key| {
+        Provider::explicit(config("https://models.example/v1", key).as_bytes(), false).unwrap()
+    };
     let original = provider("first-test-credential");
     let changed = provider("different-test-credential");
     let id = "session_20261208_000001_000001_test";

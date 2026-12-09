@@ -1,4 +1,5 @@
 use crate::codex::{Turn, TurnError, TurnResult};
+use agent_social_runtime::llm::Provider;
 use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -32,30 +33,104 @@ pub(crate) async fn validate_setup(
     }
 }
 
-pub(crate) async fn run(
-    turn: Turn<'_>,
-    access: WorkspaceAccess,
-    state_dir: &Path,
+pub(crate) struct ProviderSnapshot {
+    connection: Provider,
+    #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
+    boundary: windows::Boundary,
+}
+
+impl ProviderSnapshot {
+    pub(crate) fn fingerprint(&self) -> String {
+        self.connection.fingerprint()
+    }
+}
+
+pub(crate) fn prepare_provider(
+    file: &Path,
+    runtime: &Path,
     repo: &Path,
+    workspace: Option<&Path>,
     allow_loopback: bool,
-) -> Result<TurnResult, TurnError> {
+) -> Result<ProviderSnapshot, TurnError> {
     #[cfg(target_os = "macos")]
-    return crate::codex::darwin::run_jcode(turn, access, state_dir, repo, allow_loopback).await;
+    return Ok(ProviderSnapshot {
+        connection: crate::codex::darwin::resolve_jcode_provider(
+            file,
+            runtime,
+            repo,
+            workspace,
+            allow_loopback,
+        )?,
+    });
     #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
     {
-        if access != WorkspaceAccess::None {
-            return Err(TurnError::ToolUnavailable);
-        }
-        windows::run(turn, state_dir, repo, allow_loopback).await
+        let boundary = windows::Boundary::open(runtime, repo, workspace)?;
+        let connection = boundary.provider(file, allow_loopback)?;
+        Ok(ProviderSnapshot {
+            connection,
+            boundary,
+        })
     }
     #[cfg(not(any(
         target_os = "macos",
         all(windows, target_pointer_width = "64", feature = "native-worker")
     )))]
     {
-        let _ = (turn, access, state_dir, repo, allow_loopback);
+        let _ = (file, runtime, repo, workspace, allow_loopback);
         Err(TurnError::Unsupported)
     }
+}
+
+pub(crate) async fn run_prepared(
+    turn: Turn<'_>,
+    access: WorkspaceAccess,
+    state_dir: &Path,
+    repo: &Path,
+    provider: ProviderSnapshot,
+) -> Result<TurnResult, TurnError> {
+    #[cfg(target_os = "macos")]
+    return crate::codex::darwin::run_jcode(turn, access, state_dir, repo, provider.connection)
+        .await;
+    #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
+    {
+        let _ = (state_dir, repo);
+        if access != WorkspaceAccess::None {
+            return Err(TurnError::ToolUnavailable);
+        }
+        windows::run(turn, provider).await
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(windows, target_pointer_width = "64", feature = "native-worker")
+    )))]
+    {
+        let _ = (turn, access, state_dir, repo, provider);
+        Err(TurnError::Unsupported)
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(windows, target_pointer_width = "64", feature = "native-worker")
+    )
+))]
+async fn run(
+    turn: Turn<'_>,
+    access: WorkspaceAccess,
+    runtime: &Path,
+    repo: &Path,
+    allow_loopback: bool,
+) -> Result<TurnResult, TurnError> {
+    let provider = prepare_provider(
+        turn.provider_file,
+        runtime,
+        repo,
+        turn.workspace,
+        allow_loopback,
+    )?;
+    run_prepared(turn, access, runtime, repo, provider).await
 }
 
 pub(crate) fn session_id(value: &str) -> bool {
@@ -84,30 +159,9 @@ mod chat;
 ))]
 pub(crate) use chat::Chat;
 
-#[cfg(any(
-    target_os = "macos",
-    all(windows, target_pointer_width = "64", feature = "native-worker")
-))]
-pub(crate) const DEFAULT_MODEL: &str = "gpt-6.2-sol";
-
 #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
 #[path = "jcode/windows.rs"]
 mod windows;
-
-#[cfg(any(
-    target_os = "macos",
-    all(windows, target_pointer_width = "64", feature = "native-worker")
-))]
-pub(crate) fn fixture_endpoint(base: &str) -> Option<reqwest::Url> {
-    let port = base
-        .strip_prefix("http://127.0.0.1:")?
-        .strip_suffix("/v1")?;
-    let number: u16 = port.parse().ok()?;
-    if number == 0 || number.to_string() != port {
-        return None;
-    }
-    reqwest::Url::parse(&format!("{base}/chat/completions")).ok()
-}
 
 #[cfg(target_os = "macos")]
 #[path = "jcode/bridge.rs"]

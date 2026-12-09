@@ -39,7 +39,7 @@ function Assert-ReleasePins([hashtable] $Pins) {
     if ($Pins.Desktop['UninstallKey'] -isnot [string] -or $Pins.Desktop['UninstallKey'] -notmatch '\A[A-Za-z0-9][A-Za-z0-9 ._{}-]*\z') {
         throw 'Missing the pinned Desktop receipt key.'
     }
-    foreach ($field in 'AppSha256', 'AppSignerSha256', 'UninstallerSha256', 'UninstallerSignerSha256') {
+    foreach ($field in 'AppSha256', 'AppSignerSha256', 'UninstallerSha256', 'UninstallerSignerSha256', 'NoticeSha256') {
         if ($Pins.Desktop[$field] -isnot [string] -or $Pins.Desktop[$field] -notmatch '\A[0-9a-f]{64}\z') { throw "Missing Desktop pin: $field." }
     }
 }

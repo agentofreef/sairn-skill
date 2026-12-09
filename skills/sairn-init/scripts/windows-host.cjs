@@ -31,13 +31,13 @@ function assertNative(file, arch) {
   try {
     const header = Buffer.alloc(64);
     if (readSync(handle, header, 0, 64, 0) !== 64 || header.readUInt16LE(0) !== 0x5a4d) {
-      throw new Error(`Not a Windows executable: ${file}`);
+      throw Object.assign(new Error(`Not a Windows executable: ${file}`), { candidateRejected: true });
     }
     const offset = header.readUInt32LE(60);
     if (offset < 64 || offset > fstatSync(handle).size - 6 ||
         readSync(handle, header, 0, 6, offset) !== 6 ||
         header.readUInt32LE(0) !== 0x4550 || header.readUInt16LE(4) !== machines[arch]) {
-      throw new Error(`Not a native Windows ${arch} executable: ${file}`);
+      throw Object.assign(new Error(`Not a native Windows ${arch} executable: ${file}`), { candidateRejected: true });
     }
   } finally { closeSync(handle); }
 }
@@ -70,8 +70,8 @@ function host() {
       cwd, env: childEnv, timeout, windowsHide: true, encoding, maxBuffer: 16 * 1024 * 1024,
       stdio: io === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
     });
-    if (result.error) {
-      throw Object.assign(new Error(`Could not run ${basename(file)} (${result.error.code || 'Windows process error'}).`), { processError: true });
+    if (result.error || result.status === null) {
+      throw Object.assign(new Error(`Could not run ${basename(file)} (${result.error?.code || 'Windows process error'}).`), { processError: true });
     }
     const stdout = result.stdout?.trim() || '';
     const stderr = result.stderr?.trim() || '';
@@ -133,7 +133,7 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
     if (process.env[name]) throw new Error(`Existing ${name} override; setup did not change it.`);
   }
 
-  function checkPath(file, { missing = false, ownerOnly = false } = {}) {
+  function checkPath(file, { missing = false, ownerOnly = false, privateFile = false } = {}) {
     assertLocalPath(file);
     const result = ps(String.raw`
       $path = $env:SAIRN_CHECK_PATH
@@ -169,6 +169,15 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
                   throw "Expected an owner-only directory: $current"
               }
           }
+          if ($current -ieq $path -and $env:SAIRN_PRIVATE_FILE -eq '1') {
+              $ace = if ($desc.DiscretionaryAcl.Count -eq 1) { $desc.DiscretionaryAcl[0] }
+              if ($dir -or $desc.Owner.Value -ne $sid -or $ace -isnot [Security.AccessControl.CommonAce] -or
+                  $ace.AceQualifier -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -ne $sid -or
+                  $ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly) -or
+                  $ace.AccessMask -ne [int][Security.AccessControl.FileSystemRights]::FullControl) {
+                  throw "Expected an owner-only receipt file: $current"
+              }
+          }
           $inProfile = $current -ieq $profile -or $current.StartsWith("$profile\", [StringComparison]::OrdinalIgnoreCase)
           $rights = if ($inProfile -or $current -ieq $path) { $replace -bor 0x40000000 -bor [int][Security.AccessControl.FileSystemRights]::Write } else { $replace }
           foreach ($ace in $desc.DiscretionaryAcl) {
@@ -181,7 +190,7 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
           }
       }
       'present'
-    `, { SAIRN_CHECK_PATH: file, SAIRN_OWNER_ONLY: ownerOnly ? '1' : '0' });
+    `, { SAIRN_CHECK_PATH: file, SAIRN_OWNER_ONLY: ownerOnly ? '1' : '0', SAIRN_PRIVATE_FILE: privateFile ? '1' : '0' });
     if (result === 'present') return true;
     if (missing && result === 'missing') return false;
     throw new Error(`Expected a verified file or directory: ${file}`);

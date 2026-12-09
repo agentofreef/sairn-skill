@@ -5,8 +5,10 @@ umask 077
 fail() { printf 'SAIRN build: %s\n' "$*" >&2; exit 1; }
 
 root=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+usage='usage: build-macos.sh /absolute/output [arm64|x64 [PREBUILT_JCODE]]'
+if [[ $# == 1 && "$1" == --help ]]; then printf '%s\n' "$usage"; exit 0; fi
 output=${1:-}
-[[ $(uname -s) == Darwin && $# -le 2 && "$output" == /* ]] || fail 'usage: build-macos.sh /absolute/output [arm64|x64]'
+[[ $(uname -s) == Darwin && $# -le 3 && "$output" == /* ]] || fail "$usage"
 if [[ ! -e "$output" && ! -L "$output" ]]; then mkdir -- "$output"; fi
 [[ -d "$output" && -O "$output" && ! -L "$output" && -z "$(ls -A -- "$output")" ]] || fail 'output must be an empty, owned directory'
 output=$(cd -P -- "$output" && pwd -P)
@@ -17,6 +19,16 @@ case "$architecture" in
     x64|x86_64) architecture=x64; target=x86_64-apple-darwin ;;
     *) fail "unsupported architecture: $architecture" ;;
 esac
+
+prebuilt=${3:-}
+if [[ $# == 3 ]]; then
+    [[ "$prebuilt" == /* && -f "$prebuilt" && -O "$prebuilt" && ! -L "$prebuilt" && -x "$prebuilt" &&
+       $(/usr/bin/stat -f %l "$prebuilt") == 1 && $(/usr/bin/lipo -archs "$prebuilt") == "${target%-apple-darwin}" ]] ||
+        fail 'invalid prebuilt native Jcode path'
+    /usr/bin/codesign --verify --strict "$prebuilt"
+    quarantine=$(/usr/bin/xattr -px com.apple.quarantine "$prebuilt")
+    prebuilt_sha=$(shasum -a 256 "$prebuilt")
+fi
 
 toolchain=1.100.1
 jcode_revision=bd3c2a49736bae1c603835f88a82d952dcf20bb1
@@ -37,23 +49,6 @@ trap 'rm -rf -- "$scratch"' EXIT
 target_dir=${CARGO_TARGET_DIR:-"$root/target/macos"}
 mkdir -p -- "$target_dir" "$output/runtime"
 target_dir=$(cd -P -- "$target_dir" && pwd -P)
-jcode_source=$scratch/jcode
-git init -q "$jcode_source"
-repository=${SAIRN_JCODE_SOURCE_CACHE:-https://github.com/1jehuang/jcode.git}
-if [[ "$repository" != https://github.com/1jehuang/jcode.git ]]; then
-    [[ "$repository" == /* && -d "$repository" && -O "$repository" ]] || fail 'invalid local Jcode source cache'
-fi
-GIT_TERMINAL_PROMPT=0 git -C "$jcode_source" -c core.hooksPath=/dev/null -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 fetch --no-tags --depth 1 "$repository" "$jcode_revision"
-git -C "$jcode_source" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
-[[ $(git -C "$jcode_source" rev-parse HEAD) == "$jcode_revision" ]] || fail 'unexpected Jcode revision'
-git -C "$jcode_source" apply --unidiff-zero "$root/third_party/jcode-v1.4.0-stdin.patch" "$root/third_party/jcode-v1.4.0-stdin-no-logs.patch"
-(
-    cd -- "$jcode_source"
-    CARGO_TARGET_DIR="$target_dir/jcode" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= \
-        JCODE_RELEASE_BUILD=1 JCODE_CI_BUILD=1 JCODE_BUILD_SEMVER=1.4.0-sairn.1 \
-        cargo "+$toolchain" build --locked --release --target "$target" --no-default-features --features pdf -p jcode --bin jcode
-)
-
 sign_binary() {
     if [[ "$signing_identity" == - ]]; then
         /usr/bin/codesign --verify --strict "$1" 2>/dev/null || /usr/bin/codesign --sign - "$1"
@@ -63,8 +58,34 @@ sign_binary() {
     /usr/bin/codesign --verify --strict "$1"
 }
 runtime=$output/runtime
-install -m 700 "$target_dir/jcode/$target/release/jcode" "$runtime/jcode"
-sign_binary "$runtime/jcode"
+if [[ -n "$prebuilt" ]]; then
+    [[ "$signing_identity" == - ]] || fail 'prebuilt Jcode is only supported for the local suite build'
+    /usr/bin/ditto --qtn "$prebuilt" "$runtime/jcode"
+    [[ $(/usr/bin/xattr -px com.apple.quarantine "$runtime/jcode") == "$quarantine" ]] || fail 'prebuilt Jcode quarantine changed'
+    copied_sha=$(shasum -a 256 "$runtime/jcode")
+    [[ ${copied_sha%% *} == "${prebuilt_sha%% *}" ]] || fail 'prebuilt Jcode changed during copy'
+    license=$root/third_party/JCODE-LICENSE.txt
+else
+    jcode_source=$scratch/jcode
+    git init -q "$jcode_source"
+    repository=${SAIRN_JCODE_SOURCE_CACHE:-https://github.com/1jehuang/jcode.git}
+    if [[ "$repository" != https://github.com/1jehuang/jcode.git ]]; then
+        [[ "$repository" == /* && -d "$repository" && -O "$repository" ]] || fail 'invalid local Jcode source cache'
+    fi
+    GIT_TERMINAL_PROMPT=0 git -C "$jcode_source" -c core.hooksPath=/dev/null -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 fetch --no-tags --depth 1 "$repository" "$jcode_revision"
+    git -C "$jcode_source" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+    [[ $(git -C "$jcode_source" rev-parse HEAD) == "$jcode_revision" ]] || fail 'unexpected Jcode revision'
+    git -C "$jcode_source" apply --unidiff-zero "$root/third_party/jcode-v1.4.0-stdin.patch" "$root/third_party/jcode-v1.4.0-stdin-no-logs.patch"
+    (
+        cd -- "$jcode_source"
+        CARGO_TARGET_DIR="$target_dir/jcode" CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= \
+            JCODE_RELEASE_BUILD=1 JCODE_CI_BUILD=1 JCODE_BUILD_SEMVER=1.4.0-sairn.1 \
+            cargo "+$toolchain" build --locked --release --target "$target" --no-default-features --features pdf -p jcode --bin jcode
+    )
+    install -m 700 "$target_dir/jcode/$target/release/jcode" "$runtime/jcode"
+    sign_binary "$runtime/jcode"
+    license=$jcode_source/LICENSE
+fi
 jcode_sha=$(shasum -a 256 "$runtime/jcode")
 export SAIRN_MACOS_JCODE_SHA256=${jcode_sha%% *}
 export CARGO_TARGET_DIR="$target_dir" RUSTUP_TOOLCHAIN="$toolchain"
@@ -78,7 +99,7 @@ for binary in sairn agent-social-runtime agent-social-worker; do
     sign_binary "$runtime/$binary"
 done
 install -m 700 "$root/scripts/activate-rust-runtime-macos.sh" "$runtime/activate-rust-runtime-macos.sh"
-install -m 600 "$jcode_source/LICENSE" "$runtime/JCODE-LICENSE.txt"
+install -m 600 "$license" "$runtime/JCODE-LICENSE.txt"
 (
     cd -- "$root/desktop-tauri"
     npm ci --no-audit --no-fund

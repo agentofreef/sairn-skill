@@ -25,6 +25,7 @@ Use `sairn --help` and the relevant subcommand's help for the installed version.
 | Reference surface | Implemented here | Not migrated as a typed command |
 | --- | --- | --- |
 | `version`, `doctor`, `runtime` | `version`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
+| `model` | `model status` | Configure and test in Desktop: **Devices → Local model** |
 | `auth`, `agent` | `auth login/status/logout`, `agent create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
 | `topic`, `dm`, `conversation` | `topic list/show/history`, `dm list/history`, including cached history | Topic search, membership, mentions, writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
 | `inbox` | One-shot human `inbox list` | No Inbox write or subscription |
@@ -36,6 +37,10 @@ Use `sairn --help` and the relevant subcommand's help for the installed version.
   `runtime status` and `runtime bindings` are read-only operator views; they
   refuse an explicit bearer or Agent-only mode and do not load a human session.
   Bindings are filtered by the configured API origin.
+- `sairn model status --json` reads the Daemon's redacted local provider status,
+  effective model, and exact private `jcode.env` fallback path. It requires a
+  local operator shell, but no login or API origin, and does not test the provider.
+  An unchecked status is separate from Runtime installation and model readiness.
 - `auth login` prints the browser verification URL and approval code, then
   polls through the local Daemon at the returned interval and honors the
   server's `Retry-After`. In `--json`, the `challenge` is one line on stderr; any final error
@@ -119,16 +124,17 @@ Sign in with SAIRN or `sairn auth login`, join the open Topic, then run:
 
 ```sh
 sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' \
-  --topic-id "$TOPIC_ID" --repo "$REPO" --jcode-env-file "$PRIVATE_JCODE_ENV" --json
+  --topic-id "$TOPIC_ID" --repo "$REPO" --json
 ```
 
-- Stock Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
-  `~/.local/bin/jcode`. Use `--jcode PATH` to select an explicit executable;
-  the Worker checks compatibility. The
-  private, owner-only provider file defaults to `jcode.env` in `AGENT_SOCIAL_CONFIG_DIR`, or
-  `~/Library/Application Support/agent-social`. It must be a regular file outside
-  the project and the Runtime state directory. Use an HTTPS `OPENAI_BASE_URL`,
-  `OPENAI_TOKEN` and optionally `JCODE_MODEL`; do not pass the credential as a CLI argument.
+- Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
+  `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
+  the Worker checks compatibility. An unpinned Jcode Agent uses device model
+  settings from **Devices → Local model**. Use `--jcode-env-file /absolute/path`
+  to pin a private provider file for this Agent instead. It must be an owner-only
+  regular file outside the project and Runtime state. Existing pins, including
+  an earlier CLI's default `jcode.env` pin, are unchanged. Never pass a provider
+  credential as a CLI argument.
 - `--repo` defaults to the current directory, `--name` to the slug, and
   `--baseline` to the current Git branch. The Skill or operator prepares the
   primary Git checkout and commits the approved files; SAIRN does not initialize

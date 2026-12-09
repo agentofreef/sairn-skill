@@ -7,7 +7,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { assertLocalPath, assertNative, hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { receiptFiles, verifyReceipt } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { install, receiptFiles, verifyReceipt } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 test('rejects ambiguous paths and accepts a drive-qualified profile', () => {
   assert.doesNotThrow(() => assertLocalPath('C:\\Users\\SAIRN QA\\AppData\\Local'));
@@ -62,4 +62,30 @@ test('reuse requires the exact source and all six installed file digests', () =>
   assert.throws(() => verifyReceipt(ctx, { ...receipt, sourceCommit: 'f'.repeat(40) }, files), /does not match this Skill pin/);
   receipt.sha256['jcode.exe'] = 'b'.repeat(64);
   assert.throws(() => verifyReceipt(ctx, receipt, files), /does not match its receipt: jcode/);
+});
+
+test('release-only stops before prerequisites or source builds when no release is usable', async () => {
+  const ctx = { arch: 'arm64', runtimeDir: 'C:\\SAIRN', checkPath: () => false };
+  const release = { stageRelease() { throw new Error('SHA-256 mismatch: jcode.exe'); } };
+  const build = {
+    ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run'),
+    buildSource: () => assert.fail('source build must not run'),
+  };
+  const initial = { runtime: false, desktop: false };
+
+  await assert.rejects(install(ctx, release, build, initial, null, { rejected: 'No complete suite is published.' }, true),
+    /Windows arm64.*No complete suite is published/);
+  await assert.rejects(install(ctx, release, build, initial, null, { plan: { tag: 'runtime-v1.2.3' } }, true),
+    /Windows arm64 \(runtime-v1\.2\.3\).*SHA-256 mismatch: jcode\.exe/);
+});
+
+test('release-only leaves an existing local-source installation untouched', async () => {
+  const ctx = { arch: 'x64', runtimeDir: 'C:\\SAIRN', checkPath: () => true };
+  const release = { stageRelease: () => assert.fail('must not stage an install over an existing local build') };
+  const build = {
+    ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run'),
+    buildSource: () => assert.fail('source build must not run'),
+  };
+  await assert.rejects(install(ctx, release, build, { runtime: true, desktop: true }, null,
+    { plan: { tag: 'runtime-v1.2.3' } }, true), /local-source installation left unchanged/);
 });

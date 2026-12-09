@@ -1,10 +1,10 @@
 use super::{
-    Chat, DEFAULT_MODEL,
+    Chat,
     chat::{private_json, private_text},
-    fixture_endpoint, session_id,
+    session_id,
 };
 use crate::{
-    codex::{Turn, TurnError, TurnResult, model_endpoint},
+    codex::{Turn, TurnError, TurnResult},
     state::{State, open_private_root},
 };
 use agent_social_local_ipc::{
@@ -13,7 +13,7 @@ use agent_social_local_ipc::{
         HeldNtfsDir, PrivateDir, create_private_file, hold_ntfs_dir, hold_private_dir, spawn_job,
     },
 };
-use reqwest::Url;
+use agent_social_runtime::llm::{Provider, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -44,7 +44,6 @@ use uuid::Uuid;
 mod relay;
 
 const PROFILE: &str = "sairn-runtime";
-const FIXTURE_KEY: &str = "fixture-only";
 const WINDOWS_JCODE_SHA256: Option<&str> = option_env!("SAIRN_WINDOWS_JCODE_SHA256");
 const BINARY_CAP: u64 = 256 << 20;
 const FILE_SHARE_READ: u32 = 1;
@@ -67,77 +66,6 @@ unsafe extern "system" {
     fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
 }
 
-#[derive(Clone)]
-struct Provider {
-    key: String,
-    endpoint: Url,
-    model: String,
-}
-
-fn parse_provider(raw: &[u8], allow_loopback: bool) -> Option<Provider> {
-    let (mut key, mut base, mut model) = (None, None, None);
-    for line in std::str::from_utf8(raw).ok()?.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (name, value) = line
-            .strip_prefix("export ")
-            .unwrap_or(line)
-            .split_once('=')?;
-        let field = match name.trim() {
-            "OPENAI_TOKEN" | "OPENAI_API_KEY" => &mut key,
-            "OPENAI_BASE_URL" => &mut base,
-            "JCODE_MODEL" => &mut model,
-            _ => return None,
-        };
-        let mut value = value.trim();
-        if let Some(mark) = value
-            .chars()
-            .next()
-            .filter(|mark| matches!(mark, '\'' | '"'))
-        {
-            value = value.strip_prefix(mark)?.strip_suffix(mark)?;
-        }
-        if field.replace(value).is_some() {
-            return None;
-        }
-    }
-    let key = key?;
-    let base = base?;
-    let key_body = key.trim_end_matches('=');
-    let model = model.unwrap_or(DEFAULT_MODEL);
-    if key.len() > 4096
-        || key_body.is_empty()
-        || !key_body
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._~+/-".contains(&byte))
-        || base.contains(key)
-        || model.len() > 192
-        || !model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
-        || model.contains(key)
-    {
-        return None;
-    }
-    let endpoint = model_endpoint(base, "chat/completions").or_else(|| {
-        if allow_loopback && key == FIXTURE_KEY {
-            fixture_endpoint(base)
-        } else {
-            None
-        }
-    })?;
-    Some(Provider {
-        key: key.to_owned(),
-        endpoint,
-        model: model.to_owned(),
-    })
-}
-
 struct CheckedWorkspace {
     path: PathBuf,
     directory: HeldNtfsDir,
@@ -155,7 +83,7 @@ impl CheckedWorkspace {
     }
 }
 
-struct Boundary {
+pub(super) struct Boundary {
     runtime: HeldNtfsDir,
     _private_runtime: PrivateDir,
     repo: CheckedWorkspace,
@@ -172,7 +100,11 @@ fn overlaps(first: &HeldNtfsDir, second: &HeldNtfsDir) -> io::Result<bool> {
 }
 
 impl Boundary {
-    fn open(runtime: &Path, repo: &Path, workspace: Option<&Path>) -> Result<Self, TurnError> {
+    pub(super) fn open(
+        runtime: &Path,
+        repo: &Path,
+        workspace: Option<&Path>,
+    ) -> Result<Self, TurnError> {
         let (_private_runtime, runtime) =
             open_private_root(runtime).map_err(|_| TurnError::InvalidState)?;
         let runtime = hold_ntfs_dir(&runtime).map_err(|_| TurnError::InvalidState)?;
@@ -219,16 +151,37 @@ impl Boundary {
         Ok(state)
     }
 
-    fn provider(&self, path: &Path, allow_loopback: bool) -> Result<Provider, TurnError> {
-        let error = || TurnError::InvalidProvider;
+    pub(super) fn provider(
+        &self,
+        path: &Path,
+        allow_loopback: bool,
+    ) -> Result<Provider, TurnError> {
+        let device = path.as_os_str().is_empty();
+        let store = if device {
+            Some(Store::current().ok_or(TurnError::ModelSettings)?)
+        } else {
+            None
+        };
+        let default_path = store.as_ref().map(Store::env_file);
+        let path = default_path.as_deref().unwrap_or(path);
+        let error = || {
+            if device {
+                TurnError::ModelSettings
+            } else {
+                TurnError::InvalidProvider
+            }
+        };
         let parent = path.parent().ok_or_else(error)?;
         let (_guard, canonical) = open_private_root(parent).map_err(|_| error())?;
         let directory = hold_ntfs_dir(&canonical).map_err(|_| error())?;
         if self.excludes(&directory).map_err(|_| error())? {
             return Err(error());
         }
+        if let Some(store) = store {
+            return store.resolve().map_err(|_| TurnError::ModelSettings);
+        }
         let data = ipc::read_private(path, MAX_PROVIDER).map_err(|_| error())?;
-        parse_provider(&data, allow_loopback).ok_or_else(error)
+        Provider::explicit(&data, allow_loopback).map_err(|_| error())
     }
 
     fn executable(&self, path: &Path) -> Result<File, TurnError> {
@@ -804,9 +757,7 @@ async fn execute(
 
 pub(super) async fn run(
     mut turn: Turn<'_>,
-    runtime: &Path,
-    repo: &Path,
-    allow_loopback: bool,
+    snapshot: super::ProviderSnapshot,
 ) -> Result<TurnResult, TurnError> {
     if turn.prompt.len() > MAX_PROMPT || turn.prompt.trim().is_empty() {
         return Err(TurnError::InvalidPrompt);
@@ -814,8 +765,10 @@ pub(super) async fn run(
     if turn.previous.is_some_and(|id| !session_id(id)) {
         return Err(TurnError::InvalidSession);
     }
-    let boundary = Boundary::open(runtime, repo, turn.workspace)?;
-    let provider = boundary.provider(turn.provider_file, allow_loopback)?;
+    let super::ProviderSnapshot {
+        boundary,
+        connection: provider,
+    } = snapshot;
     if private_text(turn.prompt, &[&provider.key]) {
         return Err(TurnError::InvalidPrompt);
     }

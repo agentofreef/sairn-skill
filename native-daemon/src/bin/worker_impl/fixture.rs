@@ -3,6 +3,7 @@ use super::{
     inbox::{
         self, Decision, Enrollment, Generation, InboxEvent, ReplyPolicy, RouteAccess, SourceMessage,
     },
+    jcode::{self, ProviderSnapshot, WorkspaceAccess},
     journal::{Journal, Stage, UNCONFIRMED},
     local::Local,
     worker_remote::{
@@ -404,8 +405,6 @@ async fn process(
         if fresh.raw() != exact.raw() {
             return Err("request changed before model execution".into());
         }
-        let previous = journal.previous(&scope).map(str::to_owned);
-        let state = local.harness_state(&scope)?;
         let (executable, provider_file) = match harness {
             "codex" => (
                 Path::new(field(local, "codex")?).canonicalize()?,
@@ -413,10 +412,32 @@ async fn process(
             ),
             "jcode" => (
                 Path::new(field(local, "jcode")?).to_owned(),
-                Path::new(field(local, "jcodeEnvFile")?),
+                jcode_provider_file(local),
             ),
             _ => return Err("unsupported Worker harness".into()),
         };
+        let snapshot = if harness == "jcode" {
+            Some(jcode::prepare_provider(
+                provider_file,
+                &local.directory,
+                Path::new(field(local, "repo")?),
+                Some(admission.worktree()),
+                loopback(field(local, "apiOrigin")?),
+            )?)
+        } else {
+            None
+        };
+        let model_session = snapshot.as_ref().map(|provider| {
+            journal.model_session(&scope, &provider.fingerprint(), delivery.sequence())
+        });
+        let previous = journal
+            .previous(&scope, model_session.as_ref())
+            .map(str::to_owned);
+        let state = local.harness_state(
+            model_session
+                .as_ref()
+                .map_or(&scope, |session| &session.state),
+        )?;
         let prompt = model_prompt(
             harness,
             &trigger.text,
@@ -445,11 +466,15 @@ async fn process(
             }
             Err(error) => return Err(error.into()),
         }
-        journal.start(serde_json::from_slice(delivery.raw())?, scope)?;
+        journal.start(
+            serde_json::from_slice(delivery.raw())?,
+            scope,
+            model_session,
+        )?;
         journal.save(&local.state)?;
         local.still_current()?;
         let result = {
-            let provider = invoke(local, harness, turn, workspace_read);
+            let provider = invoke(local, harness, turn, workspace_read, snapshot);
             tokio::pin!(provider);
             let mut monitor = time::interval(Duration::from_secs(1));
             let mut refresh = Instant::now() + Duration::from_secs(5);
@@ -594,27 +619,32 @@ fn model_prompt(
     Ok(prompt.to_string())
 }
 
+fn jcode_provider_file(local: &Local) -> &Path {
+    Path::new(local.config["jcodeEnvFile"].as_str().unwrap_or_default())
+}
+
 async fn invoke(
     local: &Local,
     harness: &str,
     turn: Turn<'_>,
     workspace_read: bool,
+    provider: Option<ProviderSnapshot>,
 ) -> Result<TurnResult> {
     match harness {
         "codex" if workspace_read => Ok(codex::run_workspace_read(turn).await?),
         "codex" => Ok(codex::run(turn).await?),
-        "jcode" => Ok(crate::jcode::run(
+        "jcode" => Ok(jcode::run_prepared(
             turn,
             if !workspace_read {
-                crate::jcode::WorkspaceAccess::None
+                WorkspaceAccess::None
             } else if local.config["workspaceFull"].as_bool() == Some(true) {
-                crate::jcode::WorkspaceAccess::Full
+                WorkspaceAccess::Full
             } else {
-                crate::jcode::WorkspaceAccess::Read
+                WorkspaceAccess::Read
             },
             &local.directory,
             Path::new(field(local, "repo")?),
-            loopback(field(local, "apiOrigin")?),
+            provider.ok_or(codex::TurnError::ModelSettings)?,
         )
         .await?),
         _ => Err("unsupported Worker harness".into()),
@@ -687,7 +717,7 @@ async fn discard_delivery(
     if journal.data.pending.is_none() {
         let scope =
             super::local::fingerprint(&json!(["unavailable", local.identity, delivery.id()]));
-        journal.start(serde_json::from_slice(delivery.raw())?, scope)?;
+        journal.start(serde_json::from_slice(delivery.raw())?, scope, None)?;
     }
     journal.ack_only(false)?;
     journal.save(&local.state)?;

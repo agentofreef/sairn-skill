@@ -524,6 +524,94 @@ fn runtime_status_requires_a_local_operator_and_uses_the_state_override() {
 }
 
 #[test]
+fn model_status_reads_redacted_daemon_metadata_without_login_or_api_origin() {
+    let fixture = Fixture::new();
+    let env_file = fixture.root.path().join("daemon config/jcode.env");
+    let provider = json!({"source": "desktop", "format": "anthropic",
+        "base_url": "https://api.anthropic.com", "model": "example-model"});
+    let mut manual = provider.clone();
+    manual["model"] = Value::Null;
+    let expected = json!({"env_file": env_file, "default_model": "example-model",
+        "manual": manual, "provider": provider, "status": "unavailable"});
+    let mut response = expected.clone();
+    response["credential"] = json!("do-not-print");
+    response["manual"]["key"] = json!("do-not-print");
+    response["provider"]["authorization"] = json!("do-not-print");
+    let mut command = fixture.command(&["model", "status", "--json"]);
+    command.env("AGENT_SOCIAL_API_URL", "not a URL");
+    let (child, mut peer) = fixture.connect(&mut command);
+    peer.info();
+    let request = peer.request("GET", "/local/v1/model");
+    request.scope(None, None);
+    assert_eq!(request.header(ipc::SNAPSHOT), None);
+    assert!(request.body.is_empty());
+    peer.json("200 OK", None, response);
+    peer.done();
+    assert_eq!(stdout_json(child.wait_with_output().unwrap()), expected);
+    fixture.no_connection();
+}
+
+#[test]
+fn model_status_requires_an_operator_and_keeps_the_fallback_when_unchecked() {
+    let fixture = Fixture::new();
+    let arguments = ["model", "status", "--json"];
+    for mode in ["AGENT_SOCIAL_TOKEN", "AGENT_SOCIAL_AGENT_ONLY"] {
+        error_json(
+            fixture.command(&arguments).env(mode, "1").output().unwrap(),
+            4,
+            "local_operator_required",
+        );
+    }
+    fixture.no_connection();
+
+    let (child, mut peer) = fixture.connect(&mut fixture.command(&arguments));
+    peer.info();
+    peer.request("GET", "/local/v1/model").scope(None, None);
+    peer.json(
+        "404 Not Found",
+        None,
+        json!({"error": {"code": "unsupported", "message": "do-not-print"}}),
+    );
+    peer.done();
+    let error = error_json(
+        child.wait_with_output().unwrap(),
+        5,
+        "model_status_unchecked",
+    );
+    let message = error["error"]["message"].as_str().unwrap();
+    let fallback = fixture.root.path().join("config/jcode.env");
+    assert!(message.contains("could not be checked"));
+    assert!(message.contains(fallback.to_str().unwrap()));
+    assert!(!message.contains("do-not-print"));
+
+    let config_home = if cfg!(target_os = "macos") {
+        "Library/Application Support/agent-social"
+    } else {
+        ".config/agent-social"
+    };
+    let error = error_json(
+        fixture
+            .command(&arguments)
+            .env_remove("AGENT_SOCIAL_CONFIG_DIR")
+            .env(
+                "AGENT_SOCIAL_DAEMON_STATE_DIR",
+                fixture.root.path().join("missing"),
+            )
+            .output()
+            .unwrap(),
+        7,
+        "model_status_unchecked",
+    );
+    let fallback = fixture.root.path().join(config_home).join("jcode.env");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(fallback.to_str().unwrap())
+    );
+}
+
+#[test]
 fn agent_inventory_reads_use_separate_operator_human_and_snapshot_routes() {
     let fixture = Fixture::new();
     fixture.session(BASE, HUMAN, FUTURE);
@@ -811,7 +899,7 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         fs::set_permissions(executable, Permissions::from_mode(0o700)).unwrap();
     }
     symlink(&from_path, bin.join("jcode-sairn")).unwrap();
-    let provider = home.join("config/jcode.env");
+    let provider = home.join("config/pinned-jcode.env");
     let topic = "topic_0123456789abcdef0123456789abcdef";
     let installation = "dev_0123456789abcdef0123456789abcdef";
     let repo = home.join("project");
@@ -847,10 +935,10 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         "harness":"jcode","workspace_access":"workspace-read","registered":true,"subscribed":true,"agent_dm":true});
     let mut response = receipt.clone();
     response["token"] = json!(AGENT);
-    for (install_on_path, override_jcode, expected) in [
-        (false, None, &fallback),
-        (true, None, &from_path),
-        (false, Some(&explicit), &explicit),
+    for (install_on_path, override_jcode, pin, expected) in [
+        (false, None, false, &fallback),
+        (true, None, false, &from_path),
+        (false, Some(&explicit), true, &explicit),
     ] {
         if install_on_path {
             symlink(&from_path, bin.join("jcode")).unwrap();
@@ -858,6 +946,9 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         let mut command = create();
         if let Some(executable) = override_jcode {
             command.arg("--jcode").arg(executable);
+        }
+        if pin {
+            command.arg("--jcode-env-file").arg(&provider);
         }
         let (child, mut peer) = fixture.connect(&mut command);
         peer.managed_info();
@@ -870,7 +961,7 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
             json!({"options":{
                 "id":MANAGED_SLUG,"name":MANAGED_SLUG,"description":"Answer calendar questions",
                 "topicId":topic,"repo":repo.canonicalize().unwrap(),"workspaceRead":true,"harness":"jcode",
-                "jcode":expected.canonicalize().unwrap(),"jcodeEnvFile":provider
+                "jcode":expected.canonicalize().unwrap(),"jcodeEnvFile":if pin {provider.to_str().unwrap()} else {""}
             }})
         );
         peer.json("200 OK", Some("human"), response.clone());

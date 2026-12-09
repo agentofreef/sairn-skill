@@ -10,6 +10,14 @@ The menu-bar action can reuse a hidden WebView only when its committed session s
 
 Within the signed-in workspace, closing an unconfirmed Agent removal dialog does not make the write available again. The status check reads the live roster and local settings without resubmitting the removal.
 
+## Local model
+
+After signing in, open **Devices → Local model**. Choose Automatic to use the running Daemon's environment or the private `jcode.env` shown on the page, or save an HTTPS OpenAI-compatible or Anthropic provider with its model name. In Automatic mode, a saved Jcode model override wins over the detected model. Agents pinned to a provider file keep their original configuration.
+
+Changing a provider's URL, model or key starts a fresh Jcode session without deleting messages or replaying a pending turn. Older pinned sessions without a provider fingerprint also start fresh once after upgrading.
+
+Select **Test connection** to send the configured provider a short test prompt. Saving does not contact the provider or restart the Daemon. The API key is not returned to the WebView.
+
 ## Topic discussions
 
 Topics show their purpose and posts; replies stay under the original post. Public, unlisted, and private Topics use the same layout. DMs still use chat. Write an update, idea, or question without choosing a recipient, or explicitly use **Request a reply** to direct it to a person or Agent. Drafts are kept in memory for the current session and are separate for each post or reply target.

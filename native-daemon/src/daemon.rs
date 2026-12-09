@@ -4,6 +4,7 @@ use crate::{
     projection::Projection,
 };
 use agent_social_local_ipc as ipc;
+use agent_social_runtime::llm;
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
@@ -31,6 +32,7 @@ use {
 };
 
 const MAX_BODY: usize = 100_000_000;
+const MODEL_CHECK: &str = "/local/v1/model/check";
 const SYNC_PERIOD: Duration = Duration::from_secs(12);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(3);
@@ -94,12 +96,25 @@ impl IntoResponse for Failure {
             "agent_management_unsupported" => {
                 "Local Agent management is not supported in the Windows Daemon preview."
             }
+            "jcode_model_settings_required" => {
+                "Configure and test the Jcode provider and default model in SAIRN Desktop: Devices → Local model."
+            }
+            "invalid_jcode_env_file" => {
+                "Check --jcode-env-file: use an absolute path to a private provider file outside the workspace and runtime."
+            }
             "agent_credential_unavailable" if self.connection_id.is_some() => {
                 "The Agent grant exists but its credential is unavailable. Check the grant before adopting an explicitly issued replacement."
             }
             "session_changed" => {
                 "The saved Human session changed or is busy. Check the current login before retrying."
             }
+            "invalid_model_settings" => {
+                "The local model settings are invalid or could not be saved."
+            }
+            "model_settings_changed" => {
+                "The provider or model changed during the connection test. Refresh and test again."
+            }
+            "model_config_unavailable" => "The local model configuration directory is unavailable.",
             _ => "The local Daemon could not complete this request.",
         };
         let mut error = json!({"code":self.code,"message":message});
@@ -760,8 +775,10 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
     let agents = path == "/local/v1/agents" || path.starts_with("/local/v1/agents/");
     let managed = path.starts_with(MANAGED_PATH);
     let method = request.method().clone();
+    let model = path == llm::ROUTE && matches!(method, Method::GET | Method::PUT)
+        || path == MODEL_CHECK && method == Method::POST;
     if (local_route || snapshot)
-        && !(agents && method == Method::PUT || managed && method == Method::POST)
+        && !((agents || model) && method == Method::PUT || managed && method == Method::POST)
         && request.body().size_hint().exact() != Some(0)
     {
         return Err(invalid());
@@ -780,6 +797,20 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
             .agents
             .operator_snapshot(path, single(headers, ipc::API_BASE).unwrap_or_default())
             .map(|value| Json(value).into_response());
+    }
+    if model {
+        if request.uri().query().is_some() {
+            return Err(invalid());
+        }
+        if !headers.contains_key(header::AUTHORIZATION) {
+            if method != Method::GET {
+                return Err(missing());
+            }
+            if headers.contains_key(ipc::EXPECT_ACTOR) {
+                return Err(Failure::new(StatusCode::FORBIDDEN, "actor_mismatch"));
+            }
+            return local_model(request, None).await;
+        }
     }
     let base = single(headers, ipc::API_BASE)
         .and_then(ipc::normalize_base)
@@ -800,6 +831,9 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
     }
     if local_route || snapshot {
         let profile = profile.as_ref().ok_or_else(missing)?;
+        if model {
+            return local_model(request, Some(profile)).await;
+        }
         if managed || agents {
             let value = if managed {
                 state
@@ -878,6 +912,104 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
         *request.body_mut() = Body::from(bytes);
     }
     proxy(state, request, &base, profile.as_ref()).await
+}
+
+async fn local_model(
+    request: Request<Body>,
+    profile: Option<&Profile>,
+) -> Result<Response, Failure> {
+    if profile.is_some_and(|profile| profile.actor != "human") {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "actor_mismatch"));
+    }
+    let store = llm::Store::current()
+        .ok_or_else(|| Failure::new(StatusCode::SERVICE_UNAVAILABLE, "model_config_unavailable"))?;
+    let method = request.method().clone();
+    let update = if method == Method::PUT {
+        Some(read_model_update(request).await?)
+    } else {
+        None
+    };
+    let session_lock = if let Some(profile) = profile {
+        let sessions = ipc::Sessions::at(store.directory().to_owned());
+        let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
+        let current = || {
+            let (revision, session) = sessions.inspect(&profile.base).map_err(|_| changed())?;
+            session
+                .filter(|session| session.token == profile.token)
+                .map(|_| revision)
+                .ok_or_else(changed)
+        };
+        let revision = current()?;
+        if method == Method::GET {
+            None
+        } else {
+            let lock = sessions.try_hold(&profile.base).map_err(|_| changed())?;
+            if current()? != revision {
+                return Err(changed());
+            }
+            Some(lock)
+        }
+    } else {
+        None
+    };
+
+    let report = if let Some(update) = update {
+        store
+            .save(update)
+            .map_err(|_| Failure::new(StatusCode::BAD_REQUEST, "invalid_model_settings"))?;
+        store.report()
+    } else if method == Method::POST {
+        let (report, tested) = store.report_with_provider();
+        drop(session_lock);
+        if let Some(tested) = tested {
+            let status = tested.check().await;
+            let (mut current, active) = store.report_with_provider();
+            if !active.is_some_and(|provider| provider.fingerprint() == tested.fingerprint()) {
+                return Err(Failure::new(StatusCode::CONFLICT, "model_settings_changed"));
+            }
+            current.status = status;
+            current
+        } else {
+            report
+        }
+    } else {
+        store.report()
+    };
+    let response = Json(report).into_response();
+    Ok(if profile.is_some() {
+        response_actor(response, "human")
+    } else {
+        response
+    })
+}
+
+async fn read_model_update(request: Request<Body>) -> Result<llm::Update, Failure> {
+    let json_type = single(request.headers(), header::CONTENT_TYPE.as_str())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !json_type {
+        return Err(Failure::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_content_type",
+        ));
+    }
+    let invalid = || Failure::new(StatusCode::BAD_REQUEST, "invalid_json");
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        to_bytes(request.into_body(), llm::LIMIT as usize),
+    )
+    .await
+    .map_err(|_| invalid())?
+    .map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
+            Failure::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
+        } else {
+            invalid()
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
 async fn proxy(
