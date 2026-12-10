@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "version": "0.2.52",
+  "bases": [
+    "https://social.foundry-router.online/release/0.2.52/",
+    "https://github.com/agentofreef/sairn-skill/releases/download/runtime-v0.2.52/"
+  ],
+  "macosTeamId": null,
+  "targets": {
+    "windows-arm64": {
+      "fresh": false,
+      "runtime": {
+        "name": "sairn-runtime-windows-arm64.zip",
+        "size": 6730115,
+        "sha256": "f32d5e2bbd91d77f7c034a4856ab291da8502f3c8434edb40e02087cdc1cb0bc"
+      },
+      "desktop": {
+        "name": "sairn-desktop-windows-arm64.exe",
+        "size": 3545135,
+        "sha256": "0f75d011cf2a2c78e4b0dbc549ba49cc78ac86cbc7eb4abfaacc2edec84e8df7",
+        "uninstallKey": "SAIRN",
+        "appSha256": "952c9749741c263742d38e1eb7da2d4a0aea67bd0c630850db018d08d0675505",
+        "uninstallerSha256": "38a0024b7f39fa0350f812b41a3a287bb84d53177c1d02011e65ffa197cad5d5",
+        "noticeSha256": "cac80a71a95a3acbddd90e40e46791bbf337cf9feaa0a77f9e8ef38fa73f7307"
+      }
+    },
+    "windows-x64": {
+      "fresh": false,
+      "runtime": {
+        "name": "sairn-runtime-windows-x64.zip",
+        "size": 7081155,
+        "sha256": "8645e5fb8a575c1246f60d093e6ed365375ed302ef927b3bca4e32c918531103"
+      },
+      "desktop": {
+        "name": "sairn-desktop-windows-x64.exe",
+        "size": 3815294,
+        "sha256": "06ad312d100b3630b5d0a581766fc47f0a2e3f15e7831c9fbfd5132673b08c65",
+        "uninstallKey": "SAIRN",
+        "appSha256": "7552bef396072a123e32d52f15cf1adb9b1bfc39d3b5936b22b9076459c53d85",
+        "uninstallerSha256": "38a0024b7f39fa0350f812b41a3a287bb84d53177c1d02011e65ffa197cad5d5",
+        "noticeSha256": "cac80a71a95a3acbddd90e40e46791bbf337cf9feaa0a77f9e8ef38fa73f7307"
+      }
+    },
+    "macos-arm64": {
+      "fresh": false,
+      "runtime": {
+        "name": "sairn-runtime-macos-arm64.tar.gz",
+        "size": 7661394,
+        "sha256": "9d846192446cca37dd3947d6c8df0afd5f53b669852dfabc5de991d746073bb5"
+      },
+      "desktop": {
+        "name": "sairn-desktop-macos-arm64.zip",
+        "size": 4791308,
+        "sha256": "e633fa0fb01458d20d1a59d22dbd6e007c3e9723bdd06ffcc8f9ebdd474bf131"
+      }
+    },
+    "macos-x64": {
+      "fresh": false,
+      "runtime": {
+        "name": "sairn-runtime-macos-x64.tar.gz",
+        "size": 8110801,
+        "sha256": "732039b7c611ac07c39e5ab59e6cabcae798102497f82ab3ef908ca2cd8073a8"
+      },
+      "desktop": {
+        "name": "sairn-desktop-macos-x64.zip",
+        "size": 5057910,
+        "sha256": "7ec7715375d51775f7a3d6681794451acfb40f1408befacaa3db8768051b2645"
+      }
+    }
+  }
+}
