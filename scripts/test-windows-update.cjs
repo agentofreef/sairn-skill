@@ -221,11 +221,11 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     return { status: 0, stdout };
   };
 
+  const stageOptions = [];
   const release = {
-    latestRelease() {
+    pinnedRelease() {
       checks.lookups++;
       if (config.latestError) throw config.latestError;
-      if (config.noLatest) return null;
       const version = config.selectedVersion ?? config.releaseVersion;
       const tag = `runtime-v${version}`;
       return { version, tag, notes: `${notesBase}/${tag}`, plan() {
@@ -235,8 +235,9 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
         return { version };
       } };
     },
-    stageRelease(_, plan) {
+    stageRelease(_, plan, options) {
       checks.stages++;
+      stageOptions.push(options);
       if (config.stageError) throw config.stageError;
       const dir = path('update-stage', 'release');
       const bin = win32.join(dir, 'bin');
@@ -273,17 +274,6 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   };
   const build = {
     ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); },
-    buildSource(_, options) {
-      assert.deepEqual(options, config.installing ? undefined : { update: true });
-      events.push(['source', exists(ctx.runtimeExe) ? version(ctx.runtimeExe) : undefined, [...entries.values()].find(item => item.name === runtime)?.version]);
-      config.beforeBuild?.();
-      const bin = path('update-stage', 'source', 'bin');
-      const dir = path('update-stage', 'source', 'desktop');
-      writeBin(bin, nextVersion, nextJcodeVersion, 'source');
-      writeDesktop(dir, nextVersion, false, 'source');
-      return { version: nextVersion, sourceCommit: nextCommit, jcodeTag, jcodeVersion: nextJcodeVersion,
-        jcodeSha256: digest(win32.join(bin, 'jcode.exe')), bin, desktopExe: win32.join(dir, `${desktop}.exe`) };
-    },
   };
   async function freshInstall({ releaseOnly = true } = {}) {
     assert.equal(entries.size, 0);
@@ -296,7 +286,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     config.installing = true;
     try {
       return await install(ctx, release, build, { runtime: false, desktop: false }, userPath,
-        config.release ? { plan: { version: config.releaseVersion } } : { rejected: 'public release metadata unavailable' }, releaseOnly);
+        config.release ? { plan: { version: config.releaseVersion } } : { rejected: 'public release metadata unavailable' });
     } finally {
       config.installing = false;
       fs.renameSync(savedState, ctx.stateDir);
@@ -317,7 +307,8 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     config.userPath.raw = config.userPath.expanded = `${portableBin};${path('Tools')}`;
     return portableBin;
   }
-  const run = () => update(ctx, release, build, { runtime: exists(ctx.runtimeDir), desktop: exists(ctx.desktopDir) }, { ...config.userPath });
+  const run = (freshness = 'confirmed') => update(ctx, release, build, { runtime: exists(ctx.runtimeDir), desktop: exists(ctx.desktopDir) },
+    { ...config.userPath }, { freshness });
   function previousIntact() {
     assert.deepEqual(config.registry, originalRegistry);
     assert.equal(fs.readFileSync(oldReceiptFile, 'utf8'), JSON.stringify(oldReceipt));
@@ -335,7 +326,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     if (!portableBin) assert.deepEqual(config.userPath, userPath);
   };
   return { ctx, config, events, checks, run, put, exists, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
-    freshInstall, preparePortable, quitDesktop, release };
+    freshInstall, preparePortable, quitDesktop, release, stageOptions };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
@@ -410,12 +401,11 @@ test('a verified upstream source no-op keeps the Daemon stopped and refuses chan
 });
 
 for (const [state, selectedVersion, expected] of [
-  ['tag is equal', oldVersion, 'already-current'], ['tag is older', '1.1.99', 'installed-newer'], ['no published release', null, 'no-release'],
+  ['tag is equal', oldVersion, 'already-current'], ['tag is older', '1.1.99', 'installed-newer'],
 ]) {
   test(`verified no-op without downloads or mutation when ${state}`, async testContext => {
     const { config, checks, events, run, oldReceiptFile, prevPid, previousIntact } = fixture(testContext, { same: true });
     config.selectedVersion = selectedVersion;
-    config.noLatest = selectedVersion === null;
     const receiptMtime = fs.lstatSync(oldReceiptFile, { bigint: true }).mtimeNs;
     const result = await run();
     assert.equal(result.NoOp, true);
@@ -618,11 +608,10 @@ for (const [field, message, flags, plans, stages] of [
   });
 }
 
-test('an incomplete newer release with source disabled stops without mutation', async testContext => {
+test('an incomplete newer release stops without mutation', async testContext => {
   const { config, ctx, checks, events, run, previousIntact } = fixture(testContext, { running: false });
   config.release = false;
-  ctx.plan.source.enabled = false;
-  await assert.rejects(run(), /Latest release runtime-v1\.2\.4 is unusable .* No exact public source version is enabled/);
+  await assert.rejects(run(), /Incomplete published platform package/);
   assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 0 });
   assert.deepEqual(events, []);
   assert.equal(ctx.recoveryDirectory, undefined);
@@ -686,30 +675,23 @@ for (const change of ['registry', 'runtime']) {
   });
 }
 
-test('a rejected signed payload falls back only after the previous stopped suite was verified', async t => {
-  const { ctx, config, events, put, run } = fixture(t, { running: false });
+test('a rejected signed payload is reported after the previous stopped suite was verified', async t => {
+  const { ctx, config, events, put, run, recovered } = fixture(t, { running: false });
   config.installError = candidate => {
     put(ctx.desktopExe, `${candidate.version}|signed`);
     throw Object.assign(rejected('Desktop payload was rejected.'), { installerExited: true });
   };
-  const result = await run();
-  assert.match(result.ReleaseRejected, /Previous suite verified; Daemon still stopped/);
-  assert.equal(result.Origin, 'local-source');
-  assert.equal(result.SourceCommit, nextCommit);
-  assert.equal(result.Version, nextVersion);
-  assert.equal(result.ReleaseNotes, `${notesBase}/runtime-v${nextVersion}`);
-  assert.equal(result.Jcode, nextJcodeVersion);
-  assert.deepEqual(events.find(([action]) => action === 'source'), ['source', oldVersion, undefined]);
+  await assert.rejects(run(), /Desktop payload was rejected.*Previous suite verified; Daemon still stopped/);
+  recovered();
+  assert.ok(!events.some(([action]) => action === 'source'));
 });
 
-test('an ordinary Jcode version probe exit rejects the signed candidate before cutover and allows source', async t => {
-  const { config, events, run } = fixture(t, { running: false });
+test('an ordinary Jcode version probe exit rejects the candidate before cutover', async t => {
+  const { config, events, run, previousIntact } = fixture(t, { running: false });
   config.releaseProbe = name => name === 'jcode' ? 2 : null;
-  const result = await run();
-  assert.match(result.ReleaseRejected, /jcode version probe failed \(exit 2\)/);
-  assert.equal(result.Origin, 'local-source');
-  assert.equal(events[0][0], 'source');
-  assert.ok(!events.some(([action]) => action === 'nsis'));
+  await assert.rejects(run(), /jcode version probe failed \(exit 2\)/);
+  assert.ok(!events.some(([action]) => ['nsis', 'source'].includes(action)));
+  previousIntact();
 });
 
 for (const failure of [1260, 0xc0000428, Object.assign(new Error('spawn unconfirmed'), { processError: true })]) {
@@ -721,29 +703,25 @@ for (const failure of [1260, 0xc0000428, Object.assign(new Error('spawn unconfir
   });
 }
 
-for (const [start, fallsBack] of [[{ startError: 193 }, true], [{ startError: 1260 }, false], [{ exitCode: -1073740760 }, false]]) {
-  test(`signed launch outcome ${JSON.stringify(start)} ${fallsBack ? 'allows' : 'blocks'} source after rollback`, async t => {
+for (const start of [{ startError: 193 }, { startError: 1260 }, { exitCode: -1073740760 }]) {
+  test(`signed launch outcome ${JSON.stringify(start)} rolls back without a source build`, async t => {
     const { config, events, run, recovered } = fixture(t, { running: false });
     config.startOutcome = (item, family) => item.name === desktop && family === 'signed' ? start : null;
-    if (fallsBack) assert.equal((await run()).Origin, 'local-source');
-    else {
-      await assert.rejects(run(), /Previous suite verified; Daemon still stopped/);
-      recovered();
-    }
-    assert.equal(events.some(([action]) => action === 'source'), fallsBack);
+    await assert.rejects(run(), /Previous suite verified; Daemon still stopped/);
+    recovered();
+    assert.ok(!events.some(([action]) => action === 'source'));
   });
 }
 
-test('rolls back the failed candidate Desktop with no HWND before attempting source on the restored running suite', async t => {
+test('rolls back the failed candidate Desktop with no HWND and restarts the previous Daemon', async t => {
   const { config, events, prevPid, run } = fixture(t);
   config.nextDesktopWindow = false;
   let time = Date.now();
   t.mock.method(Date, 'now', () => (time += 31_000));
-  const result = await run();
-  assert.match(result.ReleaseRejected, /did not open a window.*Previous suite verified; Daemon running/);
+  await assert.rejects(run(), /did not open a window.*Previous suite verified; Daemon running/);
   const firstDesktop = events.find(([action, name]) => action === 'start' && name === desktop);
   assert.deepEqual(events.filter(([action]) => action === 'cleanup-desktop'), [['cleanup-desktop', firstDesktop[3], false]]);
-  assert.deepEqual(events.find(([action]) => action === 'source'), ['source', oldVersion, oldVersion]);
+  assert.ok(!events.some(([action]) => action === 'source'));
   assert.notEqual(events.find(([action, name, version]) => action === 'start' && name === runtime && version === oldVersion)[3], prevPid);
 });
 
@@ -798,31 +776,26 @@ test('an unconfirmed NSIS wait retains the previous install and registry evidenc
     (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-')))));
 });
 
-for (const defect of ['shared console', 'other Desktop', 'unknown Worker', 'bad registry', 'bad receipt', 'mismatched tag', 'missing pin']) {
-  test(`refuses source before build for ${defect}`, async t => {
-    const { config, ctx, events, createProcess, run, oldReceiptFile, put } = fixture(t, { oldSigned: defect === 'bad registry' });
-    config.release = false;
-    if (defect === 'shared console') config.console = false;
-    if (defect === 'other Desktop') createProcess(desktop, ctx.desktopExe);
-    if (defect === 'unknown Worker') createProcess('agent-social-worker', 'C:\\Other\\agent-social-worker.exe');
-    if (defect === 'bad registry') config.registry.product.values.push({ name: 'foreign', kind: 'String', value: 'data' });
-    if (defect === 'bad receipt') put(oldReceiptFile, '{}');
-    if (defect === 'mismatched tag') config.selectedVersion = '1.2.5';
-    if (defect === 'missing pin') delete ctx.plan.jcode.targets['windows-x64'];
-    const messages = {
-      'shared console': /dedicated console/, 'other Desktop': /Quit SAIRN Desktop from the tray/, 'unknown Worker': /process identity/,
-      'bad registry': /product registry is not the fixed per-user installation/, 'bad receipt': /does not match this Skill pin/,
-      'mismatched tag': /does not match the selected pinned suite 1\.2\.5/, 'missing pin': /No pinned official Jcode/,
-    };
-    await assert.rejects(run(), messages[defect]);
-    assert.ok(!events.some(([action]) => action !== 'probe-console'));
-  });
-}
+test('carries the previous official Jcode into the update', async t => {
+  const { ctx, run, stageOptions, oldReceiptFile } = fixture(t, { stockInstalled: true });
+  const before = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
+  await run();
+  assert.deepEqual(stageOptions, [{ jcode: {
+    file: win32.join(ctx.binDir, 'jcode.exe'), sha256: before.sha256['jcode.exe'], tag: jcodeTag, versionOutput: nextJcodeVersion,
+  } }]);
+});
 
-test('rechecks the approved registry immediately before cutover after a source build', async t => {
-  const { config, events, run } = fixture(t);
-  config.release = false;
-  config.beforeBuild = () => config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
-  await assert.rejects(run(), /registry or Daemon changed while preparing/);
-  assert.deepEqual(events.map(([action]) => action), ['probe-console', 'source']);
+test('a previous install without an official Jcode downloads it', async t => {
+  const { run, stageOptions } = fixture(t);
+  await run();
+  assert.deepEqual(stageOptions, [{ jcode: undefined }]);
+});
+
+test('reports already-current only after a confirmed refresh', async t => {
+  const { events, run } = fixture(t, { same: true });
+  const unconfirmed = await run('unconfirmed');
+  assert.deepEqual([unconfirmed.UpdateCheck, unconfirmed.NoOp, unconfirmed.SkillRefresh], ['current-unconfirmed', true, 'unconfirmed']);
+  const confirmed = await run('confirmed');
+  assert.deepEqual([confirmed.UpdateCheck, confirmed.SkillRefresh], ['already-current', 'confirmed']);
+  assert.ok(!events.some(([action]) => ['stop-daemon', 'start', 'nsis'].includes(action)));
 });
