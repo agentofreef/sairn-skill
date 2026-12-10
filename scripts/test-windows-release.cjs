@@ -59,6 +59,7 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
   }
   const files = new Map([[stage, { ownerOnly: true }], [win32.join(windows.systemDir, 'curl.exe'), {}]]);
   const events = [];
+  const downloads = [];
   const faults = { receipt: 'absent', productVersion: `${version}.0`, responses: {} };
   const ctx = {
     arch, windows, stage, desktopDir, binFiles, plan: { jcode: { tag: jcodeTag, targets: { [`windows-${arch}`]: jcodeTarget } } },
@@ -95,6 +96,7 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
       assert.equal(args[args.indexOf('--write-out') + 1], '%{size_download}');
       const destination = args[args.indexOf('--output') + 1];
       events.push(['download', url]);
+      downloads.push({ args, timeout: options.timeout, env: options.env });
       const fault = faults.responses[url] ?? {};
       if (fault.status) {
         if (fault.partial) files.set(destination, { hash: 'e'.repeat(64) });
@@ -175,7 +177,7 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
       return '';
     },
   };
-  return { ctx, pin, jcodeTarget, jcodeUrl, runtimeName, desktopName, files, events, faults, desktopApp };
+  return { ctx, pin, jcodeTarget, jcodeUrl, runtimeName, desktopName, files, events, downloads, faults, desktopApp };
 }
 
 test('pinnedRelease builds every URL from the pin bases', () => {
@@ -207,6 +209,31 @@ test('a partial file from a failed location never survives the next one', () => 
   faults.responses[primaryBase + runtimeName] = { status: 28, partial: true };
   stageRelease(ctx, releasePlan(ctx, pin));
   assert.equal(files.get(win32.join(ctx.stage, 'release', runtimeName)).hash, runtimeHash);
+});
+
+test('a stalled download is retried, and a slow one that still moves is not cut off', () => {
+  const { ctx, pin, downloads } = fixture();
+  stageRelease(ctx, releasePlan(ctx, pin));
+  assert.equal(downloads.length, 3);
+  for (const { args, timeout } of downloads) {
+    const value = flag => args[args.indexOf(flag) + 1];
+    assert.deepEqual([value('--speed-limit'), value('--speed-time')], ['1024', '60']);
+    assert.equal(value('--retry'), '2');
+    assert(args.includes('--retry-all-errors'));
+    // The 124 MB Jcode must finish at 70 KB/s, and the process limit must outlast every attempt.
+    assert(Number(value('--max-time')) >= 1800);
+    assert(timeout > 3 * Number(value('--max-time')) * 1000);
+  }
+});
+
+test("downloads use the proxy from the person's shell", t => {
+  const saved = process.env.HTTPS_PROXY;
+  process.env.HTTPS_PROXY = 'http://proxy.example:8080';
+  t.after(() => { if (saved === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = saved; });
+  const { ctx, pin, downloads } = fixture();
+  stageRelease(ctx, releasePlan(ctx, pin));
+  assert.equal(downloads.length, 3);
+  for (const { env } of downloads) assert.equal(env?.HTTPS_PROXY, 'http://proxy.example:8080');
 });
 
 test('rejects when no location serves the pinned bytes', () => {

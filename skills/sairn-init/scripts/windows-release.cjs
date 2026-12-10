@@ -173,11 +173,19 @@ function requirePath(ctx, file, options) {
   if (!ctx.checkPath(file, options)) throw new Error(`Missing release path: ${win32.basename(file)}.`);
 }
 
+// Network children reach the network the way the person's shell does. Windows environment
+// names are case-insensitive, so the upper-case names also find lower-case ones.
+const proxyVariables = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY'];
+
+function pick(names, env = process.env) {
+  return Object.fromEntries(names.filter(name => env[name]).map(name => [name, env[name]]));
+}
+
 function curl(ctx, args, timeout) {
   const file = win32.join(ctx.windows.systemDir, 'curl.exe');
   requirePath(ctx, file);
   return ctx.run(file, ['-q', '--fail', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15', ...args], {
-    cwd: ctx.windows.systemDir, timeout, allowFailure: true,
+    cwd: ctx.windows.systemDir, timeout, allowFailure: true, env: { ...ctx.env, ...pick(proxyVariables) },
   });
 }
 
@@ -275,15 +283,21 @@ function assertSigner(ctx, file, signer) {
   if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
 
-// Try each release location in order. curl overwrites the destination, so a partial
-// file from a failed location never survives a later successful one.
-function download(ctx, asset, destination, seconds = 300) {
+// A transfer under 1 KB/s for a minute is aborted and retried; curl discards a failed
+// attempt's output first. An attempt may take 30 minutes, so a slow but moving download
+// (the 124 MB Jcode needs 70 KB/s) is not cut off.
+const transfer = ['--speed-limit', '1024', '--speed-time', '60', '--max-time', '1800', '--retry', '2', '--retry-all-errors'];
+const transferTimeout = 3 * 1800_000 + 60_000;
+
+// Try each release location in order. A file is used only after it matches the pinned
+// size and SHA-256, so a partial file from a failed location can never be accepted.
+function download(ctx, asset, destination) {
   if (ctx.checkPath(destination, { missing: true })) throw new Error('A release download destination already exists.');
   const sizeLimit = asset.size === undefined ? [] : ['--max-filesize', String(asset.size), '--write-out', '%{size_download}'];
   const failures = [];
   for (const url of asset.urls) {
-    const result = curl(ctx, ['--location', '--max-redirs', '4', '--proto-redir', '=https', '--max-time', String(seconds),
-      ...sizeLimit, '--output', destination, '--', url], (seconds + 5) * 1000);
+    const result = curl(ctx, ['--location', '--max-redirs', '4', '--proto-redir', '=https', ...transfer,
+      ...sizeLimit, '--output', destination, '--', url], transferTimeout);
     if (result.status !== 0) { failures.push(`${url} (curl exit ${result.status})`); continue; }
     if (asset.size !== undefined && result.stdout !== String(asset.size)) { failures.push(`${url} (size mismatch)`); continue; }
     if (!ctx.checkPath(destination, { missing: true }) || ctx.hash(destination) !== asset.sha256) {
@@ -438,5 +452,5 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
   return win32.join(ctx.desktopDir, 'sairn-desktop.exe');
 }
 
-module.exports = { releasePlan, pinnedRelease, curl, stageRelease, verifyInstalledDesktop, installDesktop,
+module.exports = { releasePlan, pinnedRelease, curl, proxyVariables, pick, stageRelease, verifyInstalledDesktop, installDesktop,
   readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, rejected };
