@@ -71,7 +71,7 @@ function host() {
       stdio: io === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
     });
     if (result.error || result.status === null) {
-      throw Object.assign(new Error(`Could not run ${basename(file)} (${result.error?.code || 'Windows process error'}).`), { processError: true });
+      throw Object.assign(new Error(`Could not run ${basename(file)} (${result.error?.code || 'Windows process error'}).`), { processError: true, code: result.error?.code });
     }
     const stdout = result.stdout?.trim() || '';
     const stderr = result.stderr?.trim() || '';

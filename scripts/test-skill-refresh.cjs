@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { skillScope, refreshSkill, probeFreshness, updateStage1 } = require('../skills/sairn-init/scripts/skill-refresh.cjs');
+const { skillScope, refreshSkill, probeFreshness, refreshStage, freshnessStage } = require('../skills/sairn-init/scripts/skill-refresh.cjs');
 const { parseArgs } = require('../skills/sairn-init/scripts/install-windows.cjs');
 const { releaseBases, expectedAssetNames } = require('../skills/sairn-init/scripts/release-pin.cjs');
 
@@ -19,27 +19,54 @@ function pinJson(version) {
   });
 }
 
-test('detects project and global scope', () => {
+const node = 'C:\\Program Files\\nodejs\\node.exe';
+const globalScripts = 'C:\\Users\\me\\.agents\\skills\\sairn-init\\scripts';
+const missing = () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+
+test('detects project scope from a lock that lists sairn-init', () => {
   const scripts = 'C:\\proj\\.agents\\skills\\sairn-init\\scripts';
-  assert.deepEqual(skillScope(scripts, file => file === 'C:\\proj\\skills-lock.json', 'C:\\Users\\me'), { flag: '--project', cwd: 'C:\\proj' });
-  assert.deepEqual(skillScope(scripts, () => false, 'C:\\Users\\me'), { flag: '--global', cwd: 'C:\\Users\\me' });
+  const read = file => (file === 'C:\\proj\\skills-lock.json' ? '{"version":1,"skills":{"sairn-init":{}}}' : missing());
+  assert.deepEqual(skillScope(scripts, read, 'C:\\Users\\me'), { flag: '--project', cwd: 'C:\\proj' });
+  assert.deepEqual(skillScope(scripts, missing, 'C:\\Users\\me'), { flag: '--global', cwd: 'C:\\Users\\me' });
 });
 
-test('runs the pinned skills CLI without prompting', () => {
+test('a skills-lock.json without sairn-init above a global install keeps it global', () => {
+  const read = file => (file === 'C:\\Users\\me\\skills-lock.json' ? '{"version":1,"skills":{"bilibili-cli":{}}}' : missing());
+  assert.deepEqual(skillScope(globalScripts, read, 'C:\\Users\\me'), { flag: '--global', cwd: 'C:\\Users\\me' });
+});
+
+test('runs the pinned skills CLI without prompting, with the shell proxy and telemetry opt-out', () => {
   const calls = [];
   const ctx = { env: { Path: 'C:\\Windows' }, run: (file, args, options) => { calls.push({ file, args, options }); return { status: 0, stdout: 'ok', stderr: '' }; } };
-  const node = 'C:\\Program Files\\nodejs\\node.exe';
   const result = refreshSkill(ctx, { flag: '--global', cwd: 'C:\\Users\\me' },
-    { execPath: node, exists: () => true, env: { HTTPS_PROXY: 'http://127.0.0.1:7890', SECRET: 'x' } });
+    { execPath: node, exists: () => true, env: { HTTPS_PROXY: 'http://127.0.0.1:7890', DO_NOT_TRACK: '1', SECRET: 'x' } });
   assert.equal(result.ok, true);
   assert.equal(calls[0].file, node);
   assert.deepEqual(calls[0].args, ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js', '--yes',
     'skills@1.10.1', 'update', 'sairn', 'sairn-init', '--global', '-y']);
   assert.equal(calls[0].options.cwd, 'C:\\Users\\me');
   assert.equal(calls[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(calls[0].options.env.DO_NOT_TRACK, '1');
   assert.equal(calls[0].options.env.SECRET, undefined);
   assert.deepEqual(refreshSkill(ctx, { flag: '--global', cwd: 'C:\\' }, { execPath: node, exists: () => false, env: {} }),
     { ok: false, detail: 'npm npx-cli.js not found' });
+});
+
+test('a refresh that times out stops the update and is not re-run', () => {
+  const ctx = { env: {}, run: () => { throw Object.assign(new Error('Could not run node.exe (ETIMEDOUT).'), { processError: true, code: 'ETIMEDOUT' }); } };
+  const refreshed = refreshSkill(ctx, { flag: '--global', cwd: 'C:\\Users\\me' }, { execPath: node, exists: () => true, env: {} });
+  assert.equal(refreshed.timedOut, true);
+  const stage = refreshStage(ctx, { scriptDir: globalScripts, refresh: () => refreshed });
+  assert.equal(stage.env, undefined);
+  assert.equal(stage.report.Status, 'skill-refresh-failed');
+  assert.match(stage.report.Detail, /did not finish/);
+  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init --global -y$/);
+  assert.equal(typeof stage.report.Directory, 'string');
+});
+
+test('stage 1 hands over to the refreshed file through a fixed contract', () => {
+  const stage = refreshStage({}, { scriptDir: globalScripts, refresh: () => ({ ok: true, detail: 'All global skills are up to date' }) });
+  assert.deepEqual(stage, { env: { SAIRN_SKILL_REFRESHED: '1', SAIRN_SKILL_REFRESH_DETAIL: 'All global skills are up to date' } });
 });
 
 test('treats an older remote pin as confirmed and a newer one as stale', () => {
@@ -50,38 +77,40 @@ test('treats an older remote pin as confirmed and a newer one as stale', () => {
   assert.deepEqual(probeFreshness({}, '0.2.9', { fetch: served('0.2.10') }), { state: 'stale', remoteVersion: '0.2.10' });
 });
 
+test("main's pin in a newer format still shows that a newer version exists", () => {
+  const newer = JSON.stringify({ schema: 2, version: '0.3.0', somethingNew: true });
+  assert.deepEqual(probeFreshness({}, '0.2.52', { fetch: () => ({ status: 0, stdout: newer }) }), { state: 'stale', remoteVersion: '0.3.0' });
+});
+
 test('an unreachable or malformed remote pin is unconfirmed', () => {
-  for (const response of [{ status: 6, stdout: '' }, { status: 0, stdout: '<html>' }, { status: 0, stdout: '{"schema":1}' }]) {
+  for (const response of [{ status: 6, stdout: '' }, { status: 0, stdout: '<html>' }, { status: 0, stdout: '{"schema":1}' }, { status: 0, stdout: '{"version":"0.3"}' }]) {
     assert.deepEqual(probeFreshness({}, '0.2.52', { fetch: () => response }), { state: 'unconfirmed', remoteVersion: null });
   }
 });
 
-test('a successful but ineffective refresh is reported, not installed', () => {
-  const stage = updateStage1({}, {
-    scriptDir: 'C:\\Users\\me\\.agents\\skills\\sairn-init\\scripts',
-    refresh: () => ({ ok: true, detail: 'All global skills are up to date' }),
-    localPin: () => ({ version: '0.2.52' }),
-    probe: () => ({ state: 'stale', remoteVersion: '0.2.53' }),
+test('stage 2 reads the refreshed pin itself and reports a refresh that did not take effect', () => {
+  const check = freshnessStage({}, {
+    scriptDir: globalScripts, localPin: () => ({ version: '0.2.52' }), probe: () => ({ state: 'stale', remoteVersion: '0.2.53' }),
+    env: { SAIRN_SKILL_REFRESH_DETAIL: 'All global skills are up to date' },
   });
-  assert.equal(stage.reexec, undefined);
-  assert.equal(stage.report.Status, 'skill-refresh-failed');
-  assert.equal(stage.report.LocalPinVersion, '0.2.52');
-  assert.equal(stage.report.RemoteVersion, '0.2.53');
-  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init --(global|project) -y$/);
+  assert.equal(check.freshness, undefined);
+  assert.equal(check.report.Status, 'skill-refresh-failed');
+  assert.deepEqual([check.report.LocalPinVersion, check.report.RemoteVersion, check.report.Detail],
+    ['0.2.52', '0.2.53', 'All global skills are up to date']);
+  assert.match(check.report.Command, /^npx\.cmd skills update sairn sairn-init --global -y$/);
+  assert.equal(typeof check.report.Directory, 'string');
 });
 
-test('a confirmed or unconfirmed check re-runs the updater once', () => {
+test('stage 2 passes a confirmed or unconfirmed check to the update', () => {
   for (const state of ['confirmed', 'unconfirmed']) {
-    const stage = updateStage1({}, { scriptDir: 'C:\\s', refresh: () => ({ ok: false, detail: '' }), localPin: () => ({ version: '0.2.52' }), probe: () => ({ state, remoteVersion: null }) });
-    assert.deepEqual(stage, { reexec: state });
+    const check = freshnessStage({}, { scriptDir: globalScripts, localPin: () => ({ version: '0.2.52' }), probe: () => ({ state, remoteVersion: null }), env: {} });
+    assert.deepEqual(check, { freshness: state });
   }
 });
 
-test('the re-run never refreshes again', () => {
-  assert.deepEqual(parseArgs(['--update']), { mode: 'update', stage: 1 });
-  assert.deepEqual(parseArgs(['--update', '--skill-check=confirmed']), { mode: 'update', stage: 2, freshness: 'confirmed' });
-  assert.deepEqual(parseArgs(['--update', '--skill-check=unconfirmed']), { mode: 'update', stage: 2, freshness: 'unconfirmed' });
-  assert.throws(() => parseArgs(['--update', '--skill-check=stale']), /Use install-windows\.cjs/);
+test('the re-run is plain --update, and a hand-written skill check is refused', () => {
+  assert.deepEqual(parseArgs(['--update']), { mode: 'update' });
+  assert.throws(() => parseArgs(['--update', '--skill-check=confirmed']), /Use install-windows\.cjs/);
   assert.deepEqual(parseArgs(['--install', '--release-only']), { mode: 'install' });
   assert.deepEqual(parseArgs([]), { mode: 'preview' });
 });

@@ -228,7 +228,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       if (config.latestError) throw config.latestError;
       const version = config.selectedVersion ?? config.releaseVersion;
       const tag = `runtime-v${version}`;
-      return { version, tag, notes: `${notesBase}/${tag}`, plan() {
+      return { version, tag, notes: `${notesBase}/${tag}`, fresh: config.fresh === true, plan() {
         checks.plans++;
         if (config.planError) throw config.planError;
         if (!config.release) throw rejected('Incomplete published platform package.');
@@ -273,7 +273,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     },
   };
   const build = {
-    ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); },
+    ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); config.afterPrerequisites?.(); },
   };
   async function freshInstall({ releaseOnly = true } = {}) {
     assert.equal(entries.size, 0);
@@ -774,6 +774,41 @@ test('an unconfirmed NSIS wait retains the previous install and registry evidenc
   assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
   assert.ok(!events.some(([action, from, to]) => action === 'source' || (action === 'move' &&
     (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-')))));
+});
+
+test('an update with nothing installed is fresh setup, which the pin must enable', async t => {
+  const { config, checks, events, run, preparePortable } = fixture(t, { withoutReceipt: true, running: false });
+  preparePortable();
+  config.userPath.raw = config.userPath.expanded = config.userPath.raw.split(';').slice(1).join(';');
+  await assert.rejects(run(), /fresh setup is not enabled for Windows x64/);
+  assert.equal(checks.stages, 0);
+  assert.deepEqual(events, []);
+  config.fresh = true;
+  assert.equal((await run()).UpdateCheck, 'installed-from-release');
+});
+
+for (const defect of ['shared console', 'other Desktop', 'unknown Worker', 'bad registry']) {
+  test(`refuses a release update before any change for ${defect}`, async t => {
+    const { config, ctx, events, checks, createProcess, run } = fixture(t);
+    if (defect === 'shared console') config.console = false;
+    if (defect === 'other Desktop') createProcess(desktop, ctx.desktopExe);
+    if (defect === 'unknown Worker') createProcess('agent-social-worker', 'C:\\Other\\agent-social-worker.exe');
+    if (defect === 'bad registry') config.registry.product.values.push({ name: 'foreign', kind: 'String', value: 'data' });
+    const messages = {
+      'shared console': /dedicated console/, 'other Desktop': /Quit SAIRN Desktop from the tray/, 'unknown Worker': /process identity/,
+      'bad registry': /product registry is not the fixed per-user installation/,
+    };
+    await assert.rejects(run(), messages[defect]);
+    assert.ok(!events.some(([action]) => action !== 'probe-console'));
+    assert.ok(checks.stages <= 1);
+  });
+}
+
+test('rechecks the registry and Daemon immediately before cutover', async t => {
+  const { config, events, run } = fixture(t);
+  config.afterPrerequisites = () => config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
+  await assert.rejects(run(), /registry or Daemon changed while preparing/);
+  assert.deepEqual(events.map(([action]) => action), ['probe-console', 'prerequisites']);
 });
 
 test('carries the previous official Jcode into the update', async t => {

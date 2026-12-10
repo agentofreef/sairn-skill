@@ -411,7 +411,7 @@ function checkReleaseInstallPath(ctx, userPath, version) {
   if (jcode && !jcodeReady && !(portableBin && samePath(jcode, join(portableBin, 'jcode.exe')))) {
     throw new Error('An unrelated jcode command is already on PATH; setup did not shadow it.');
   }
-  return !sairnReady || !jcodeReady;
+  return { repair: !sairnReady || !jcodeReady, portable: Boolean(portableBin) };
 }
 
 function runningDaemon(ctx, version) {
@@ -717,9 +717,13 @@ async function update(ctx, release, build, initial, userPath, { freshness = 'unc
   const previous = initial.runtime ? installedSuite(ctx, release) : null;
   const selected = release.pinnedRelease(ctx);
   if (!previous) {
-    checkReleaseInstallPath(ctx, userPath, selected.version);
+    const { portable } = checkReleaseInstallPath(ctx, userPath, selected.version);
     if (!initial.runtime) {
       const baseline = legacyPreflight(ctx, selected.version);
+      // With no portable copy and no registered Desktop there is nothing to update: this is fresh setup.
+      if (!portable && !baseline.digests && !selected.fresh) {
+        throw new Error(`No SAIRN installation was found to update, and fresh setup is not enabled for Windows ${ctx.arch} in this release pin; native acceptance is pending.`);
+      }
       const candidate = stageVerifiedRelease(ctx, release, selected.plan());
       build.ensureRuntimeTools(ctx);
       userPath = registryPath(ctx);
@@ -736,7 +740,7 @@ async function update(ctx, release, build, initial, userPath, { freshness = 'unc
   }
   const order = compareVersions(selected.version, previous.version);
   if (order <= 0) {
-    const repairPath = order === 0 && checkReleaseInstallPath(ctx, userPath, previous.version);
+    const repairPath = order === 0 && checkReleaseInstallPath(ctx, userPath, previous.version).repair;
     if (!repairPath) assertUpdatePath(ctx, userPath);
     verifyRegistry(ctx, registry(ctx), previous.version, { fromRelease: Boolean(previous.releaseTag) });
     const daemon = runningDaemon(ctx, previous.version);
@@ -836,13 +840,9 @@ async function install(ctx, release, build, initial, userPath, ready) {
   };
 }
 
-// --update runs in two stages: stage 1 refreshes the Skills and re-runs this file from disk;
-// stage 2 (--skill-check=...) installs the refreshed pin and never refreshes again.
 function parseArgs(args) {
   if (!args.length) return { mode: 'preview' };
-  if (args.length === 1 && args[0] === '--update') return { mode: 'update', stage: 1 };
-  const freshness = args.length === 2 && args[0] === '--update' && /^--skill-check=(confirmed|unconfirmed)$/.exec(args[1])?.[1];
-  if (freshness) return { mode: 'update', stage: 2, freshness };
+  if (args.length === 1 && args[0] === '--update') return { mode: 'update' };
   if (args[0] === '--install' && (args.length === 1 || (args.length === 2 && args[1] === '--release-only'))) return { mode: 'install' };
   throw new Error('Use install-windows.cjs with --update, --install, or no argument to preview.');
 }
@@ -864,13 +864,22 @@ async function main(args) {
     stateDir: join(localAppData, 'agent-social', 'runtime'),
   });
   if (ctx.binDir.includes(';')) throw new Error('Cannot safely add this install path to PATH.');
-  if (command.stage === 1) {
-    const stage = require('./skill-refresh.cjs').updateStage1(ctx);
-    if (stage.report) return stage.report;
-    const child = spawnSync(process.execPath, [__filename, '--update', `--skill-check=${stage.reexec}`], { stdio: 'inherit' });
-    if (child.error) throw child.error;
-    process.exitCode = child.status ?? 1;
-    return null;
+  let freshness;
+  if (updating) {
+    // --update refreshes the Skills, then re-runs the refreshed file from disk, which checks the
+    // refreshed pin. The re-run's arguments and environment are a fixed contract (skill-refresh.cjs).
+    const refresh = require('./skill-refresh.cjs');
+    if (process.env[refresh.refreshed] !== '1') {
+      const stage = refresh.refreshStage(ctx);
+      if (stage.report) return stage.report;
+      const child = spawnSync(process.execPath, [__filename, '--update'], { stdio: 'inherit', env: { ...process.env, ...stage.env } });
+      if (child.error) throw child.error;
+      process.exitCode = child.status ?? 1;
+      return null;
+    }
+    const check = refresh.freshnessStage(ctx);
+    if (check.report) return check.report;
+    freshness = check.freshness;
   }
   const userPath = registryPath(ctx);
   if (!updating) {
@@ -896,7 +905,7 @@ async function main(args) {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     ctx.newPrivate(ctx.stage);
     try {
-      return await (updating ? update(ctx, release, build, initial, userPath, { freshness: command.freshness })
+      return await (updating ? update(ctx, release, build, initial, userPath, { freshness })
         : install(ctx, release, build, initial, userPath, ready));
     }
     finally {
