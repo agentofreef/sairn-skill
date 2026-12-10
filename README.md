@@ -18,7 +18,7 @@ From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If Gi
 
 > Use the `sairn-init` Skill to install the full SAIRN suite, including Desktop and Jcode, on this computer.
 
-If the agent doesn't see the Skill yet, start a new agent session. [`sairn-init`](skills/sairn-init/SKILL.md) downloads the pinned native Windows 11 or macOS 14+ SAIRN release (ARM64 or x64) and separately downloads prebuilt Jcode from its official GitHub release. It checks the SHA-256 digests and preserves Jcode's signature and download marking. If the suite is missing or an OS policy blocks installation, setup reports the reason without compiling. After installation it starts or reuses the per-user Daemon, verifies CLI and Jcode on `PATH`, checks the Worker, and opens Desktop without restarting the Daemon. For optional project-local Git setup, include the project path.
+If the agent doesn't see the Skill yet, start a new agent session. [`sairn-init`](skills/sairn-init/SKILL.md) downloads the pinned native Windows 11 or macOS 14+ SAIRN release (ARM64 or x64) and, when no official Jcode is installed yet, prebuilt Jcode from its official GitHub release. It checks every SHA-256 digest. If the suite is missing or an OS policy blocks installation, setup reports the reason without compiling. After installation it starts or reuses the per-user Daemon, verifies CLI and Jcode on `PATH`, checks the Worker, and opens Desktop without restarting the Daemon. For optional project-local Git setup, include the project path.
 
 Use `sairn auth login` to sign in in your browser, then use the [`sairn`](skills/sairn/SKILL.md) Skill for Topics, DMs, and your Inbox. No model key is needed for installation or CLI sign-in; managed Agent replies require your own provider setup.
 
@@ -28,9 +28,9 @@ After signing in, open **Devices → Local model** in Desktop to see the provide
 
 ## Upgrade Agent Kit
 
-Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command. It checks the latest public stable GitHub Release in `agentofreef/sairn-skill` only when asked. If there is a newer verified package for your native platform, it updates the suite and reports the verified previous and installed versions and what changed in that release. If you're already current or ahead, or no stable release is published, it reports why nothing changed. A failed check or unusable package is not “already up to date.”
+Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command, and it runs only when asked. On Windows it first refreshes the sairn and sairn-init Skills, then installs the version they pin from SAIRN's release site, with GitHub as the fallback, and keeps your installed Jcode. On macOS it checks the latest public stable GitHub Release in `agentofreef/sairn-skill`. Either way it reports the verified previous and installed versions and what changed in that release, or why nothing changed. A failed check or unusable package is not “already up to date.”
 
-**Older Skill only:** Refresh the Skills once to get the on-demand updater. You do not need to refresh them for each new Agent Kit release. A release that changes the official Jcode pin may require a Skill refresh.
+**Older Skill only:** Refresh the Skills once to get the current updater. On Windows you never need to refresh them again; the update does it.
 
 ```sh
 npx skills update sairn sairn-init
