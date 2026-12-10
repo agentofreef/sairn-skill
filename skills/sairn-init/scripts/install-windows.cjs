@@ -1,5 +1,6 @@
 'use strict';
 
+const { spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const { dirname, join } = require('node:path').win32;
@@ -835,12 +836,20 @@ async function install(ctx, release, build, initial, userPath, ready) {
   };
 }
 
+// --update runs in two stages: stage 1 refreshes the Skills and re-runs this file from disk;
+// stage 2 (--skill-check=...) installs the refreshed pin and never refreshes again.
+function parseArgs(args) {
+  if (!args.length) return { mode: 'preview' };
+  if (args.length === 1 && args[0] === '--update') return { mode: 'update', stage: 1 };
+  const freshness = args.length === 2 && args[0] === '--update' && /^--skill-check=(confirmed|unconfirmed)$/.exec(args[1])?.[1];
+  if (freshness) return { mode: 'update', stage: 2, freshness };
+  if (args[0] === '--install' && (args.length === 1 || (args.length === 2 && args[1] === '--release-only'))) return { mode: 'install' };
+  throw new Error('Use install-windows.cjs with --update, --install, or no argument to preview.');
+}
+
 async function main(args) {
-  const releaseOnly = args.length === 2 && args.includes('--install') && args.includes('--release-only');
-  const updating = args.length === 1 && args[0] === '--update';
-  if (args.length && !updating && !releaseOnly && (args.length !== 1 || args[0] !== '--install')) {
-    throw new Error('Use install-windows.cjs with --update, --install [--release-only], or no argument to preview.');
-  }
+  const command = parseArgs(args);
+  const updating = command.mode === 'update';
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 12)) throw new Error('Use a native Node.js LTS (22.12 or newer).');
   const release = require('./windows-release.cjs');
@@ -855,6 +864,14 @@ async function main(args) {
     stateDir: join(localAppData, 'agent-social', 'runtime'),
   });
   if (ctx.binDir.includes(';')) throw new Error('Cannot safely add this install path to PATH.');
+  if (command.stage === 1) {
+    const stage = require('./skill-refresh.cjs').updateStage1(ctx);
+    if (stage.report) return stage.report;
+    const child = spawnSync(process.execPath, [__filename, '--update', `--skill-check=${stage.reexec}`], { stdio: 'inherit' });
+    if (child.error) throw child.error;
+    process.exitCode = child.status ?? 1;
+    return null;
+  }
   const userPath = registryPath(ctx);
   if (!updating) {
     checkCommandPaths(ctx, ctx.env.Path || '');
@@ -879,7 +896,8 @@ async function main(args) {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     ctx.newPrivate(ctx.stage);
     try {
-      return await (updating ? update(ctx, release, build, initial, userPath) : install(ctx, release, build, initial, userPath, ready));
+      return await (updating ? update(ctx, release, build, initial, userPath, { freshness: command.freshness })
+        : install(ctx, release, build, initial, userPath, ready));
     }
     finally {
       if (!ctx.recoveryDirectory) {
@@ -891,10 +909,10 @@ async function main(args) {
 }
 
 if (require.main === module) {
-  main(process.argv.slice(2)).then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {
+  main(process.argv.slice(2)).then(result => { if (result) console.log(JSON.stringify(result, null, 2)); }).catch(error => {
     console.error(`Windows setup stopped: ${error.message}`);
     process.exitCode = 1;
   });
 }
 
-module.exports = { install, update, receiptFiles, startProgram, verifyReceipt, verifyVersions };
+module.exports = { install, update, parseArgs, receiptFiles, startProgram, verifyReceipt, verifyVersions };
