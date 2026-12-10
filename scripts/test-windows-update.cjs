@@ -22,6 +22,7 @@ const officialJcodeSha256 = createHash('sha256').update(officialJcode).digest('h
 const binFiles = ['sairn.exe', 'agent-social-runtime.exe', 'agent-social-worker.exe', 'jcode.exe'];
 const runtime = 'agent-social-runtime';
 const desktop = 'sairn-desktop';
+const notesBase = 'https://github.com/agentofreef/sairn-skill/releases/tag';
 
 function fixture(t, { oldSigned = true, running = true, same = false, stockInstalled = same, withoutReceipt = false, hashOnly = false } = {}) {
   const scratch = fs.mkdtempSync(join(tmpdir(), 'sairn-update-'));
@@ -64,6 +65,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   };
   const entries = new Map();
   const events = [];
+  const checks = { lookups: 0, plans: 0, stages: 0 };
   let prevPid;
   let nextPid = 200;
   const version = file => fs.readFileSync(file, 'utf8').split('|')[0];
@@ -204,17 +206,32 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   };
 
   const release = {
-    stageRelease() {
+    latestRelease() {
+      checks.lookups++;
+      if (config.latestError) throw config.latestError;
+      if (config.noLatest) return null;
+      const version = config.selectedVersion ?? config.releaseVersion;
+      const tag = `runtime-v${version}`;
+      return { version, tag, notes: `${notesBase}/${tag}`, plan() {
+        checks.plans++;
+        if (config.planError) throw config.planError;
+        if (!config.release) throw rejected('Incomplete published platform package.');
+        return { version };
+      } };
+    },
+    stageRelease(_, plan) {
+      checks.stages++;
+      if (config.stageError) throw config.stageError;
       const dir = path('update-stage', 'release');
       const bin = win32.join(dir, 'bin');
       const stagedDesktop = win32.join(dir, 'installer-image');
       const suiteVersion = config.releaseVersion;
+      assert.equal(plan.version, suiteVersion);
       const family = suiteVersion === oldVersion ? 'old' : 'signed';
       writeBin(bin, suiteVersion, nextJcodeVersion, family);
       if (config.tamperStagedJcode) put(win32.join(bin, 'jcode.exe'), 'unexpected executable');
       writeDesktop(stagedDesktop, suiteVersion, true, family);
       const pins = desktopPins(stagedDesktop);
-      if (config.wrongSigner) pins.AppSignerSha256 = '0'.repeat(64);
       return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin,
         jcodeTag, jcodeVersion: nextJcodeVersion, jcodeSha256: officialJcodeSha256, desktopPins: pins };
     },
@@ -272,10 +289,8 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   function quitDesktop() {
     for (const [pid, item] of entries) if (item.name === desktop) entries.delete(pid);
   }
-  const run = () => update(ctx, release, build, { runtime: true, desktop: true }, userPath,
-    config.release ? { plan: { version: config.releaseVersion } } : { rejected: 'public release metadata unavailable', version: config.selectedVersion });
-  function recovered() {
-    assert.equal(ctx.recoveryDirectory, null);
+  const run = () => update(ctx, release, build, { runtime: true, desktop: true }, userPath);
+  function previousIntact() {
     assert.deepEqual(config.registry, originalRegistry);
     assert.equal(fs.readFileSync(oldReceiptFile, 'utf8'), JSON.stringify(oldReceipt));
     for (const [name, file] of Object.entries(oldFiles)) assert.equal(digest(file), oldReceipt.sha256[name]);
@@ -283,15 +298,19 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     assert.equal(daemons.length, Number(running));
     if (running) assert.equal(daemons[0].version, oldVersion);
   }
+  function recovered() {
+    assert.equal(ctx.recoveryDirectory, null);
+    previousIntact();
+  }
   assertPreserved = () => {
     for (const file of [stateFile, agentFile, modelFile]) assert.equal(fs.readFileSync(local(file), 'utf8'), `previous:${file}`);
     assert.deepEqual(config.userPath, userPath);
   };
-  return { ctx, config, events, run, put, exists, createProcess, recovered, prevPid, oldReceiptFile, freshInstall, quitDesktop, release };
+  return { ctx, config, events, checks, run, put, exists, createProcess, previousIntact, recovered, prevPid, oldReceiptFile, freshInstall, quitDesktop, release };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
-  const { config, events, run } = fixture(t);
+  const { config, events, checks, run } = fixture(t);
   const result = await run();
   assert.equal(result.Origin, 'pinned-release');
   assert.equal(result.PreviousVersion, oldVersion);
@@ -299,10 +318,14 @@ test('updates a running signed suite and records the actual Jcode and exact vers
   assert.equal(result.Jcode, nextJcodeVersion);
   assert.notEqual(result.PreviousJcodeSha256, result.JcodeSha256);
   assert.equal(result.ReleaseTag, `runtime-v${nextVersion}`);
+  assert.equal(result.LatestReleaseTag, result.ReleaseTag);
+  assert.equal(result.ReleaseNotes, `${notesBase}/${result.ReleaseTag}`);
+  assert.equal(result.UpdateCheck, 'updated');
   assert.equal(result.Daemon.version, nextVersion);
   assert.equal(result.Desktop.window, true);
   assert.equal(result.NoOp, false);
   assert.ok(config.registry.uninstall);
+  assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 1 });
   assert.deepEqual(events.filter(([action]) => action !== 'move').map(([action]) => action),
     ['probe-console', 'prerequisites', 'probe-console', 'stop-daemon', 'registry-write', 'nsis', 'start', 'start']);
 });
@@ -345,39 +368,94 @@ for (const [directory, name] of [['binDir', 'jcode.exe'], ['desktopDir', 'licens
 }
 
 test('a verified upstream source no-op keeps the Daemon stopped and refuses changed executable bytes', async testContext => {
-  const { ctx, config, events, run, put } = fixture(testContext, { oldSigned: false, running: false, stockInstalled: true });
-  config.release = false;
-  ctx.plan.source.tag = `source-v${oldVersion}`;
-  ctx.plan.source.commit = oldCommit;
-  assert.equal((await run()).NoOp, true);
+  const { ctx, config, events, checks, run, put } = fixture(testContext, { oldSigned: false, running: false, stockInstalled: true });
+  config.selectedVersion = oldVersion;
+  ctx.plan.source.enabled = false;
+  const result = await run();
+  assert.equal(result.UpdateCheck, 'already-current');
+  assert.equal(result.Daemon, null);
   put(win32.join(ctx.binDir, 'jcode.exe'), 'tampered');
   await assert.rejects(run(), /Installed file does not match its receipt: jcode.exe/);
+  assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
   assert.deepEqual(events, []);
 });
 
-for (const withoutReceipt of [false, true]) {
-  test(`exact signed no-op ${withoutReceipt ? 'backfills a verified legacy receipt' : 'without mutation'}`, async t => {
-    const { events, run, exists, oldReceiptFile } = fixture(t, { same: true, withoutReceipt });
-    assert.equal(exists(oldReceiptFile), !withoutReceipt);
+for (const [state, selectedVersion, expected] of [
+  ['tag is equal', oldVersion, 'already-current'], ['tag is older', '1.1.99', 'installed-newer'], ['no published release', null, 'no-release'],
+]) {
+  test(`verified no-op without downloads or mutation when ${state}`, async testContext => {
+    const { config, checks, events, run, oldReceiptFile, prevPid, previousIntact } = fixture(testContext, { same: true });
+    config.selectedVersion = selectedVersion;
+    config.noLatest = selectedVersion === null;
+    const receiptMtime = fs.lstatSync(oldReceiptFile, { bigint: true }).mtimeNs;
     const result = await run();
     assert.equal(result.NoOp, true);
+    assert.equal(result.UpdateCheck, expected);
+    assert.equal(result.LatestReleaseTag, selectedVersion && `runtime-v${selectedVersion}`);
+    assert.equal(result.ReleaseNotes, null);
     assert.equal(result.Version, oldVersion);
-    assert.equal(exists(oldReceiptFile), true);
+    assert.equal(result.Daemon.pid, prevPid);
+    assert.equal(fs.lstatSync(oldReceiptFile, { bigint: true }).mtimeNs, receiptMtime);
+    assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
     assert.deepEqual(events, []);
+    previousIntact();
   });
 }
 
-test('does not claim a signed no-op without verifying the selected signing pins', async t => {
-  const { config, events, run } = fixture(t, { same: true });
-  config.wrongSigner = true;
+test('compares versions numerically before planning a newer release', async testContext => {
+  const { config, run } = fixture(testContext, { running: false });
+  config.releaseVersion = '1.2.10';
+  const result = await run();
+  assert.equal(result.UpdateCheck, 'updated');
+  assert.equal(result.Version, '1.2.10');
+});
+
+test('does not claim a signed no-op without verifying the installed receipt signer pins', async t => {
+  const { checks, events, oldReceiptFile, run, put } = fixture(t, { same: true });
+  const receipt = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
+  receipt.desktopPins.AppSignerSha256 = '0'.repeat(64);
+  put(oldReceiptFile, JSON.stringify(receipt));
   await assert.rejects(run(), /actual selected signers/);
+  assert.deepEqual(checks, { lookups: 0, plans: 0, stages: 0 });
   assert.deepEqual(events, []);
 });
 
-test('does not adopt an unknown older signed installation', async t => {
-  const { events, run } = fixture(t, { withoutReceipt: true });
-  await assert.rejects(run(), /Installed file does not match its receipt/);
+for (const same of [false, true]) {
+  test(`does not adopt an unreceipted installation ${same ? 'even at the latest version' : 'of unknown provenance'}`, async testContext => {
+    const { checks, events, exists, oldReceiptFile, run } = fixture(testContext, { withoutReceipt: true, same });
+    await assert.rejects(run(), /no verifiable receipt; nothing was replaced/);
+    assert.deepEqual(checks, { lookups: 0, plans: 0, stages: 0 });
+    assert.deepEqual(events, []);
+    assert.equal(exists(oldReceiptFile), false);
+  });
+}
+
+for (const [field, message, flags, plans, stages] of [
+  ['latestError', 'GitHub latest release lookup failed (HTTP 429).', {}, 0, 0],
+  ['planError', 'Jcode release metadata could not be verified.', { releaseLookupFailed: true }, 1, 0],
+  ['stageError', 'Windows attachment approval failed.', { policyBlocked: true }, 1, 1],
+  ['stageError', 'Unexpected signing certificate.', { signerRejected: true }, 1, 1],
+]) {
+  test(`does not fall back on ${message}`, async testContext => {
+    const { config, ctx, checks, events, run, previousIntact } = fixture(testContext, { running: false });
+    config[field] = Object.assign(rejected(message), flags);
+    await assert.rejects(run(), { message });
+    assert.deepEqual(checks, { lookups: 1, plans, stages });
+    assert.deepEqual(events, []);
+    assert.equal(ctx.recoveryDirectory, undefined);
+    previousIntact();
+  });
+}
+
+test('an incomplete newer release with source disabled stops without mutation', async testContext => {
+  const { config, ctx, checks, events, run, previousIntact } = fixture(testContext, { running: false });
+  config.release = false;
+  ctx.plan.source.enabled = false;
+  await assert.rejects(run(), /Latest release runtime-v1\.2\.4 is unusable .* No exact public source version is enabled/);
+  assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 0 });
   assert.deepEqual(events, []);
+  assert.equal(ctx.recoveryDirectory, undefined);
+  previousIntact();
 });
 
 test('a confirmed installer error before receipt restores a stopped suite without starting it or falling back', async t => {
@@ -447,6 +525,8 @@ test('a rejected signed payload falls back only after the previous stopped suite
   assert.match(result.ReleaseRejected, /Previous suite verified; Daemon still stopped/);
   assert.equal(result.Origin, 'local-source');
   assert.equal(result.SourceCommit, nextCommit);
+  assert.equal(result.Version, nextVersion);
+  assert.equal(result.ReleaseNotes, `${notesBase}/runtime-v${nextVersion}`);
   assert.equal(result.Jcode, nextJcodeVersion);
   assert.deepEqual(events.find(([action]) => action === 'source'), ['source', oldVersion, undefined]);
 });

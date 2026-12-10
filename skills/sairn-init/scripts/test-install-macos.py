@@ -12,7 +12,7 @@ import tempfile
 import types
 import unittest
 import zipfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -61,6 +61,16 @@ class InstallerTest(unittest.TestCase):
         release = {'enabled': True, 'tag': TAG, 'version': VERSION, 'team_id': TEAM,
                    'targets': {arch: dict(self.target(arch), jcode_sha256=VENDOR_SHA) for arch in ('arm64', 'x64')}}
         return {'release': release, 'source': {'enabled': False}, 'upstream_jcode': self.vendor_manifest()}
+
+    def latest_listing(self, version=VERSION):
+        tag = f'runtime-v{version}'
+        assets = []
+        for arch in ('arm64', 'x64'):
+            for kind in ('runtime', 'desktop'):
+                name = self.target(arch)[kind]['name']
+                url = f'https://github.com/{installer.REPO}/releases/download/{tag}/{name}'
+                assets.append(dict(name=name, browser_download_url=url, digest=f'sha256:{SHA}', state='uploaded'))
+        return dict(tag_name=tag, draft=False, prerelease=False, published_at='2026-12-08T00:00:00Z', assets=assets)
 
     def vendor_manifest(self, machine='arm64', pin=None):
         targets = {target: dict(name=name, sha256=SHA, binary_sha256=VENDOR_SHA if target.startswith('macos-') else SHA)
@@ -375,6 +385,64 @@ class InstallerTest(unittest.TestCase):
             target['runtime']['url'] = 'https://other.example/runtime.tar.gz'
             with self.assertRaisesRegex(ValueError, 'asset pin'):
                 installer.release_target(release, arch)
+
+    def test_latest_github_check_distinguishes_no_release_from_errors(self):
+        listing = self.latest_listing()
+        for status, code, body, expected in (
+                ('200', 0, json.dumps(listing), listing), ('404', 0, '{}', None),
+                ('403', 0, '{}', 'HTTP 403'), ('429', 0, '{}', 'HTTP 429'),
+                ('404', 28, '{}', 'curl exit 28'), ('200', 0, '{', 'valid release metadata'),
+                ('200', 0, json.dumps(dict(listing, tag_name='runtime-v0.2.41-rc.1')), 'stable Agent Kit'),
+                ('200', 0, json.dumps(dict(listing, draft=True)), 'not public and stable'),
+                ('200', 0, json.dumps(dict(listing, prerelease=True)), 'not public and stable'),
+                ('200', 0, json.dumps(dict(listing, published_at='bad')), 'publication time'),
+                ('200', 0, json.dumps(dict(listing, assets='bad')), 'invalid asset list')):
+            with self.subTest(status=status, code=code, expected=expected), patch.object(
+                    installer, 'run', return_value=types.SimpleNamespace(stdout=f'{body}\n{status}', returncode=code)) as curl:
+                if isinstance(expected, str):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        installer.latest_release()
+                else:
+                    self.assertEqual(installer.latest_release(), expected)
+                self.assertEqual(curl.call_args.args[-1], f'https://api.github.com/repos/{installer.REPO}/releases/latest')
+                self.assertNotIn('--location', curl.call_args.args)
+
+    def test_latest_macos_pins_require_exact_native_assets_and_digest(self):
+        listing = self.latest_listing('0.2.99')
+        for machine, arch in installer.ARCHES.items():
+            vendor = self.vendor_pin(machine)
+            pins = installer.latest_macos_pins(listing, self.root, machine, vendor, TEAM)
+            self.assertEqual((pins['tag'], pins['version'], pins['team_id']), ('runtime-v0.2.99', '0.2.99', TEAM))
+            target = installer.release_target(pins, arch)
+            self.assertEqual(target['runtime']['name'], f'sairn-runtime-macos-{arch}.tar.gz')
+            self.assertEqual(target['runtime']['sha256'], SHA)
+            self.assertEqual(target['jcode_sha256'], vendor['binary_sha256'])
+        native, *others = listing['assets']
+        for assets in (others, [native, *listing['assets']], [dict(native, digest=None), *others],
+                       [dict(native, state='new'), *others], [dict(native, browser_download_url='https://example.test'), *others]):
+            with self.subTest(assets=assets), patch.object(installer, 'download') as download:
+                with self.assertRaisesRegex(ValueError, 'GitHub Runtime asset does not match the pin'):
+                    installer.latest_macos_pins(dict(listing, assets=assets), self.root, 'arm64', self.vendor_pin(), None)
+                download.assert_not_called()
+
+    def test_latest_macos_manifest_is_verified_before_using_publisher(self):
+        listing = self.latest_listing()
+        name = 'sairn-release.json'
+        url = f'https://github.com/{installer.REPO}/releases/download/{listing["tag_name"]}/{name}'
+        for version, bundled, checksum_ok, message in (
+                (VERSION, None, True, None), (VERSION, 'OTHER12345', True, 'conflicts'),
+                ('0.2.99', None, True, 'manifest version'), (VERSION, None, False, 'SHA-256 mismatch')):
+            manifest = json.dumps(dict(version=version, macos_team_id=TEAM)).encode()
+            checksum = hashlib.sha256(manifest).hexdigest() if checksum_ok else SHA
+            asset = dict(name=name, browser_download_url=url, state='uploaded', digest=f'sha256:{checksum}', size=len(manifest))
+            with self.subTest(message=message), patch.object(installer, 'download', side_effect=lambda _url, dest, **kw: dest.write_bytes(manifest)) as fetch:
+                args = (dict(listing, assets=[*listing['assets'], asset]), self.root, 'arm64', self.vendor_pin(), bundled)
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        installer.latest_macos_pins(*args)
+                else:
+                    self.assertEqual(installer.latest_macos_pins(*args)['team_id'], TEAM)
+                fetch.assert_called_once_with(url, self.root / name, max_bytes=65536)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS staging path')
     def test_main_remembers_hash_pinned_release_for_next_update(self):
@@ -876,7 +944,7 @@ class InstallerTest(unittest.TestCase):
     def test_source_update_requires_a_tag_at_the_selected_version(self):
         self.assertEqual(installer.source_update_pin(SOURCE, ARGS, VERSION),
                          (dict(tag=SOURCE['tag'], commit=SOURCE['commit']), VERSION))
-        with self.assertRaisesRegex(ValueError, 'not for the selected pinned release version'):
+        with self.assertRaisesRegex(ValueError, 'not for the selected release version'):
             installer.source_update_pin(SOURCE, ARGS, '0.2.41')
         with self.assertRaisesRegex(ValueError, 'requires a tagged stable shared source version'):
             installer.source_update_pin(dict(SOURCE, tag='main'), ARGS, None)
@@ -991,7 +1059,9 @@ class InstallerTest(unittest.TestCase):
             with self.subTest(usage=usage), patch.object(installer, 'checkout_source', return_value=checkout) as fetch, \
                     patch.object(installer, 'build_tools') as tools, patch.object(installer, 'run') as commands, \
                     patch.object(installer, 'download') as download, patch.object(installer, 'home_path'), \
-                    patch.object(installer, 'fingerprints'), patch.object(installer, 'provenance', return_value=origin), \
+                        patch.object(installer, 'latest_release', return_value=self.latest_listing('0.2.45')), \
+                        patch.object(installer, 'stage_release', side_effect=ValueError('release unavailable')), \
+                        patch.object(installer, 'fingerprints'), patch.object(installer, 'provenance', return_value=origin), \
                     patch.object(installer, 'check_update_tools'), patch.object(installer, 'confirm_update_path'), \
                     redirect_stderr(io.StringIO()):
                 for args in (ARGS, standalone):
@@ -1057,38 +1127,43 @@ class InstallerTest(unittest.TestCase):
             desktop.assert_called_once_with(paths[installer.APP])
             handoff.assert_not_called()
 
-    def test_signed_same_version_keeps_only_an_approved_source_install(self):
+    def test_update_does_not_stage_when_installed_is_current_ahead_or_no_release_exists(self):
         program = self.state / 'runtime-releases' / VERSION / installer.RUNTIME
         baseline = (program, {'version': VERSION, 'pid': 43, 'instance': 'current'})
-        paths = installer.update_paths(self.home, program)
         pins = self.pins()
         pins['source'] = SOURCE
-        approved = dict(kind='source', tag=SOURCE['tag'], commit=SOURCE['commit'], jcode=dict(tag=UPSTREAM_TAG, sha256=VENDOR_SHA))
-        for origin, jcode in ((approved, VENDOR_SHA), (dict(approved, commit='2' * 40), VENDOR_SHA), (approved, '3' * 64)):
-            stage = Path(tempfile.mkdtemp(dir=self.root))
-            runtime = stage / 'pinned-release/runtime'
-            suite = ((VERSION, TEAM, runtime, stage / installer.APP), {installer.APP: '4' * 64, 'jcode': SHA})
-            installed = {installer.APP: SHA, 'jcode': jcode}
-            with self.subTest(origin=origin, jcode=jcode), patch.object(installer, 'home_path'), \
-                    patch.object(installer, 'fingerprints', return_value=installed), \
-                    patch.object(installer, 'provenance', return_value=origin), \
-                    patch.object(installer, 'check_update_tools', return_value='patched jcode'), \
-                    patch.object(installer, 'confirm_update_path'), patch.object(installer, 'stage_release'), \
-                    patch.object(installer, 'prepare_update', return_value=suite), \
-                    patch.object(installer, 'signature') as signature, patch.object(installer, 'quarantine_flags'), \
-                    patch.object(installer, 'verify_noop') as noop, patch.object(installer, 'apply_update') as cutover, \
-                    patch.object(installer, 'stage_source') as build:
-                if origin == approved and jcode == VENDOR_SHA:
-                    installer.suite_update(pins, ARGS, stage, 'arm64', self.home, self.state, '/bin/zsh', baseline)
-                    signature.assert_called_once_with(paths['jcode'], None)
-                    noop.assert_called_once_with(runtime / installer.HELPER, origin, 'arm64', self.state,
-                                                 dict(installer.SYSTEM, HOME=str(self.home)), paths, baseline, installed)
-                else:
-                    with self.assertRaisesRegex(ValueError, 'same-version source build does not match'):
-                        installer.suite_update(pins, ARGS, stage, 'arm64', self.home, self.state, '/bin/zsh', baseline)
-                    noop.assert_not_called()
-                cutover.assert_not_called()
-                build.assert_not_called()
+        origin = dict(kind='source', tag=SOURCE['tag'], commit=SOURCE['commit'])
+        for listing, message in ((self.latest_listing(), 'already up to date'),
+                                 (self.latest_listing('0.2.9'), 'no downgrade'), (None, 'No public stable Agent Kit release')):
+            with self.subTest(message=message), patch.object(installer, 'latest_release', return_value=listing), \
+                    patch.object(installer, 'home_path'), patch.object(installer, 'fingerprints'), \
+                    patch.object(installer, 'provenance', return_value=origin), patch.object(installer, 'check_update_tools') as verify, \
+                    patch.object(installer, 'confirm_update_path'), patch.object(installer, 'download') as download, \
+                    patch.object(installer, 'stage_source') as build, patch.object(installer, 'apply_update') as cutover, \
+                    redirect_stdout(io.StringIO()) as output:
+                installer.suite_update(pins, ARGS, self.root, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+                self.assertIn(message, output.getvalue())
+                self.assertIn(f'verified SAIRN {VERSION}', output.getvalue())
+                verify.assert_called_once()
+                for change in (download, build, cutover):
+                    change.assert_not_called()
+
+    def test_update_uses_latest_newer_version_not_the_bundled_release(self):
+        baseline = (self.state / 'runtime-releases' / VERSION / installer.RUNTIME,
+                    {'version': VERSION, 'pid': 43, 'instance': 'current'})
+        pins = self.pins()
+        pins['release'].update(enabled=False, targets={})
+        listing = self.latest_listing('0.3.0')
+        with patch.object(installer, 'latest_release', return_value=listing), patch.object(installer, 'home_path'), \
+                patch.object(installer, 'fingerprints'), patch.object(installer, 'provenance', return_value=dict(kind='release', tag=TAG)), \
+                patch.object(installer, 'check_update_tools'), patch.object(installer, 'confirm_update_path'), \
+                patch.object(installer, 'stage_release') as stage, patch.object(installer, 'prepare_update'), \
+                patch.object(installer, 'apply_update') as cutover, redirect_stdout(io.StringIO()) as output:
+            installer.suite_update(pins, ARGS, self.root, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+            self.assertEqual(stage.call_args.args[0]['version'], '0.3.0')
+            self.assertIs(stage.call_args.kwargs['published'], listing)
+            self.assertEqual(cutover.call_args.args[1], dict(kind='release', tag='runtime-v0.3.0'))
+            self.assertIn('/releases/tag/runtime-v0.3.0', output.getvalue())
 
     def test_smoke_reopens_an_already_running_desktop(self):
         app = self.home / 'Applications' / installer.APP
@@ -1106,6 +1181,7 @@ class InstallerTest(unittest.TestCase):
         for failure in (installer.CandidateRejected('app exited'), installer.UpdateBlocked('recovery unconfirmed')):
             work = Path(tempfile.mkdtemp(dir=self.root))
             with self.subTest(failure=type(failure)), patch.object(installer, 'home_path'), \
+                    patch.object(installer, 'latest_release', return_value=self.latest_listing()), \
                     patch.object(installer, 'fingerprints', return_value={}), \
                     patch.object(installer, 'provenance', return_value={'kind': 'release', 'tag': None}), \
                     patch.object(installer, 'check_update_tools', return_value='patched jcode'), patch.object(installer, 'confirm_update_path'), \
@@ -1149,30 +1225,41 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no matching saved Runtime definition'):
             installer.stopped_baseline(self.home, self.state)
         suffix = hashlib.sha256(f'{installer.UID}\0{self.state}'.encode()).hexdigest()[:32]
-        saved = self.home / f'Library/LaunchAgents/{installer.LABEL}.{suffix}.plist'
+        label = f'{installer.LABEL}.{suffix}'
+        saved = self.home / f'Library/LaunchAgents/{label}.plist'
         saved.parent.mkdir(parents=True)
         program = self.state / 'runtime-releases' / VERSION / installer.RUNTIME
-        saved.write_bytes(plistlib.dumps(dict(ProgramArguments=[str(program), 'serve', '--state-dir', str(self.state)])))
+        saved.write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=[str(program), 'serve', '--state-dir', str(self.state)])))
         saved.chmod(0o600)
         stopped = dict(version=VERSION, pid=None, protocol=None, instance=None)
         self.assertEqual(installer.stopped_baseline(self.home, self.state), (program, stopped))
+        saved.write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=[str(program), 'serve', '--state-dir', str(self.home / 'old-runtime')])))
+        with self.assertRaisesRegex(ValueError, 'saved Runtime definition is not recognizable'):
+            installer.stopped_baseline(self.home, self.state)
         with patch.object(installer, 'update_output', return_value=f'Verified gui/test: {json.dumps(stopped)}') as command:
             installer.verify_update_job(self.root / installer.HELPER, self.state, stopped, {})
             self.assertEqual(command.call_args.args[-1], '--stopped')
             self.assertNotIn('activate', command.call_args.args)
 
-    def test_update_will_not_stage_a_downgrade_when_native_asset_is_missing(self):
-        version = '0.2.41'
-        program = self.state / 'runtime-releases' / version / installer.RUNTIME
-        pins = self.pins()
-        pins['release']['targets']['arm64'] = None
-        with patch.object(installer, 'home_path'), patch.object(installer, 'stage_source') as source, \
-                patch.object(installer, 'stage_release') as release:
-            with self.assertRaisesRegex(ValueError, f'refusing downgrade from {version} to {VERSION}'):
-                installer.suite_update(pins, ARGS, self.root, 'arm64', self.home, self.state, '/bin/zsh',
-                                       (program, dict(version=version, pid=42, instance='current')))
-            source.assert_not_called()
-            release.assert_not_called()
+    def test_failed_latest_lookup_or_missing_native_asset_never_changes_baseline(self):
+        baseline = (self.state / 'runtime-releases' / VERSION / installer.RUNTIME,
+                    {'version': VERSION, 'pid': 43, 'instance': 'current'})
+        listing = dict(self.latest_listing('0.3.0'), assets=[])
+        with patch.object(installer, 'latest_release', return_value=listing) as latest, patch.object(installer, 'home_path'), \
+                patch.object(installer, 'fingerprints'), patch.object(installer, 'provenance', return_value=dict(kind='release', tag=TAG)), \
+                patch.object(installer, 'check_update_tools'), patch.object(installer, 'confirm_update_path'), \
+                patch.object(installer, 'download') as download, patch.object(installer, 'stage_source') as build, \
+                patch.object(installer, 'apply_update') as cutover, redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaisesRegex(ValueError, 'no approved source fallback'):
+                installer.suite_update(self.pins(), ARGS, self.root, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+            self.assertIn('GitHub Runtime asset does not match the pin', errors.getvalue())
+            self.assertNotIn('already up to date', output.getvalue())
+            latest.side_effect = ValueError('could not check GitHub Latest (HTTP 403)')
+            with self.assertRaisesRegex(ValueError, 'could not check GitHub Latest'):
+                installer.suite_update(dict(self.pins(), source=SOURCE), ARGS, self.root, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+            for change in (download, build, cutover):
+                change.assert_not_called()
 
 
 if __name__ == '__main__':

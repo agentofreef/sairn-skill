@@ -31,12 +31,12 @@ Report success only for a `verified` receipt with CLI, Jcode, Worker, Daemon and
 
 ## Update Agent Kit
 
-After refreshing both Skills, run this from the installed `sairn-init` Skill directory in the signed-in Windows desktop session:
+On an explicit request to update, run this from the installed `sairn-init` Skill directory in the signed-in Windows desktop session. No Skill refresh is needed once the on-demand updater is installed.
 
 ```powershell
 node .\scripts\install-windows.cjs --update
 ```
 
-Only this explicit update mode may replace a recognized full installation. A verified no-op does not restart the Daemon. If the helper reports that Desktop is open, use **Quit SAIRN** from its tray menu and retry; closing the window only hides it. If the pinned release cannot be used, the helper can fall back to the approved source version and a separately pinned prebuilt native Jcode. Do not run PowerShell scripts under a different execution policy or force-close an existing installation. Report the verified suite and Jcode versions and whether any previous installation had to be restored.
+The helper checks GitHub's latest public stable release against a verified local suite. Equal, local ahead, and no stable release do not install anything or restart the Daemon; report the specific reason. An API failure, missing Windows release metadata, or an unusable newer package is not “already up to date.” Source fallback requires an enabled, approved tag and commit SHA of the same version and the separately pinned prebuilt Jcode. If an update is blocked because Desktop is open, use **Quit SAIRN** from its tray menu and retry; closing the window only hides it. Do not change PowerShell policy or force-close an existing installation. Report the verified previous and installed versions, changes from the exact installed release notes, or what failed and what was restored.
 
-Older installations made directly with the maintainer PowerShell script may lack a receipt the updater can verify. The updater leaves them intact unless it can match every installed component to the selected release. If it cannot verify the installation, keep its state and ask for a reviewed migration; do not delete or fabricate the receipt or reinstall over it.
+The updater requires a verifiable installation receipt. It leaves installations without one untouched, including older installations made directly with the maintainer PowerShell script. Preserve their state and ask for a reviewed migration. Do not delete or fabricate a receipt or reinstall over an unverified installation.

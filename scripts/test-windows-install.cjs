@@ -8,6 +8,7 @@ const { join } = require('node:path');
 const { test } = require('node:test');
 const { assertLocalPath, assertNative, hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
 const { install, receiptFiles, startProgram, verifyReceipt } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { readJcodeManifest } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 test('rejects ambiguous paths and accepts a drive-qualified profile', () => {
   assert.doesNotThrow(() => assertLocalPath('C:\\Users\\SAIRN QA\\AppData\\Local'));
@@ -77,6 +78,21 @@ test('release-only stops before prerequisites or source builds when no release i
     /Windows arm64.*No complete suite is published/);
   await assert.rejects(install(ctx, release, build, initial, null, { plan: { tag: 'runtime-v1.2.3' } }, true),
     /Windows arm64 \(runtime-v1\.2\.3\).*SHA-256 mismatch: jcode\.exe/);
+});
+
+test('fresh source fallback accepts no selected release but refuses a mismatched known version', async () => {
+  const ctx = {
+    arch: 'arm64', runtimeDir: 'C:\\SAIRN', checkPath: () => false, ps: () => '[]',
+    plan: { source: { enabled: true, tag: 'source-v1.2.3', commit: 'e'.repeat(40) }, jcode: readJcodeManifest() },
+  };
+  const initial = { runtime: false, desktop: false };
+  const reachedBuild = new Error('Reached the source build fixture.');
+  const build = { buildSource() { throw reachedBuild; } };
+  const ready = { rejected: 'No complete suite is published.' };
+
+  await assert.rejects(install(ctx, {}, build, initial, null, ready, false), error => error === reachedBuild);
+  await assert.rejects(install(ctx, {}, build, initial, null, { ...ready, version: '1.2.4' }, false),
+    /Source 1\.2\.3 does not match the selected pinned suite 1\.2\.4/);
 });
 
 test('release-only leaves an existing local-source installation untouched', async () => {

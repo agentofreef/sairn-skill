@@ -12,7 +12,7 @@ Usage: bash install-macos.sh (--yes | --verify) [--release-only] [--desktop-only
 macOS 14+, native Apple Silicon or Intel, as the GUI user (not sudo).
 --yes installs absent components, starts only a fresh Runtime, and opens Desktop.
 --verify checks an existing pinned release without activating or launching it.
---update upgrades a verified per-user installation using the bundled pins only.
+--update checks GitHub Latest and upgrades a verified per-user installation on request.
 --release-only requires a verified release and never compiles Jcode or the suite.
 --desktop-only leaves Runtime, Jcode and shell profiles untouched.
 --add-to-path also approves adding ~/.local/bin to the login shell's profile.
@@ -80,6 +80,7 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 REPO = 'agentofreef/sairn-skill'
@@ -173,10 +174,11 @@ def check_digest(path, expected):
     require(matches(DIGEST, expected) and digest(path) == expected, f'SHA-256 mismatch: {path.name}')
 
 
-def download(url, dest):
+def download(url, dest, *, max_bytes=None):
+    limit = ('--max-filesize', str(max_bytes)) if max_bytes is not None else ()
     response = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
                    '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15', '--max-time', '600',
-                   '--output', dest, '--', url, timeout=610, check=False)
+                   *limit, '--output', dest, '--', url, timeout=610, check=False)
     require(response.returncode == 0, f'download failed for {url}: {response.stderr.strip()}')
 
 
@@ -209,7 +211,10 @@ def check_release_asset(published, name, url, checksum, kind):
     assets = [asset for asset in published['assets'] if asset.get('name') == name]
     require(len(assets) == 1 and assets[0].get('state') == 'uploaded'
             and assets[0].get('browser_download_url') == url
-            and assets[0].get('digest') == f'sha256:{checksum}', f'GitHub {kind} asset does not match the pin')
+            and matches(rf'sha256:{DIGEST}', assets[0].get('digest'))
+            and (checksum is None or assets[0]['digest'] == f'sha256:{checksum}'),
+            f'GitHub {kind} asset does not match the pin')
+    return assets[0]
 
 
 def check_release(published, tag, target, kinds=('runtime', 'desktop')):
@@ -217,6 +222,64 @@ def check_release(published, tag, target, kinds=('runtime', 'desktop')):
     for kind in kinds:
         pin = target[kind]
         check_release_asset(published, pin['name'], pin['url'], pin['sha256'], kind)
+
+
+def latest_release():
+    response = run('/usr/bin/curl', '-q', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15',
+                   '--max-time', '30', '--max-filesize', '2097152', '--header', 'Accept: application/vnd.github+json',
+                   '--write-out', '\n%{http_code}', '--', f'https://api.github.com/repos/{REPO}/releases/latest',
+                   timeout=35, check=False)
+    require(response.returncode == 0, f'could not check GitHub Latest (curl exit {response.returncode})')
+    payload, _, status = response.stdout.rpartition('\n')
+    if status == '404':
+        return None
+    require(status == '200', f'could not check GitHub Latest (HTTP {status if matches("[0-9]{3}", status) else "unknown"})')
+    try:
+        published = json.loads(payload)
+    except ValueError as error:
+        raise ValueError('GitHub Latest did not return valid release metadata') from error
+    require(isinstance(published, dict) and matches(rf'runtime-v{VERSION}', published.get('tag_name')),
+            'GitHub Latest does not identify a stable Agent Kit runtime')
+    check_public_release(published, published['tag_name'])
+    try:
+        datetime.strptime(published['published_at'], '%Y-%m-%dT%H:%M:%SZ')
+    except ValueError as error:
+        raise ValueError('GitHub Latest returned an invalid publication time') from error
+    require(isinstance(published.get('assets'), list) and all(isinstance(asset, dict) for asset in published['assets']),
+            'GitHub Latest returned an invalid asset list')
+    return published
+
+
+def latest_macos_pins(published, stage, machine, upstream, team):
+    tag = published['tag_name']
+    version = tag[len('runtime-v'):]
+    arch = ARCHES[machine]
+
+    def native_asset(kind, name):
+        url = f'https://github.com/{REPO}/releases/download/{tag}/{name}'
+        asset = check_release_asset(published, name, url, None, kind)
+        return dict(name=name, url=url, sha256=asset['digest'][len('sha256:'):]), asset.get('size')
+
+    runtime, _ = native_asset('Runtime', f'sairn-runtime-macos-{arch}.tar.gz')
+    desktop, _ = native_asset('Desktop', f'sairn-desktop-macos-{arch}.zip')
+    name = 'sairn-release.json'
+    if any(asset.get('name') == name for asset in published['assets']):
+        pin, size = native_asset('release manifest', name)
+        require(type(size) is int and 0 < size <= 65536, 'invalid release manifest size')
+        manifest = stage / name
+        download(pin['url'], manifest, max_bytes=65536)
+        require(entry(manifest, stat.S_ISREG).st_size == size, 'release manifest size mismatch')
+        with manifest.open('rb') as stream:
+            content = stream.read(size + 1)
+        require(len(content) == size and hashlib.sha256(content).hexdigest() == pin['sha256'], f'SHA-256 mismatch: {name}')
+        contract = json.loads(content.decode('utf-8'))
+        require(isinstance(contract, dict) and contract.get('version') == version, 'release manifest version mismatch')
+        publisher = contract.get('macos_team_id')
+        require(publisher is None or matches('[A-Z0-9]{10}', publisher), 'invalid release manifest macOS publisher pin')
+        require(not (team and publisher) or publisher == team, 'release manifest conflicts with the configured macOS publisher pin')
+        team = team or publisher
+    return dict(tag=tag, version=version, team_id=team,
+                targets={arch: dict(runtime=runtime, desktop=desktop, jcode_sha256=upstream['binary_sha256'])})
 
 
 def jcode_target(manifest, target):
@@ -379,15 +442,17 @@ def quarantine(path):
         run('/usr/bin/xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};SAIRN Init;', path)
 
 
-def stage_release(pins, stage, machine, desktop_only, *, upstream):
+def stage_release(pins, stage, machine, desktop_only, *, upstream, published=None):
     kinds = ('desktop',) if desktop_only else ('runtime', 'desktop')
     target = release_target(pins, ARCHES[machine], kinds)
     official = None if desktop_only else official_jcode_identity(upstream)
     if official is not None:
         require(target['jcode_sha256'] == official['sha256'], 'Runtime Jcode SHA-256 does not match the upstream executable pin')
-    listing = stage / 'github-release.json'
-    download(f'https://api.github.com/repos/{REPO}/releases/tags/{pins["tag"]}', listing)
-    check_release(json.loads(listing.read_text()), pins['tag'], target, kinds)
+    if published is None:
+        listing = stage / 'github-release.json'
+        download(f'https://api.github.com/repos/{REPO}/releases/tags/{pins["tag"]}', listing)
+        published = json.loads(listing.read_text())
+    check_release(published, pins['tag'], target, kinds)
     for kind in kinds:
         pin = target[kind]
         archive = stage / pin['name']
@@ -1033,15 +1098,17 @@ def stopped_baseline(home, state):
     require(home_path(home, state, optional=True), 'no running Runtime or existing state for update')
     entry(state, stat.S_ISDIR, private=True)
     suffix = hashlib.sha256(f'{UID}\0{state}'.encode()).hexdigest()[:32]
+    label = f'{LABEL}.{suffix}'
     programs = set()
     for directory in (home / 'Library/LaunchAgents', state.parent / 'runtime-services'):
-        definition = directory / f'{LABEL}.{suffix}.plist'
+        definition = directory / f'{label}.plist'
         details = home_path(home, definition, stat.S_ISREG, optional=True)
         if details:
             require(entry(definition, stat.S_ISREG, private=True).st_size <= 65536, 'oversized saved Runtime definition')
             plist = plistlib.loads(definition.read_bytes())
             arguments = plist.get('ProgramArguments')
-            require(isinstance(arguments, list) and len(arguments) == 4 and isinstance(arguments[0], str),
+            require(plist.get('Label') == label and isinstance(arguments, list) and len(arguments) == 4
+                    and isinstance(arguments[0], str) and arguments[1:] == ['serve', '--state-dir', str(state)],
                     'saved Runtime definition is not recognizable')
             programs.add(Path(arguments[0]))
     require(len(programs) == 1, 'no matching saved Runtime definition or startup definitions disagree')
@@ -1289,7 +1356,7 @@ def source_update_pin(pins, args, selected):
     pin = source_pin(pins, args)
     require(matches(rf'source-v{VERSION}', pin.get('tag')), 'update requires a tagged stable shared source version')
     version = pin['tag'][len('source-v'):]
-    require(selected is None or version == selected, 'shared source pin is not for the selected pinned release version')
+    require(version == selected, 'shared source pin is not for the selected release version')
     return pin, version
 
 
@@ -1447,72 +1514,58 @@ def suite_update(pins, args, stage, machine, home, state, shell, baseline):
     paths = update_paths(home, program)
     for path in paths.values():
         home_path(home, path, stat.S_ISDIR if path == paths[APP] else stat.S_ISREG)
-    release = pins['release']
-    require(type(release['enabled']) is bool, 'invalid release gate')
-    selected = release.get('version')
-
-    def not_older(candidate):
-        require(tuple(map(int, candidate.split('.'))) >= tuple(map(int, version.split('.'))),
-                f'refusing downgrade from {version} to {candidate}')
-
-    if selected is not None:
-        require(matches(VERSION, selected), 'invalid selected pinned suite version')
-        not_older(selected)
+    published = latest_release()
+    tag = published['tag_name'] if published is not None else None
+    selected = tag[len('runtime-v'):] if tag is not None else None
+    team = pins['release'].get('team_id')
     installed = fingerprints(paths, machine, version)
-    old_origin = provenance(home, state, paths, installed, machine, version, release.get('team_id'))
+    old_origin = provenance(home, state, paths, installed, machine, version, team)
     env = dict(SYSTEM, HOME=str(home))
     jcode = check_update_tools(paths, state, baseline, env, official=old_origin.get('jcode'))
     confirm_update_path(home, shell, paths)
-    report_update('Previous: verified', previous, jcode, old_origin)
-    reason = 'approved pinned release is disabled or missing a native target'
-    if release['enabled'] and release['targets'].get(ARCHES[machine]) is not None:
-        published = stage / 'pinned-release'
-        published.mkdir()
-        try:
-            staged = stage_release(release, published, machine, False, upstream=upstream)
-            suite = prepare_update(staged, published, machine, from_release=True)
-        except (UpdateBlocked, PermissionError):
-            raise
-        except SETUP_ERRORS as error:
-            reason = str(error)
+    if selected is None or tuple(map(int, selected.split('.'))) <= tuple(map(int, version.split('.'))):
+        check = 'verified' if previous['pid'] else 'files verified'
+        report_update(f'Current (no cutover): {check}', previous, jcode, old_origin)
+        if selected is None:
+            print('No public stable Agent Kit release was found; no update applied.', flush=True)
+        elif selected == version:
+            print(f'SAIRN {version} is already up to date; no update needed.', flush=True)
         else:
-            if version == selected and old_origin['kind'] == 'source' and suite[1] != installed:
-                pin, _ = source_update_pin(pins['source'], args, selected)
-                require(old_origin == source_update_origin(pin, upstream) and installed['jcode'] == upstream['binary_sha256'],
-                        'installed same-version source build does not match the approved source and Jcode pins')
-                signature(paths['jcode'], None)
-                quarantine_flags(paths['jcode'])
-                verify_noop(published / 'runtime' / HELPER, old_origin, machine, state, env, paths, baseline, installed)
-                return
-            try:
-                apply_update(suite, dict(kind='release', tag=release['tag']), published, machine, home, state, shell, env,
-                             paths, baseline, installed, old_origin)
-                return
-            except CandidateRejected as error:
-                reason = str(error)
-                current = daemon_snapshot(state)
-                require((current is not None and current[0] == program and current[1]['version'] == version)
-                        if previous['pid'] else current is None,
-                        'the previous Runtime is no longer confirmed; refusing source fallback')
-                baseline = current or baseline
-    print(f'Pinned update candidate unavailable ({reason}); checking reviewed source.', file=sys.stderr, flush=True)
-    pin, source_version = source_update_pin(pins['source'], args, selected)
-    not_older(source_version)
-    local = stage / 'source-update'
-    local.mkdir()
-    origin = source_update_origin(pin, upstream)
-    if version == source_version and old_origin == origin and installed['jcode'] == upstream['binary_sha256']:
-        signature(paths['jcode'], None)
-        quarantine_flags(paths['jcode'])
-        checkout = checkout_source(pin, local)
-        require(json.loads((checkout / 'release-versions.json').read_text())['desktop'] == source_version,
-                'reviewed source version does not match the selected update version')
-        helper = checkout / 'scripts' / HELPER
-        entry(helper, stat.S_ISREG)
-        verify_noop(helper, origin, machine, state, env, paths, baseline, installed)
+            print(f'The installed SAIRN {version} is newer than GitHub Latest {selected}; no downgrade.', flush=True)
         return
-    suite = prepare_update(stage_source(pin, local, machine, home, upstream=upstream, expected_version=source_version), local, machine)
-    apply_update(suite, origin, local, machine, home, state, shell, env, paths, baseline, installed, old_origin)
+    report_update('Previous: verified', previous, jcode, old_origin)
+    reason = None
+    work = stage / 'pinned-release'
+    work.mkdir()
+    try:
+        release = latest_macos_pins(published, work, machine, upstream, team)
+        staged = stage_release(release, work, machine, False, upstream=upstream, published=published)
+        suite = prepare_update(staged, work, machine, from_release=True)
+    except (UpdateBlocked, PermissionError):
+        raise
+    except SETUP_ERRORS as error:
+        reason = str(error)
+    else:
+        try:
+            apply_update(suite, dict(kind='release', tag=tag), work, machine, home, state, shell, env,
+                         paths, baseline, installed, old_origin)
+        except CandidateRejected as error:
+            reason = str(error)
+            current = daemon_snapshot(state)
+            require((current is not None and current[0] == program and current[1]['version'] == version)
+                    if previous['pid'] else current is None,
+                    'the previous Runtime is no longer confirmed; refusing source fallback')
+            baseline = current or baseline
+    if reason is not None:
+        print(f'Latest SAIRN {selected} package unavailable ({reason}).', file=sys.stderr, flush=True)
+        require(pins['source'].get('enabled') is True, 'no approved source fallback; kept the previous suite')
+        pin, source_version = source_update_pin(pins['source'], args, selected)
+        local = stage / 'source-update'
+        local.mkdir()
+        origin = source_update_origin(pin, upstream)
+        suite = prepare_update(stage_source(pin, local, machine, home, upstream=upstream, expected_version=source_version), local, machine)
+        apply_update(suite, origin, local, machine, home, state, shell, env, paths, baseline, installed, old_origin)
+    print(f'Release notes: https://github.com/{REPO}/releases/tag/{tag}', flush=True)
 
 
 def main():

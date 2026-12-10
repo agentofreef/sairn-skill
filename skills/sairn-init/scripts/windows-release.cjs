@@ -1,9 +1,12 @@
 'use strict';
 
-const { readFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
 const { join, win32 } = require('node:path');
 
 const repository = 'agentofreef/sairn-skill';
+const releasePage = `https://github.com/${repository}/releases`;
+const latestApi = `https://api.github.com/repos/${repository}/releases/latest`;
 const jcodeRepository = '1jehuang/jcode';
 const jcodeNames = { arm64: 'jcode-windows-aarch64.exe', x64: 'jcode-windows-x86_64.exe' };
 const runtimeFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe'];
@@ -226,7 +229,7 @@ function pinnedAsset(value, component, extension, tag, signerField = 'SignerSha2
     throw new Error(`Missing or unsafe release filename for ${component}.`);
   }
   return Object.freeze({
-    name, url: `https://github.com/${repository}/releases/download/${tag}/${name}`,
+    name, url: `${releasePage}/download/${tag}/${name}`,
     sha256: digest(value.Sha256, `${component}.Sha256`),
     signerSha256: signerPin(value, signerField, component),
   });
@@ -263,7 +266,7 @@ function curl(ctx, args, timeout) {
 }
 
 function readJcodeManifest(file = join(__dirname, 'jcode-release.json')) {
-  try { return JSON.parse(readFileSync(file, 'utf8')); }
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
@@ -287,27 +290,101 @@ function upstreamJcodeVersion(value, tag) {
     (value === prefix || (value.startsWith(`${prefix} `) && /^[ -~]+$/.test(value.slice(prefix.length + 1))));
 }
 
+function isPublished(release, tag) {
+  return release?.tag_name === tag && release.draft === false && release.prerelease === false &&
+    typeof release.published_at === 'string' && Number.isFinite(Date.parse(release.published_at)) && Array.isArray(release.assets);
+}
+
 function publishedRelease(ctx, repo, tag) {
+  const lookupFailed = message => Object.assign(rejected(message), { releaseLookupFailed: true });
   const result = curl(ctx, ['--max-time', '30', '--header', 'Accept: application/vnd.github+json', '--',
     `https://api.github.com/repos/${repo}/releases/tags/${tag}`], 35_000);
-  if (result.status !== 0) throw rejected(`The public release metadata for ${repo} ${tag} could not be verified.`);
+  if (result.status !== 0) throw lookupFailed(`The public release metadata for ${repo} ${tag} could not be verified.`);
   let release;
   try { release = JSON.parse(result.stdout); }
-  catch { throw rejected(`The public release metadata for ${repo} ${tag} is not JSON.`); }
-  if (release?.tag_name !== tag || release.draft !== false || release.prerelease !== false ||
-      typeof release.published_at !== 'string' || !Number.isFinite(Date.parse(release.published_at)) || !Array.isArray(release.assets)) {
-    throw rejected(`Not a published production release: ${repo} ${tag}.`);
-  }
+  catch { throw lookupFailed(`The public release metadata for ${repo} ${tag} is not JSON.`); }
+  if (!isPublished(release, tag)) throw lookupFailed(`Not a published production release: ${repo} ${tag}.`);
   return release;
+}
+
+function latestRelease(ctx) {
+  const result = curl(ctx, ['--max-time', '30', '--max-filesize', '2097152', '--header', 'Accept: application/vnd.github+json',
+    '--write-out', '\\n%{http_code}', '--', latestApi], 35_000);
+  const boundary = result.stdout.lastIndexOf('\n');
+  const status = result.stdout.slice(boundary + 1);
+  if (result.status === 22 && status === '404') return null;
+  if (result.status !== 0 && result.status !== 22) throw new Error(`GitHub latest release lookup failed (curl exit ${result.status}).`);
+  if (result.status !== 0 || status !== '200' || boundary < 0) {
+    const detail = /^[1-5][0-9]{2}$/.test(status) ? `HTTP ${status}` : 'invalid HTTP status';
+    throw new Error(`GitHub latest release lookup failed (${detail}).`);
+  }
+  let metadata;
+  try { metadata = JSON.parse(result.stdout.slice(0, boundary)); }
+  catch { throw new Error('GitHub latest release metadata is not JSON.'); }
+  const tag = metadata?.tag_name;
+  const version = typeof tag === 'string' && tag.startsWith('runtime-v') && tag.slice(9);
+  if (!version || !stableVersion.test(version) || !isPublished(metadata, tag)) {
+    throw new Error('GitHub Latest is not a published stable SAIRN Runtime release.');
+  }
+  return { version, tag, notes: `${releasePage}/tag/${tag}`, plan: () => latestReleasePlan(ctx, metadata, version) };
 }
 
 function publishedAsset(release, asset) {
   const matches = release.assets.filter(entry => entry?.name === asset.name);
+  const hash = typeof matches[0]?.digest === 'string' && /^sha256:([a-f0-9]{64})$/i.exec(matches[0].digest)?.[1].toLowerCase();
   if (matches.length !== 1 || matches[0].state !== 'uploaded' || matches[0].browser_download_url !== asset.url ||
-      typeof matches[0].digest !== 'string' || matches[0].digest.toLowerCase() !== `sha256:${asset.sha256}`) {
+      !hash || (asset.sha256 !== undefined && hash !== asset.sha256)) {
     throw rejected(`No matching public release asset and SHA-256 for ${asset.name} on ${release.tag_name}.`);
   }
   return matches[0];
+}
+
+function advertisedAsset(metadata, name) {
+  const url = `${releasePage}/download/${metadata.tag_name}/${name}`;
+  const { digest: advertisedDigest, size } = publishedAsset(metadata, { name, url });
+  return { name, url, sha256: advertisedDigest.slice(7).toLowerCase(), size };
+}
+
+function readReleaseManifest(ctx, metadata) {
+  const asset = advertisedAsset(metadata, 'sairn-release.json');
+  if (!Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 64 * 1024) throw rejected('Invalid size for sairn-release.json.');
+  requirePath(ctx, ctx.stage, { ownerOnly: true });
+  const file = win32.join(ctx.stage, asset.name);
+  download(ctx, asset, file, 30);
+
+  const bytes = Buffer.alloc(asset.size + 1);
+  const handle = fs.openSync(file, 'r');
+  let length = 0;
+  try {
+    while (length < bytes.length) {
+      const count = fs.readSync(handle, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+  } finally { fs.closeSync(handle); }
+  const content = bytes.subarray(0, length);
+  if (length !== asset.size || createHash('sha256').update(content).digest('hex') !== asset.sha256) {
+    throw rejected('The downloaded sairn-release.json does not match its public size and SHA-256.');
+  }
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content)); }
+  catch { throw rejected('The verified sairn-release.json is not UTF-8 JSON.'); }
+}
+
+function latestReleasePlan(ctx, metadata, version) {
+  if (ctx.arch !== 'arm64' && ctx.arch !== 'x64') throw new Error('Windows release requires native ARM64 or x64.');
+  const runtime = advertisedAsset(metadata, `sairn-runtime-windows-${ctx.arch}.zip`);
+  const desktop = advertisedAsset(metadata, `sairn-desktop-windows-${ctx.arch}.exe`);
+  const manifest = readReleaseManifest(ctx, metadata);
+  const target = manifest?.windows?.[ctx.arch];
+  if (manifest?.version !== version || target?.Desktop?.UninstallKey !== 'SAIRN' ||
+      (target.Runtime !== undefined && (!target.Runtime || typeof target.Runtime !== 'object' || Array.isArray(target.Runtime)))) {
+    throw rejected(`sairn-release.json does not describe Windows ${ctx.arch} for ${metadata.tag_name}.`);
+  }
+  return taggedRelease(ctx, {
+    Runtime: { ...target.Runtime, Name: runtime.name, Sha256: runtime.sha256 },
+    Desktop: { ...target.Desktop, Name: desktop.name, Sha256: desktop.sha256 },
+    Jcode: target.Jcode,
+  }, version, metadata);
 }
 
 function publishedJcode(ctx, pin) {
@@ -333,7 +410,7 @@ function releasePlan(ctx) {
   catch (error) { throw Object.assign(error, { releaseVersion: version }); }
 }
 
-function taggedRelease(ctx, pins, version) {
+function taggedRelease(ctx, pins, version, metadata) {
   const releaseTag = `runtime-v${version}`;
   let runtime, jcode, desktop, desktopPins;
   try {
@@ -350,7 +427,7 @@ function taggedRelease(ctx, pins, version) {
   if (!upstreamJcodeVersion(jcodeVersion, jcode.tag)) {
     throw rejected('Missing exact upstream Jcode version output.');
   }
-  const release = publishedRelease(ctx, repository, releaseTag);
+  const release = metadata ?? publishedRelease(ctx, repository, releaseTag);
   const assets = Object.freeze([runtime, desktop]);
   for (const asset of assets) publishedAsset(release, asset);
   const plan = Object.freeze({ arch: ctx.arch, version, tag: releaseTag, jcodeVersion, jcode: publishedJcode(ctx, jcode), assets, desktopPins });
@@ -367,8 +444,10 @@ function assertSigner(ctx, file, signer) {
   if (signer === undefined) return;
   requirePath(ctx, file);
   const result = ps(ctx, verifySigner, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_SIGNER: signer });
-  if (result === 'invalid') throw rejected('A valid timestamped embedded Authenticode signature is required.');
-  if (result === 'mismatch') throw rejected('Unexpected signing certificate.');
+  if (result === 'invalid' || result === 'mismatch') {
+    const message = result === 'invalid' ? 'A valid timestamped embedded Authenticode signature is required.' : 'Unexpected signing certificate.';
+    throw Object.assign(rejected(message), { signerRejected: true });
+  }
   if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
 
@@ -535,5 +614,5 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
   return win32.join(ctx.desktopDir, 'sairn-desktop.exe');
 }
 
-module.exports = { releasePlan, stageRelease, verifyInstalledDesktop, installDesktop, download, confirmDownloadedFile,
+module.exports = { releasePlan, latestRelease, stageRelease, verifyInstalledDesktop, installDesktop, download, confirmDownloadedFile,
   readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, stageSourceJcode, assertSigner, rejected };

@@ -16,10 +16,10 @@ Report success only after the helper verifies both commands, the Worker, the run
 
 ## Update Agent Kit
 
-After refreshing both Skills, run this from the installed `sairn-init` Skill directory as the owning GUI user:
+On an explicit request to update, run this from the installed `sairn-init` Skill directory as the owning GUI user. No Skill refresh is needed once the on-demand updater is installed.
 
 ```sh
 /bin/bash ./scripts/install-macos.sh --update
 ```
 
-Only this explicit update mode may replace a recognized full installation. It retains the runtime state and launchd startup policy. A verified no-op does not restart the Daemon. If a recognized Daemon was stopped before an update, the helper checks the candidate over IPC and then leaves the Daemon stopped. If the pinned release cannot be used, the helper can build the approved SAIRN source revision against the same pinned official Jcode. Do not retry an OS block with different security settings. Report the verified suite and Jcode versions and whether any previous installation had to be restored.
+The helper checks GitHub's latest public stable release against a verified local suite. Equal, local ahead, and no stable release do not install anything or restart the Daemon; report the specific reason. An API failure or an unusable release is not “already up to date.” An update retains runtime state and launchd startup policy. If the Daemon was stopped, the helper checks the candidate over IPC and then leaves the Daemon stopped. Source fallback requires an enabled, approved tag and commit SHA of the same version and the same pinned official Jcode. Never retry an OS block with different security settings. Report the verified previous and installed versions, changes from the exact installed release notes, or what failed and what was restored.

@@ -1,14 +1,18 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { win32 } = require('node:path');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join, win32 } = require('node:path');
 const { test } = require('node:test');
-const { releasePlan, stageRelease, verifyInstalledDesktop, installDesktop } = require('../skills/sairn-init/scripts/windows-release.cjs');
+const { releasePlan, latestRelease, stageRelease, verifyInstalledDesktop, installDesktop } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const version = '0.2.43';
 const tag = `runtime-v${version}`;
 const repository = 'agentofreef/sairn-skill';
 const assetBase = `https://github.com/${repository}/releases/download/${tag}`;
+const latestApi = `https://api.github.com/repos/${repository}/releases/latest`;
 const runtimeFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe'];
 const binFiles = [...runtimeFiles, 'jcode.exe'];
 const runtimeHash = '1'.repeat(64);
@@ -205,6 +209,166 @@ function fixture(arch = 'arm64', { hashOnly = false } = {}) {
   };
   return { ctx, pins, published, upstream, jcodeTarget, jcodeUrl, files, events, faults, desktopApp };
 }
+
+function mockLatest({ ctx, events }, respond) {
+  const run = ctx.run;
+  ctx.run = (file, args, options) => {
+    if (args.at(-1) !== latestApi) return run(file, args, options);
+    assert.equal(file, win32.join(ctx.windows.systemDir, 'curl.exe'));
+    assert.equal(args[0], '-q');
+    assert(!args.some(arg => /location|netrc|authorization|cookie|oauth/i.test(arg)));
+    assert.equal(args[args.indexOf('--write-out') + 1], '\\n%{http_code}');
+    assert.deepEqual(args.slice(-2), ['--', latestApi]);
+    events.push(['metadata', latestApi]);
+    return respond();
+  };
+}
+
+function latestFixture(testContext, arch = 'arm64', hashOnly = false) {
+  const fixtureData = fixture(arch, { hashOnly });
+  const { ctx, pins, published, events, files, faults } = fixtureData;
+  const scratch = fs.mkdtempSync(join(tmpdir(), 'sairn-latest-manifest-'));
+  testContext.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const manifestName = 'sairn-release.json';
+  const windowsFile = win32.join(ctx.stage, manifestName);
+  const manifestFile = join(scratch, manifestName);
+  const open = fs.openSync;
+  testContext.mock.method(fs, 'openSync', (file, ...args) => open(file === windowsFile ? manifestFile : file, ...args));
+
+  pins.Runtime.Name = `sairn-runtime-windows-${arch}.zip`;
+  pins.Desktop.Name = `sairn-desktop-windows-${arch}.exe`;
+  for (const [index, pin] of [pins.Runtime, pins.Desktop].entries()) {
+    Object.assign(published.assets[index], { name: pin.Name, browser_download_url: `${assetBase}/${pin.Name}` });
+  }
+  const asset = { name: manifestName, state: 'uploaded', browser_download_url: `${assetBase}/${manifestName}` };
+  published.assets.push(asset);
+  const target = { Desktop: { ...pins.Desktop }, Jcode: { ...pins.Jcode } };
+  delete target.Desktop.Name;
+  delete target.Desktop.Sha256;
+  if (!hashOnly) target.Runtime = { SignerSha256: pins.Runtime.SignerSha256 };
+  const manifest = { version, macos_team_id: null, windows: { [arch]: target } };
+  const hashBytes = bytes => createHash('sha256').update(bytes).digest('hex');
+  let payload;
+  function setManifest(data) {
+    payload = Buffer.isBuffer(data) ? data : Buffer.from(`${JSON.stringify(data)}\n`);
+    Object.assign(asset, { size: payload.length, digest: `sha256:${hashBytes(payload)}` });
+  }
+  setManifest(manifest);
+  published.html_url = 'https://bad.invalid/not-the-installed-tag';
+  published.body = 'Do not return this untrusted body.';
+  mockLatest(fixtureData, () => ({ status: 0, stdout: `${JSON.stringify(published)}\n200` }));
+  const run = ctx.run;
+  ctx.run = (file, args, options) => {
+    if (args.at(-1) === jcodeApi && faults.jcodeMetadataError) {
+      events.push(['metadata', jcodeApi]);
+      return { status: 22, stdout: '', stderr: 'HTTP 429' };
+    }
+    if (args.at(-1) !== `${assetBase}/${manifestName}`) return run(file, args, options);
+    assert.equal(args[args.indexOf('--output') + 1], windowsFile);
+    assert.equal(args[args.indexOf('--max-filesize') + 1], String(asset.size));
+    assert.equal(args[args.indexOf('--write-out') + 1], '%{size_download}');
+    const bytes = faults.manifestPayload ?? payload;
+    fs.writeFileSync(manifestFile, bytes);
+    files.set(windowsFile, { hash: faults.manifestHash ?? hashBytes(bytes) });
+    events.push(['download', args.at(-1)]);
+    return { status: 0, stdout: String(faults.manifestTransferSize ?? bytes.length) };
+  };
+  return { ...fixtureData, manifest, manifestAsset: asset, setManifest };
+}
+
+test('only an HTTP 404 from the fixed endpoint means no latest release', () => {
+  const fixtureData = fixture();
+  mockLatest(fixtureData, () => ({ status: 22, stdout: '404' }));
+  assert.equal(latestRelease(fixtureData.ctx), null);
+  assert.deepEqual(fixtureData.events, [['metadata', latestApi]]);
+  for (const [status, output, expected] of [
+    [28, '404', /curl exit 28/], [22, '403', /HTTP 403/], [22, '429', /HTTP 429/], [22, '500', /HTTP 500/],
+    [0, `${JSON.stringify(fixtureData.published)}\n302`, /HTTP 302/], [0, 'invalid JSON\n200', /not JSON/],
+  ]) {
+    const invalid = fixture();
+    mockLatest(invalid, () => ({ status, stdout: output, stderr: 'do not report the network body' }));
+    assert.throws(() => latestRelease(invalid.ctx), expected);
+    assert.deepEqual(invalid.events, [['metadata', latestApi]]);
+  }
+});
+
+test('Latest must denote an exact published stable Runtime tag', () => {
+  for (const overrides of [
+    { tag_name: 'source-v0.2.43' }, { tag_name: 'runtime-v0.2.43-rc.1' }, { tag_name: 'runtime-v0.02.43' },
+    { tag_name: 'runtime-v0.2.43\n' }, { tag_name: 'runtime-v0.2.43/another-tag' },
+    { draft: true }, { prerelease: true }, { published_at: null }, { assets: null },
+  ]) {
+    const fixtureData = fixture();
+    mockLatest(fixtureData, () => ({ status: 0, stdout: `${JSON.stringify({ ...fixtureData.published, ...overrides })}\n200` }));
+    assert.throws(() => latestRelease(fixtureData.ctx), /not a published stable SAIRN Runtime release/);
+    assert.deepEqual(fixtureData.events, [['metadata', latestApi]]);
+  }
+});
+
+for (const arch of ['arm64', 'x64']) {
+  test(`latest ${arch} plan loads only the verified manifest and selects native assets`, testContext => {
+    const hashOnly = arch === 'x64';
+    const { ctx, events, jcodeUrl } = latestFixture(testContext, arch, hashOnly);
+    const latest = latestRelease(ctx);
+    assert.equal(latest.version, version);
+    assert.equal(latest.tag, tag);
+    assert.equal(latest.notes, `https://github.com/${repository}/releases/tag/${tag}`);
+    assert(!Object.hasOwn(latest, 'body'));
+    assert.deepEqual(events, [['metadata', latestApi]]);
+    const plan = latest.plan();
+    assert.equal(plan.arch, arch);
+    assert.equal(plan.assets[0].signerSha256, hashOnly ? undefined : runtimeSigner);
+    assert.equal(plan.desktopPins.AppSignerSha256, hashOnly ? undefined : appSigner);
+    assert.deepEqual(events, [['metadata', latestApi], ['download', `${assetBase}/sairn-release.json`], ['metadata', jcodeApi]]);
+    stageRelease(ctx, plan);
+    assert.deepEqual(events.filter(([action]) => action === 'download').slice(1), [
+      ['download', `${assetBase}/sairn-runtime-windows-${arch}.zip`], ['download', `${assetBase}/sairn-desktop-windows-${arch}.exe`],
+      ['download', jcodeUrl],
+    ]);
+  });
+}
+
+for (const [name, alter, expected, downloads] of [
+  ['missing target', ({ published }) => published.assets.shift(), /sairn-runtime-windows-arm64.zip/, 0],
+  ['duplicate target', ({ published }) => published.assets.push({ ...published.assets[1] }), /sairn-desktop-windows-arm64.exe/, 0],
+  ['non-uploaded target', ({ published }) => { published.assets[1].state = 'new'; }, /sairn-desktop-windows-arm64.exe/, 0],
+  ['wrong target URL', ({ published }) => { published.assets[0].browser_download_url += '?token=never-trust'; }, /sairn-runtime-windows-arm64.zip/, 0],
+  ['missing target digest', ({ published }) => { delete published.assets[0].digest; }, /sairn-runtime-windows-arm64.zip/, 0],
+  ['missing manifest', ({ published }) => published.assets.pop(), /sairn-release.json/, 0],
+  ['oversized manifest', ({ manifestAsset }) => { manifestAsset.size = 64 * 1024 + 1; }, /Invalid size/, 0],
+  ['manifest transfer size mismatch', ({ faults }) => { faults.manifestTransferSize = 1; }, /Downloaded size mismatch/, 1],
+  ['manifest digest mismatch', ({ faults, manifestAsset }) => { faults.manifestPayload = Buffer.alloc(manifestAsset.size); }, /SHA-256 mismatch/, 1],
+  ['changed bytes after manifest verification', ({ faults, manifestAsset }) => {
+    faults.manifestPayload = Buffer.alloc(manifestAsset.size);
+    faults.manifestHash = manifestAsset.digest.slice(7);
+  }, /does not match its public size and SHA-256/, 1],
+  ['invalid JSON', ({ setManifest }) => setManifest(Buffer.from('{')), /is not UTF-8 JSON/, 1],
+  ['mismatched manifest version', ({ manifest, setManifest }) => setManifest({ ...manifest, version: '0.2.99' }), /does not describe Windows/, 1],
+  ['invalid receipt key', ({ manifest, setManifest }) => {
+    manifest.windows.arm64.Desktop.UninstallKey = 'Different'; setManifest(manifest);
+  }, /does not describe Windows/, 1],
+  ['missing Desktop receipt hash', ({ manifest, setManifest }) => {
+    delete manifest.windows.arm64.Desktop.NoticeSha256; setManifest(manifest);
+  }, /Desktop\.NoticeSha256/, 1],
+  ['unofficial Jcode', ({ manifest, setManifest }) => {
+    manifest.windows.arm64.Jcode.Sha256 = '0'.repeat(64); setManifest(manifest);
+  }, /official upstream executable SHA-256/, 1],
+]) {
+  test(`latest rejects ${name} before any executable download`, testContext => {
+    const data = latestFixture(testContext);
+    alter(data);
+    const latest = latestRelease(data.ctx);
+    assert.throws(() => latest.plan(), expected);
+    assert.deepEqual(data.events, [['metadata', latestApi], ...Array.from({ length: downloads }, () => ['download', `${assetBase}/sairn-release.json`])]);
+  });
+}
+
+test('an upstream Jcode metadata lookup error is distinct from an unusable candidate', testContext => {
+  const { ctx, faults, events } = latestFixture(testContext);
+  faults.jcodeMetadataError = true;
+  assert.throws(() => latestRelease(ctx).plan(), { releaseLookupFailed: true });
+  assert.deepEqual(events, [['metadata', latestApi], ['download', `${assetBase}/sairn-release.json`], ['metadata', jcodeApi]]);
+});
 
 test('unavailable and malformed contracts fail before any network access', () => {
   for (const [alter, detail] of [

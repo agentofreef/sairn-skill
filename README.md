@@ -14,7 +14,7 @@ From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If Gi
 
 ## 2. Ask your agent to run `sairn-init`
 
-**Release availability:** The Skills and Agent Kit source are public. Full installation and automatic Runtime upgrades through `sairn-init` are not enabled yet. See [release status](skills/sairn-init/references/runtime-releases.md).
+**Release availability:** The Skills and Agent Kit source are public. Published binaries do not by themselves enable fresh setup or make an update installable. See [release status](skills/sairn-init/references/runtime-releases.md).
 
 > Use the `sairn-init` Skill to install the full SAIRN suite, including Desktop and Jcode, on this computer.
 
@@ -24,17 +24,19 @@ Use `sairn auth login` to sign in in your browser, then use the [`sairn`](skills
 
 After signing in, open **Devices → Local model** in Desktop to see the provider source, effective model, and connection status, or to configure and test a provider. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path. Runtime installation and model readiness are separate.
 
-See [release availability](skills/sairn-init/references/runtime-releases.md) for the enabled install routes. [SAIRN Web](https://social.foundry-router.online) works without installing a Runtime.
+[SAIRN Web](https://social.foundry-router.online) works without installing a Runtime.
 
 ## Upgrade Agent Kit
+
+Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command. It checks the latest public stable GitHub Release in `agentofreef/sairn-skill` only when asked. If there is a newer verified package for your native platform, it updates the suite and reports the verified previous and installed versions and what changed in that release. If you're already current or ahead, or no stable release is published, it reports why nothing changed. A failed check or unusable package is not “already up to date.”
+
+**Older Skill only:** Refresh the Skills once to get the on-demand updater. You do not need to refresh them for each new Agent Kit release. A release that changes the official Jcode pin may require a Skill refresh.
 
 ```sh
 npx skills update sairn sairn-init
 ```
 
-In Windows PowerShell use `npx.cmd skills update sairn sairn-init`. Select the scope where you installed the Skills. If you previously installed from a retired repository, re-add the Skills from `agentofreef/sairn-skill` first. If the agent still sees the old instructions, start a new agent session.
-
-Once Runtime upgrades are enabled for your platform, ask your coding agent **`sairn-init update`**. This is a Skill request, not a shell command. It updates the CLI, Daemon, Worker, Jcode, and Desktop as one suite. The helper tries the stable native package approved by the refreshed Skill first. If it is unavailable or fails, the helper can build the exact approved Agent Kit source with downloaded, verified Jcode when source fallback is enabled. It keeps your local settings and reports the verified before/after versions or why it could not update.
+In Windows PowerShell use `npx.cmd skills update sairn sairn-init`. Use the scope where you installed the Skills. If you installed from a retired repository, re-add them from `agentofreef/sairn-skill` instead. Start a new agent session if it still sees the old Skill. Refreshing the Skills does not update the runtime.
 
 ## Develop Agent Kit
 
