@@ -260,7 +260,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     installDesktop(_, candidate, options) {
       assert.ok(!exists(ctx.desktopDir));
       assert.equal(config.registry.uninstall, null);
-      if (config.installing && !config.migratingDesktop) assert.equal(options, undefined);
+      if (config.installing && !config.migratingPortable) assert.equal(options, undefined);
       else {
         assert.deepEqual(options, { update: true });
         assert.equal(entries.size, 0);
@@ -313,7 +313,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     if (registeredDesktop) writeDesktop(ctx.desktopDir, legacyVersion, true, 'old');
     else fs.renameSync(ctx.desktopDir, path('fixture-unused-desktop'));
     config.registry = makeRegistry(legacyVersion, registeredDesktop);
-    config.migratingDesktop = registeredDesktop;
+    config.migratingPortable = true;
     config.userPath.raw = config.userPath.expanded = `${portableBin};${path('Tools')}`;
     return portableBin;
   }
@@ -496,6 +496,21 @@ test('restores the old standalone Desktop and unchanged PATH if the replacement 
   assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), '0.2.39|old');
   assert.ok(exists(win32.join(oldBin, 'sairn.exe')));
   assert.ok(!exists(ctx.runtimeDir));
+  assert.ok(!events.some(([action]) => ['path-write', 'start', 'stop-daemon'].includes(action)));
+});
+
+test('leaves a portable-only install intact and does not start the new Daemon if Desktop is refused', async testContext => {
+  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
+  const oldBin = preparePortable();
+  const oldPath = config.userPath.raw;
+  const oldRegistry = structuredClone(config.registry);
+  config.installError = () => { throw Object.assign(new Error('Desktop installer refused.'), { installerNotStarted: true }); };
+  await assert.rejects(run(), /Desktop installer refused.*The portable Runtime was not changed/);
+  assert.deepEqual(config.registry, oldRegistry);
+  assert.equal(config.userPath.raw, oldPath);
+  assert.ok(exists(win32.join(oldBin, 'sairn.exe')));
+  assert.ok(!exists(ctx.runtimeDir) && !exists(ctx.desktopDir));
+  assert.equal(ctx.recoveryDirectory, null);
   assert.ok(!events.some(([action]) => ['path-write', 'start', 'stop-daemon'].includes(action)));
 });
 
