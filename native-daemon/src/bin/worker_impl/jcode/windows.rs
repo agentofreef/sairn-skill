@@ -1,10 +1,11 @@
 use super::{
-    Chat, DEFAULT_MODEL,
+    Chat,
     chat::{private_json, private_text},
-    fixture_endpoint, session_id,
+    prompt_refs::{PromptRefs, reference},
+    session_id,
 };
 use crate::{
-    codex::{Turn, TurnError, TurnResult, model_endpoint},
+    codex::{Turn, TurnError, TurnResult},
     state::{State, open_private_root},
 };
 use agent_social_local_ipc::{
@@ -13,7 +14,7 @@ use agent_social_local_ipc::{
         HeldNtfsDir, PrivateDir, create_private_file, hold_ntfs_dir, hold_private_dir, spawn_job,
     },
 };
-use reqwest::Url;
+use agent_social_runtime::llm::{Provider, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,20 +32,13 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    process::Command,
-    sync::watch,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, sync::watch, time::timeout};
 use uuid::Uuid;
 
 #[path = "windows_relay.rs"]
 mod relay;
 
 const PROFILE: &str = "sairn-runtime";
-const FIXTURE_KEY: &str = "fixture-only";
 const WINDOWS_JCODE_SHA256: Option<&str> = option_env!("SAIRN_WINDOWS_JCODE_SHA256");
 const BINARY_CAP: u64 = 256 << 20;
 const FILE_SHARE_READ: u32 = 1;
@@ -54,6 +48,7 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_DIR_NOT_EMPTY: i32 = 145;
 const MAX_PROVIDER: u64 = 32 << 10;
+const MAX_ZONE_MARK: u64 = 16 << 10;
 const MAX_BINDING: usize = 1 << 20;
 const MAX_PROMPT: usize = 128 << 10;
 const MAX_TEXT: usize = 64 << 10;
@@ -65,77 +60,6 @@ const SCRATCH_NAME: &str = "jcode-turn";
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
-}
-
-#[derive(Clone)]
-struct Provider {
-    key: String,
-    endpoint: Url,
-    model: String,
-}
-
-fn parse_provider(raw: &[u8], allow_loopback: bool) -> Option<Provider> {
-    let (mut key, mut base, mut model) = (None, None, None);
-    for line in std::str::from_utf8(raw).ok()?.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (name, value) = line
-            .strip_prefix("export ")
-            .unwrap_or(line)
-            .split_once('=')?;
-        let field = match name.trim() {
-            "OPENAI_TOKEN" | "OPENAI_API_KEY" => &mut key,
-            "OPENAI_BASE_URL" => &mut base,
-            "JCODE_MODEL" => &mut model,
-            _ => return None,
-        };
-        let mut value = value.trim();
-        if let Some(mark) = value
-            .chars()
-            .next()
-            .filter(|mark| matches!(mark, '\'' | '"'))
-        {
-            value = value.strip_prefix(mark)?.strip_suffix(mark)?;
-        }
-        if field.replace(value).is_some() {
-            return None;
-        }
-    }
-    let key = key?;
-    let base = base?;
-    let key_body = key.trim_end_matches('=');
-    let model = model.unwrap_or(DEFAULT_MODEL);
-    if key.len() > 4096
-        || key_body.is_empty()
-        || !key_body
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._~+/-".contains(&byte))
-        || base.contains(key)
-        || model.len() > 192
-        || !model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
-        || model.contains(key)
-    {
-        return None;
-    }
-    let endpoint = model_endpoint(base, "chat/completions").or_else(|| {
-        if allow_loopback && key == FIXTURE_KEY {
-            fixture_endpoint(base)
-        } else {
-            None
-        }
-    })?;
-    Some(Provider {
-        key: key.to_owned(),
-        endpoint,
-        model: model.to_owned(),
-    })
 }
 
 struct CheckedWorkspace {
@@ -155,7 +79,7 @@ impl CheckedWorkspace {
     }
 }
 
-struct Boundary {
+pub(super) struct Boundary {
     runtime: HeldNtfsDir,
     _private_runtime: PrivateDir,
     repo: CheckedWorkspace,
@@ -172,7 +96,11 @@ fn overlaps(first: &HeldNtfsDir, second: &HeldNtfsDir) -> io::Result<bool> {
 }
 
 impl Boundary {
-    fn open(runtime: &Path, repo: &Path, workspace: Option<&Path>) -> Result<Self, TurnError> {
+    pub(super) fn open(
+        runtime: &Path,
+        repo: &Path,
+        workspace: Option<&Path>,
+    ) -> Result<Self, TurnError> {
         let (_private_runtime, runtime) =
             open_private_root(runtime).map_err(|_| TurnError::InvalidState)?;
         let runtime = hold_ntfs_dir(&runtime).map_err(|_| TurnError::InvalidState)?;
@@ -219,19 +147,40 @@ impl Boundary {
         Ok(state)
     }
 
-    fn provider(&self, path: &Path, allow_loopback: bool) -> Result<Provider, TurnError> {
-        let error = || TurnError::InvalidProvider;
+    pub(super) fn provider(
+        &self,
+        path: &Path,
+        allow_loopback: bool,
+    ) -> Result<Provider, TurnError> {
+        let device = path.as_os_str().is_empty();
+        let store = if device {
+            Some(Store::current().ok_or(TurnError::ModelSettings)?)
+        } else {
+            None
+        };
+        let default_path = store.as_ref().map(Store::env_file);
+        let path = default_path.as_deref().unwrap_or(path);
+        let error = || {
+            if device {
+                TurnError::ModelSettings
+            } else {
+                TurnError::InvalidProvider
+            }
+        };
         let parent = path.parent().ok_or_else(error)?;
         let (_guard, canonical) = open_private_root(parent).map_err(|_| error())?;
         let directory = hold_ntfs_dir(&canonical).map_err(|_| error())?;
         if self.excludes(&directory).map_err(|_| error())? {
             return Err(error());
         }
+        if let Some(store) = store {
+            return store.resolve().map_err(|_| TurnError::ModelSettings);
+        }
         let data = ipc::read_private(path, MAX_PROVIDER).map_err(|_| error())?;
-        parse_provider(&data, allow_loopback).ok_or_else(error)
+        Provider::explicit(&data, allow_loopback).map_err(|_| error())
     }
 
-    fn executable(&self, path: &Path) -> Result<File, TurnError> {
+    fn executable(&self, path: &Path) -> Result<Binary, TurnError> {
         let invalid = || TurnError::JcodeStockRequired;
         let mut parts = path.components();
         if !path.is_absolute()
@@ -248,8 +197,57 @@ impl Boundary {
         if self.excludes(&directory).map_err(|_| invalid())? {
             return Err(invalid());
         }
-        open_binary(path)
+        let file = open_binary(path)?;
+        let zone = read_zone_mark(path)?;
+        Ok(Binary { file, zone })
     }
+}
+
+struct Binary {
+    file: File,
+    zone: Option<Vec<u8>>,
+}
+
+fn zone_stream(path: &Path) -> OsString {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    stream
+}
+
+fn read_zone_mark(path: &Path) -> Result<Option<Vec<u8>>, TurnError> {
+    let invalid = |_| TurnError::JcodeStockRequired;
+    let zone = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(zone_stream(path));
+    let zone = match zone {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(invalid(error)),
+    };
+    let mut bytes = Vec::new();
+    if zone
+        .take(MAX_ZONE_MARK + 1)
+        .read_to_end(&mut bytes)
+        .map_err(invalid)? as u64
+        > MAX_ZONE_MARK
+    {
+        return Err(TurnError::JcodeStockRequired);
+    }
+    Ok(Some(bytes))
+}
+
+fn write_zone_mark(path: &Path, bytes: &[u8]) -> Result<(), TurnError> {
+    let invalid = |_| TurnError::Isolation;
+    let mut zone = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(zone_stream(path))
+        .map_err(invalid)?;
+    zone.write_all(bytes).map_err(invalid)?;
+    zone.sync_all().map_err(invalid)
 }
 
 fn open_binary(path: &Path) -> Result<File, TurnError> {
@@ -290,7 +288,7 @@ pub(super) async fn validate_setup(
 ) -> Result<(), TurnError> {
     let boundary = Boundary::open(runtime, repo, None)?;
     boundary.provider(provider, allow_loopback)?;
-    let file = boundary.executable(executable)?;
+    let Binary { file, .. } = boundary.executable(executable)?;
     tokio::task::spawn_blocking(move || verify_binary(&file))
         .await
         .map_err(|_| TurnError::JcodeStockRequired)?
@@ -305,6 +303,8 @@ struct Scope {
     model: String,
     #[serde(default)]
     credential_hash: String,
+    #[serde(default)]
+    prompt_reference_version: u8,
 }
 
 impl Scope {
@@ -319,6 +319,7 @@ impl Scope {
             endpoint: provider.endpoint.to_string(),
             model: provider.model.clone(),
             credential_hash: ipc::digest(&provider.key),
+            prompt_reference_version: 1,
         }
     }
 }
@@ -335,6 +336,8 @@ struct Binding {
 struct SavedSession {
     snapshot: Value,
     journal: Vec<Value>,
+    #[serde(default)]
+    prompts: PromptRefs,
 }
 
 fn clear_paths(record: &mut Value) -> Result<(), TurnError> {
@@ -400,7 +403,11 @@ impl SavedSession {
             Err(_) => return Err(TurnError::InvalidSession),
         };
         let snapshot = serde_json::from_slice(&snapshot).map_err(|_| TurnError::InvalidSession)?;
-        let mut result = Self { snapshot, journal };
+        let mut result = Self {
+            snapshot,
+            journal,
+            prompts: PromptRefs::default(),
+        };
         if result.id() != Some(id) || result.has_private_data(key) {
             return Err(TurnError::InvalidSession);
         }
@@ -586,6 +593,7 @@ fn command(
     cwd: &Path,
     previous: Option<&str>,
     relay_authority: &str,
+    prompt_id: Uuid,
 ) -> Result<Command, TurnError> {
     let system = system_dir()?;
     let proxy = format!("http://{relay_authority}");
@@ -623,7 +631,7 @@ fn command(
             "--socket",
         ])
         .arg(runtime.join("turn.sock"))
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for name in [
@@ -645,7 +653,9 @@ fn command(
     if let Some(previous) = previous {
         command.args(["--resume", previous]);
     }
-    command.args(["run", "--json", "--stdin"]);
+    command
+        .args(["run", "--json", "--"])
+        .arg(reference(prompt_id));
     Ok(command)
 }
 
@@ -659,9 +669,9 @@ struct Report {
 
 async fn execute(
     turn: &Turn<'_>,
-    source: File,
+    source: Binary,
     provider: &Provider,
-    previous: Option<SavedSession>,
+    mut previous: Option<SavedSession>,
     scratch: &Scratch,
     before_launch: impl FnOnce() -> Result<(), TurnError>,
 ) -> Result<(TurnResult, SavedSession), TurnError> {
@@ -679,18 +689,30 @@ async fn execute(
     ];
     {
         let mut image = create_private_file(&binary).map_err(|_| TurnError::Isolation)?;
-        let count = io::copy(&mut source.take(BINARY_CAP + 1), &mut image)
+        let count = io::copy(&mut source.file.take(BINARY_CAP + 1), &mut image)
             .map_err(|_| TurnError::Isolation)?;
         if count > BINARY_CAP {
             return Err(TurnError::JcodeStockRequired);
         }
         image.sync_all().map_err(|_| TurnError::Isolation)?;
     }
+    if let Some(zone) = source.zone {
+        write_zone_mark(&binary, &zone)?;
+        if read_zone_mark(&binary)?.as_deref() != Some(zone.as_slice()) {
+            return Err(TurnError::Isolation);
+        }
+    }
     let executable = open_binary(&binary)?;
     verify_binary(&executable)?;
+    let mut prompts = previous
+        .as_mut()
+        .map(|saved| std::mem::take(&mut saved.prompts))
+        .unwrap_or_default();
     if let (Some(previous), Some(saved)) = (turn.previous, previous) {
         saved.install(&sessions, previous, &provider.key)?;
     }
+    let prompt_id = prompts.add(turn.prompt);
+    let prompts = Arc::new(prompts);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| TurnError::Relay)?;
@@ -719,6 +741,7 @@ async fn execute(
         &cwd,
         turn.previous,
         &address.to_string(),
+        prompt_id,
     )?;
     let chat = Arc::new(Chat::text_only());
     chat.arm()?;
@@ -726,7 +749,6 @@ async fn execute(
     let mut child = spawn_job(&mut command).map_err(|_| TurnError::Isolation)?;
     drop(command);
     let pid = child.id().ok_or(TurnError::Isolation)?;
-    let mut stdin = child.stdin.take().ok_or(TurnError::Execution)?;
     let stdout = child.stdout.take().ok_or(TurnError::Execution)?;
     let (cancel, cancelled) = watch::channel(());
     let app = (relay::Relay {
@@ -734,6 +756,7 @@ async fn execute(
         capability: &capability,
         pid,
         chat: chat.clone(),
+        prompts: Arc::clone(&prompts),
         provider: provider.clone(),
         cancel: cancelled,
     })
@@ -741,10 +764,6 @@ async fn execute(
     let result = timeout(TURN_TIMEOUT, async { tokio::select! {
         biased;
         output = async {
-            let send = async move {
-                stdin.write_all(turn.prompt.as_bytes()).await.map_err(|_| TurnError::Execution)?;
-                stdin.shutdown().await.map_err(|_| TurnError::Execution)
-            };
             let collect = async {
                 let mut bytes = Vec::new();
                 stdout.take(MAX_REPORT + 1).read_to_end(&mut bytes).await.map_err(|_| TurnError::Execution)?;
@@ -761,7 +780,7 @@ async fn execute(
                 }
                 Ok(())
             };
-            let ((), output, ()) = tokio::try_join!(send, collect, wait)?;
+            let (output, ()) = tokio::try_join!(collect, wait)?;
             Ok(output)
         } => output,
         _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => Err(TurnError::Relay),
@@ -789,10 +808,11 @@ async fn execute(
     {
         return Err(TurnError::Execution);
     }
-    let session = SavedSession::load(&sessions, &report.session_id, &provider.key)?;
-    if !session.confirms(turn.prompt, &report.text) {
+    let mut session = SavedSession::load(&sessions, &report.session_id, &provider.key)?;
+    if !session.confirms(&reference(prompt_id), &report.text) {
         return Err(TurnError::InvalidSession);
     }
+    session.prompts = Arc::unwrap_or_clone(prompts);
     Ok((
         TurnResult {
             text: report.text,
@@ -804,9 +824,7 @@ async fn execute(
 
 pub(super) async fn run(
     mut turn: Turn<'_>,
-    runtime: &Path,
-    repo: &Path,
-    allow_loopback: bool,
+    snapshot: super::ProviderSnapshot,
 ) -> Result<TurnResult, TurnError> {
     if turn.prompt.len() > MAX_PROMPT || turn.prompt.trim().is_empty() {
         return Err(TurnError::InvalidPrompt);
@@ -814,8 +832,10 @@ pub(super) async fn run(
     if turn.previous.is_some_and(|id| !session_id(id)) {
         return Err(TurnError::InvalidSession);
     }
-    let boundary = Boundary::open(runtime, repo, turn.workspace)?;
-    let provider = boundary.provider(turn.provider_file, allow_loopback)?;
+    let super::ProviderSnapshot {
+        boundary,
+        connection: provider,
+    } = snapshot;
     if private_text(turn.prompt, &[&provider.key]) {
         return Err(TurnError::InvalidPrompt);
     }

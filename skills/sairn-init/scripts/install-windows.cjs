@@ -5,13 +5,21 @@ const fs = require('node:fs');
 const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
+const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, rejected } = require('./windows-release.cjs');
+const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const hex = /^[0-9a-f]{64}$/;
-const jcodePattern = /^jcode v1\.4\.0-sairn\.1(?: [ -~]+)?$/;
+const legacyJcodePattern = /^jcode v1\.4\.0-sairn\.1(?: [ -~]+)?$/;
 const binFiles = ['sairn.exe', 'agent-social-runtime.exe', 'agent-social-worker.exe', 'jcode.exe'];
 const desktopName = 'sairn-desktop.exe';
+const receiptName = 'local-build.json';
+const releaseReceiptName = 'signed-build.json';
 const notice = 'licenses\\OFL-KaTeX.txt';
+const localModelVariables = [
+  'OPENAI_API_KEY', 'OPENAI_TOKEN', 'OPENAI_BASE_URL', 'OPENAI_MODEL',
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'JCODE_MODEL',
+];
 
 function registryPath(ctx) {
   return JSON.parse(ctx.ps(String.raw`
@@ -80,24 +88,42 @@ public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr wp,st
   checkCommandPaths(ctx, [stored.machine, stored.expanded].filter(Boolean).join(';'), true);
 }
 
+function versionProbe(ctx, bin, name, args) {
+  const { status, stdout } = ctx.run(join(bin, `${name}.exe`), args, { allowFailure: true });
+  if (status === 0) return stdout;
+  const message = `The ${name} version probe failed (exit ${status}).`;
+  if (Number.isInteger(status) && status > 0 && status <= 0xff) throw rejected(message);
+  throw new Error(message);
+}
+
+function recordedJcodeVersion({ jcodeVersion, jcodeTag }) {
+  return jcodeTag === undefined ? typeof jcodeVersion === 'string' && legacyJcodePattern.test(jcodeVersion)
+    : upstreamJcodeVersion(jcodeVersion, jcodeTag);
+}
+
 function verifyVersions(ctx, candidate) {
-  if (!versionPattern.test(candidate.version) || !jcodePattern.test(candidate.jcodeVersion)) throw new Error('Unexpected suite or Jcode version.');
-  if (fs.readdirSync(candidate.bin).sort().join('|') !== [...binFiles].sort().join('|')) throw new Error('Unexpected contents in the Runtime bin directory.');
+  if (!versionPattern.test(candidate.version) || !recordedJcodeVersion(candidate)) throw rejected('Unexpected suite or Jcode version.');
+  if (fs.readdirSync(candidate.bin).sort().join('|') !== [...binFiles].sort().join('|')) throw rejected('Unexpected contents in the Runtime bin directory.');
   for (const name of binFiles) {
     const file = join(candidate.bin, name);
     ctx.checkPath(file);
     ctx.assertNative(file);
   }
-  const cli = ctx.run(join(candidate.bin, 'sairn.exe'), ['version', '--json']);
-  if (JSON.parse(cli.stdout).version !== candidate.version) throw new Error('CLI version mismatch.');
+  const cli = versionProbe(ctx, candidate.bin, 'sairn', ['version', '--json']);
+  let cliVersion;
+  try { cliVersion = JSON.parse(cli)?.version; } catch { throw rejected('CLI version evidence was not JSON.'); }
+  if (cliVersion !== candidate.version) throw rejected('CLI version mismatch.');
   for (const name of ['agent-social-runtime', 'agent-social-worker']) {
-    const result = ctx.run(join(candidate.bin, `${name}.exe`), ['--version']);
-    if (result.stdout !== `${name} ${candidate.version}`) throw new Error(`${name} version mismatch.`);
+    const result = versionProbe(ctx, candidate.bin, name, ['--version']);
+    if (result !== `${name} ${candidate.version}`) throw rejected(`${name} version mismatch.`);
   }
-  const jcode = join(candidate.bin, 'jcode.exe');
-  if (ctx.run(jcode, ['--no-update', '--no-selfdev', '--version']).stdout !== candidate.jcodeVersion ||
-      !/^\s+--stdin(?:\s|$)/m.test(ctx.run(jcode, ['--no-update', '--no-selfdev', 'run', '--help']).stdout)) {
-    throw new Error('The pinned Jcode version with stdin prompt support is required.');
+  const flags = ['--no-update', '--no-selfdev'];
+  const jcodeSha256 = candidate.jcodeSha256 ?? candidate.sha256?.['jcode.exe'];
+  if (!hex.test(jcodeSha256) || ctx.hash(join(candidate.bin, 'jcode.exe')) !== jcodeSha256) {
+    throw rejected('Jcode does not match the expected executable SHA-256.');
+  }
+  if (versionProbe(ctx, candidate.bin, 'jcode', [...flags, '--version']) !== candidate.jcodeVersion) {
+    throw rejected('Jcode version output does not match the verified suite.');
   }
 }
 
@@ -142,12 +168,27 @@ function unchanged(ctx, daemon) {
   if (current?.pid !== daemon.pid || current.instance !== daemon.instance) throw new Error('The Daemon changed; setup did not restart it.');
 }
 
-function startProgram(ctx, file, runtime = false) {
-  return Number(ctx.ps(String.raw`
+function startProgram(ctx, file, runtime = false, track = false) {
+  const options = runtime ? { env: Object.fromEntries(localModelVariables
+    .filter(name => process.env[name]).map(name => [name, process.env[name]])) } : undefined;
+  const result = ctx.ps(String.raw`
     $options=@{FilePath=$env:SAIRN_START_FILE;WorkingDirectory=[IO.Path]::GetDirectoryName($env:SAIRN_START_FILE);PassThru=$true}
     if ($env:SAIRN_START_RUNTIME -eq '1') { $options.ArgumentList='serve'; $options.WindowStyle='Hidden' }
-    (Start-Process @options).Id
-  `, { SAIRN_START_FILE: file, SAIRN_START_RUNTIME: runtime ? '1' : '0' }));
+    if ($env:SAIRN_TRACK_START -ne '1') { (Start-Process @options).Id; return }
+    try { $child=Start-Process @options } catch {
+        $cause=$_.Exception
+        while ($cause -and $cause -isnot [ComponentModel.Win32Exception]) { $cause=$cause.InnerException }
+        if (!$cause) { throw }
+        ConvertTo-Json -Compress -InputObject @{startError=$cause.NativeErrorCode}
+        return
+    }
+    try {
+        $born = try { [string]$child.StartTime.ToFileTimeUtc() } catch { if (!$child.HasExited) { throw } }
+        $exitCode=if ($child.WaitForExit(750)) { $child.ExitCode }
+        ConvertTo-Json -Compress -InputObject @{pid=$child.Id; born=$born; exitCode=$exitCode}
+    } finally { $child.Dispose() }
+  `, { SAIRN_START_FILE: file, SAIRN_START_RUNTIME: runtime ? '1' : '0', SAIRN_TRACK_START: track ? '1' : '0' }, options);
+  return track ? JSON.parse(result) : Number(result);
 }
 
 async function waitFor(check, maxMs = 30_000) {
@@ -200,21 +241,29 @@ function installState(ctx) {
   return { runtime, desktop };
 }
 
-function sourceReceipt(ctx, version, files) {
+function sourceReceipt(ctx, candidate, files) {
   return {
-    schema: 2, arch: ctx.arch, sourceCommit: ctx.plan.source.commit, version: version.version,
-    jcodeVersion: version.jcodeVersion, sha256: Object.fromEntries(Object.entries(files).map(([name, file]) => [name, ctx.hash(file)])),
+    schema: 2, arch: ctx.arch, sourceCommit: ctx.plan.source.commit, version: candidate.version,
+    jcodeTag: candidate.jcodeTag, jcodeVersion: candidate.jcodeVersion,
+    sha256: Object.fromEntries(Object.entries(files).map(([name, file]) => [name, ctx.hash(file)])),
   };
 }
 
-function verifyReceipt(ctx, receipt, files) {
-  if (receipt.schema !== 2 || receipt.arch !== ctx.arch || receipt.sourceCommit !== ctx.plan.source.commit ||
-      receipt.version !== ctx.plan.source.tag.slice('source-v'.length) || !jcodePattern.test(receipt.jcodeVersion) ||
-      Object.keys(receipt.sha256 || {}).length !== Object.keys(files).length) throw new Error('Existing source install does not match this Skill pin; nothing was replaced.');
+function verifyReceipt(ctx, receipt, files, previous = false) {
+  if (receipt?.schema !== 2 || receipt.arch !== ctx.arch || !/^[0-9a-f]{40}$/.test(receipt.sourceCommit) ||
+      !versionPattern.test(receipt.version) || !recordedJcodeVersion(receipt) ||
+      (!previous && (receipt.sourceCommit !== ctx.plan.source?.commit || `source-v${receipt.version}` !== ctx.plan.source?.tag))) {
+    throw new Error('Existing source install does not match this Skill pin or a verified previous build; nothing was replaced.');
+  }
+  verifyDigests(ctx, receipt.sha256, files);
+}
+
+function verifyDigests(ctx, digests, files) {
+  if (Object.keys(digests || {}).length !== Object.keys(files).length) throw new Error('The installation receipt has an unexpected file inventory.');
   for (const [name, file] of Object.entries(files)) {
     ctx.checkPath(file);
-    if (!hex.test(receipt.sha256[name]) || ctx.hash(file) !== receipt.sha256[name]) {
-      throw new Error(`Installed source file does not match its receipt: ${name}`);
+    if (!hex.test(digests[name]) || ctx.hash(file) !== digests[name]) {
+      throw new Error(`Installed file does not match its receipt: ${name}`);
     }
   }
 }
@@ -226,13 +275,18 @@ function receiptFiles(bin, desktop) {
   ]);
 }
 
-function placeRuntime(ctx, candidate, receipt) {
+function stageRuntime(ctx, candidate, receipt) {
   const root = join(ctx.stage, 'runtime-install');
   ctx.newPrivate(root);
   const bin = join(root, 'bin');
   ctx.newPrivate(bin);
   for (const name of binFiles) fs.renameSync(join(candidate.bin, name), join(bin, name));
-  if (receipt) fs.writeFileSync(join(root, 'local-build.json'), JSON.stringify(receipt), { flag: 'wx' });
+  if (receipt) fs.writeFileSync(join(root, receiptName), JSON.stringify(receipt), { flag: 'wx' });
+  return root;
+}
+
+function placeRuntime(ctx, candidate, receipt) {
+  const root = stageRuntime(ctx, candidate, receipt);
   if (!ctx.checkPath(ctx.programs, { missing: true })) ctx.newPrivate(ctx.programs);
   moveDirectory(ctx, root, ctx.runtimeDir);
   return root;
@@ -242,9 +296,455 @@ function moveDirectory(ctx, from, to) {
   ctx.ps('[IO.Directory]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to });
 }
 
-async function install(ctx, release, build, initial, userPath, ready) {
-  const receiptFile = join(ctx.runtimeDir, 'local-build.json');
+function releaseOnlyError(ctx, ready, reason = ready.rejected) {
+  const target = `Windows ${ctx.arch}${ready.plan ? ` (${ready.plan.tag})` : ''}`;
+  return new Error(`No usable pinned release for ${target}. --release-only precludes a source build. Reason: ${reason || 'no complete suite'}`);
+}
+
+function releaseFiles(ctx) {
+  return { ...receiptFiles(ctx.binDir, ctx.desktopDir), 'uninstall.exe': join(ctx.desktopDir, 'uninstall.exe') };
+}
+
+function releaseReceipt(ctx, candidate) {
+  const { version, releaseTag, jcodeTag, jcodeVersion, desktopPins, runtimeDigests } = candidate;
+  const sha256 = { ...runtimeDigests, [desktopName]: desktopPins.AppSha256, [notice]: desktopPins.NoticeSha256,
+    'uninstall.exe': desktopPins.UninstallerSha256 };
+  return { schema: 1, arch: ctx.arch, version, releaseTag, jcodeTag, jcodeVersion, desktopPins, sha256 };
+}
+
+function fileDigests(ctx, files) {
+  return Object.fromEntries(Object.entries(files).map(([name, file]) => {
+    ctx.checkPath(file);
+    return [name, ctx.hash(file)];
+  }));
+}
+
+function runtimeFiles(bin) {
+  return Object.fromEntries(binFiles.map(name => [name, join(bin, name)]));
+}
+
+function checkInventory(ctx, dir, names, partial = false) {
+  ctx.checkPath(dir);
+  const entries = fs.readdirSync(dir);
+  if (entries.some(name => !names.includes(name)) || (!partial && entries.length !== names.length)) {
+    throw new Error('An installation directory has unexpected contents; its files were not removed.');
+  }
+  for (const name of entries) {
+    const file = join(dir, name);
+    ctx.checkPath(file);
+    const type = fs.lstatSync(file);
+    if (['bin', 'licenses'].includes(name) ? !type.isDirectory() : !type.isFile()) {
+      throw new Error(`Unexpected file type in the SAIRN installation: ${name}.`);
+    }
+  }
+  return entries;
+}
+
+function checkDesktopFiles(ctx, dir, fromRelease, partial = false) {
+  const names = [desktopName, 'licenses', ...(fromRelease ? ['uninstall.exe'] : [])];
+  if (checkInventory(ctx, dir, names, partial).includes('licenses')) {
+    checkInventory(ctx, join(dir, 'licenses'), ['OFL-KaTeX.txt'], partial);
+  }
+}
+
+function installedSuite(ctx, release, exactRelease) {
+  const receipts = [receiptName, releaseReceiptName].filter(name => ctx.checkPath(join(ctx.runtimeDir, name), { missing: true, privateFile: true }));
+  if (receipts.length > 1) throw new Error('Multiple installation receipts; nothing was replaced.');
+  if (!receipts.length && !exactRelease) return null;
+  const receipt = receipts.length ? JSON.parse(fs.readFileSync(join(ctx.runtimeDir, receipts[0]), 'utf8').replace(/^\uFEFF/, '')) : null;
+  if (receipts.length && (!receipt || typeof receipt !== 'object')) throw new Error('Invalid private Windows installation receipt.');
+  const fromRelease = receipts[0] !== receiptName;
+  ctx.checkPath(ctx.runtimeDir, { ownerOnly: true });
+  ctx.checkPath(ctx.binDir, { ownerOnly: true });
+  checkInventory(ctx, ctx.runtimeDir, ['bin', ...receipts]);
+  checkInventory(ctx, ctx.binDir, binFiles);
+  checkDesktopFiles(ctx, ctx.desktopDir, fromRelease);
+  let previous;
+  if (fromRelease) {
+    if (!receipt) verifyDigests(ctx, exactRelease.runtimeDigests, runtimeFiles(ctx.binDir));
+    const evidence = receipt || exactRelease;
+    if ((receipt && (receipt.schema !== 1 || receipt.arch !== ctx.arch)) ||
+        !versionPattern.test(evidence.version) || evidence.releaseTag !== `runtime-v${evidence.version}` ||
+        evidence.desktopPins?.UninstallKey !== 'SAIRN' || !release.verifyInstalledDesktop(ctx, evidence.desktopPins, evidence.version)) {
+      throw new Error('The Desktop and Runtime do not match a known release installation.');
+    }
+    previous = receipt || releaseReceipt(ctx, evidence);
+    verifyDigests(ctx, previous.sha256, releaseFiles(ctx));
+  } else {
+    assertNoDesktopReceipt(ctx);
+    ctx.checkPath(ctx.desktopDir, { ownerOnly: true });
+    verifyReceipt(ctx, receipt, receiptFiles(ctx.binDir, ctx.desktopDir), true);
+    previous = receipt;
+  }
+  verifyVersions(ctx, { ...previous, bin: ctx.binDir });
+  verifyDesktopVersion(ctx, ctx.desktopExe, previous.version);
+  return previous;
+}
+
+function compareVersions(left, right) {
+  const versions = [left, right].map(version => version.split('.').map(BigInt));
+  for (const [index, part] of versions[0].entries()) {
+    if (part !== versions[1][index]) return part > versions[1][index] ? 1 : -1;
+  }
+  return 0;
+}
+
+function approvedSource(ctx, selectedVersion, previous) {
+  const { enabled, tag, commit } = ctx.plan.source ?? {};
+  const version = typeof tag === 'string' && tag.startsWith('source-v') && tag.slice(8);
+  if (enabled !== true || !versionPattern.test(version) || !/^[0-9a-f]{40}$/.test(commit)) {
+    throw new Error('No exact public source version is enabled for Windows setup.');
+  }
+  if (selectedVersion && selectedVersion !== version) throw new Error(`Source ${version} does not match the selected pinned suite ${selectedVersion}.`);
+  if (previous && compareVersions(version, previous.version) < 0) throw new Error(`Refusing to downgrade Windows ${previous.version} to source ${version}.`);
+  return { version, commit, jcode: upstreamJcodePin(ctx.arch, ctx.plan.jcode) };
+}
+
+function verifySourceCandidate(ctx, candidate, { version, commit, jcode }) {
+  if (candidate.version !== version || candidate.sourceCommit !== commit ||
+      candidate.jcodeTag !== jcode.tag || candidate.jcodeSha256 !== jcode.binarySha256) {
+    throw new Error('The Windows build does not match the approved source and official Jcode executable.');
+  }
+  verifyVersions(ctx, candidate);
+  verifyDesktopVersion(ctx, candidate.desktopExe, candidate.version);
+}
+
+function runningDaemon(ctx, version) {
+  const daemon = readDaemon(ctx, version);
+  const items = processes(ctx).filter(item => item.name !== 'sairn-desktop');
+  const runtimes = items.filter(item => item.name === 'agent-social-runtime');
+  if (!daemon) {
+    if (items.length) throw new Error('An unverified Runtime or Worker is running; nothing was replaced.');
+    return null;
+  }
+  if (runtimes.length !== 1 || runtimes[0].pid !== daemon.pid) throw new Error('Another Runtime is running; nothing was replaced.');
+  const owned = processIdentity(ctx, ctx.runtimeExe, daemon.pid, { runtime: true });
+  if (!owned) throw new Error('The Daemon process changed.');
+  for (const item of items.filter(item => item.name === 'agent-social-worker')) {
+    const worker = processIdentity(ctx, join(ctx.binDir, 'agent-social-worker.exe'), item.pid);
+    if (worker?.parent !== daemon.pid) throw new Error('A Worker does not belong to the verified Daemon.');
+  }
+  return { ...daemon, born: owned.born };
+}
+
+function assertIdle(ctx) {
+  if (processes(ctx).length) throw new Error('Quit SAIRN Desktop from the tray and stop any other Runtime or Worker before retrying.');
+}
+
+function assertUpdatePath(ctx, before) {
+  const current = registryPath(ctx);
+  if (!sameRegistryPath(current, before)) throw new Error('PATH changed during update; it was not overwritten.');
+  checkCommandPaths(ctx, [current.machine, current.expanded].filter(Boolean).join(';'), true);
+}
+
+function activationFailed(message) {
+  return Object.assign(new Error(message), { activationFailed: true });
+}
+
+function startCandidate(ctx, file, runtime, remember) {
+  const name = runtime ? 'Daemon' : 'Desktop';
+  const launch = startProgram(ctx, file, runtime, true);
+  if (Number.isInteger(launch?.startError)) {
+    const message = `Windows did not launch the candidate ${name} (error ${launch.startError}).`;
+    if ([126, 193, 216, 1157].includes(launch.startError)) throw activationFailed(message);
+    throw new Error(message);
+  }
+  if (!Number.isInteger(launch?.pid) || launch.pid < 1 || launch.pid > 0x7fffffff) throw new Error(`The candidate ${name} launch was not confirmed.`);
+  remember(launch);
+  if (Number.isInteger(launch.exitCode)) {
+    const status = launch.exitCode >>> 0;
+    const message = `The candidate ${name} exited before activation (status 0x${status.toString(16)}).`;
+    if (status <= 0xff || [0xc0000005, 0xc000007b, 0xc0000135, 0xc0000142].includes(status)) throw activationFailed(message);
+    throw new Error(message);
+  }
+  if (typeof launch.born !== 'string' || !/^\d+$/.test(launch.born)) throw new Error(`The candidate ${name} creation time was not confirmed.`);
+  return launch;
+}
+
+async function activateDaemon(ctx, version, remember) {
+  if (runningDaemon(ctx, version)) throw new Error('A Daemon started outside the update before activation.');
+  const launch = startCandidate(ctx, ctx.runtimeExe, true, remember);
+  const daemon = await waitFor(() => {
+    const current = readDaemon(ctx, version);
+    if (current && current.pid !== launch.pid) throw new Error('An unexpected Daemon answered private IPC.');
+    if (!current && !processes(ctx).some(item => item.pid === launch.pid)) {
+      throw new Error('The candidate Daemon disappeared before private IPC; its exit status could not be verified.');
+    }
+    return current;
+  });
+  if (!daemon) throw activationFailed('The candidate Daemon did not become ready over private IPC.');
+  if (!processIdentity(ctx, ctx.runtimeExe, daemon.pid, { born: launch.born, runtime: true })) throw new Error('The started Daemon changed.');
+  return daemon;
+}
+
+async function activateDesktop(ctx, remember) {
+  if (desktopProcesses(ctx, true).length) throw new Error('A Desktop started outside the update before activation.');
+  const launch = startCandidate(ctx, ctx.desktopExe, false, remember);
+  const desktop = await waitFor(() => {
+    const item = desktopProcesses(ctx, true).find(item => item.pid === launch.pid);
+    if (!item) throw new Error('The candidate Desktop disappeared without a window; its exit status could not be verified.');
+    return item.window && item;
+  });
+  if (!desktop) throw activationFailed('The candidate Desktop did not open a window.');
+  if (!processIdentity(ctx, ctx.desktopExe, desktop.pid, { born: launch.born })) throw new Error('The started Desktop changed.');
+  return desktop;
+}
+
+function updateResult(ctx, previous, current, rejectedRelease, { daemon, desktop = null, noOp = false }) {
+  return {
+    Status: 'verified', NoOp: noOp, Origin: current.releaseTag ? 'pinned-release' : 'local-source', Platform: ctx.arch,
+    PreviousVersion: previous.version, PreviousJcode: previous.jcodeVersion, PreviousReleaseTag: previous.releaseTag || null,
+    PreviousSourceCommit: previous.sourceCommit || null, PreviousJcodeSha256: previous.sha256['jcode.exe'],
+    Version: current.version, Jcode: current.jcodeVersion, JcodeSha256: current.sha256['jcode.exe'],
+    ReleaseTag: current.releaseTag || null, SourceCommit: current.sourceCommit || null, ReleaseRejected: rejectedRelease || null,
+    Bin: ctx.binDir, Daemon: daemon, Desktop: desktop, ManagedWorker: Boolean(daemon), UserPathPreserved: true,
+  };
+}
+
+function updatePreflight(ctx, release, previous, userPath, baseline) {
+  if (JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous)) throw new Error('The previous suite changed before activation.');
+  assertUpdatePath(ctx, userPath);
+  if (processes(ctx).some(item => item.name === 'sairn-desktop')) {
+    throw new Error('Quit SAIRN Desktop from the tray before updating. No Desktop process was stopped.');
+  }
+  const daemon = runningDaemon(ctx, previous.version);
+  const snapshot = registry(ctx);
+  verifyRegistry(ctx, snapshot, previous.version, { fromRelease: Boolean(previous.releaseTag) });
+  if (baseline && (snapshot !== baseline.snapshot || daemon?.born !== baseline.daemon?.born ||
+      daemon?.instance !== baseline.daemon?.instance || daemon?.pid !== baseline.daemon?.pid)) {
+    throw new Error('The previous Desktop registry or Daemon changed while preparing the update; nothing was replaced.');
+  }
+  if (daemon && processIdentity(ctx, ctx.runtimeExe, daemon.pid, { born: daemon.born, probeConsole: true, runtime: true })?.outcome !== 'verified') {
+    throw new Error('A dedicated console for the verified Daemon is required for update. No signal was sent.');
+  }
+  return { daemon, snapshot };
+}
+
+async function replaceSuite(ctx, release, previous, candidate, userPath, baseline) {
+  const fromRelease = Boolean(candidate.releaseTag);
+  const stagedDesktop = !fromRelease && dirname(candidate.desktopExe);
+  let receipt;
+  if (stagedDesktop) {
+    checkDesktopFiles(ctx, stagedDesktop, false);
+    receipt = sourceReceipt(ctx, candidate, receiptFiles(candidate.bin, stagedDesktop));
+    if (receipt.sha256['jcode.exe'] !== candidate.jcodeSha256) throw new Error('The downloaded Jcode changed before activation.');
+  }
+  const next = stageRuntime(ctx, candidate, receipt);
+  const nextBin = join(next, 'bin');
+  const nextDigests = fromRelease ? candidate.runtimeDigests : Object.fromEntries(binFiles.map(name => [name, receipt.sha256[name]]));
+  checkInventory(ctx, nextBin, binFiles);
+  verifyDigests(ctx, nextDigests, runtimeFiles(nextBin));
+  const { daemon, snapshot } = updatePreflight(ctx, release, previous, userPath, baseline);
+  const parkedRegistry = previous.releaseTag ? JSON.stringify({ ...JSON.parse(snapshot), uninstall: null }) : snapshot;
+
+  const backup = join(ctx.stage, fromRelease ? 'previous-for-release' : 'previous-for-source');
+  ctx.newPrivate(backup);
+  fs.writeFileSync(join(backup, 'desktop-registry.json'), snapshot, { flag: 'wx' });
+  const oldRuntime = join(backup, 'runtime');
+  const oldDesktop = join(backup, 'desktop');
+  let shutdown = 'unchanged', runtimeAway = false, desktopAway = false, runtimeNew = false, desktopNew = false, nsisExited = false;
+  let startedDaemon, startedDesktop;
+  let registryParked = false;
+  ctx.recoveryDirectory = backup;
+  try {
+    if (daemon) {
+      unchanged(ctx, daemon);
+      shutdown = 'unconfirmed';
+      const result = processIdentity(ctx, ctx.runtimeExe, daemon.pid, { born: daemon.born, stop: true, runtime: true });
+      if (result?.outcome === 'not-sent') {
+        shutdown = 'unchanged';
+        throw new Error('The verified Daemon console could not be isolated at shutdown. No signal was sent.');
+      }
+      if (result?.outcome !== 'clean') throw new Error('The original Daemon did not confirm a clean Ctrl+C shutdown.');
+      shutdown = 'clean';
+    }
+    assertIdle(ctx);
+    if (readDaemon(ctx, previous.version)) throw new Error('Private IPC is still active after shutdown.');
+    moveDirectory(ctx, ctx.runtimeDir, oldRuntime);
+    runtimeAway = true;
+    moveDirectory(ctx, ctx.desktopDir, oldDesktop);
+    desktopAway = true;
+    if (previous.releaseTag) {
+      if (JSON.stringify(JSON.parse(registry(ctx, snapshot, parkedRegistry))) !== parkedRegistry) throw new Error('The old Desktop uninstall receipt was not set aside.');
+      registryParked = true;
+    }
+    moveDirectory(ctx, next, ctx.runtimeDir);
+    runtimeNew = true;
+    if (fromRelease) {
+      assertIdle(ctx);
+      release.installDesktop(ctx, candidate, { update: true });
+      nsisExited = true;
+      verifyRegistry(ctx, registry(ctx), candidate.version, { fromRelease: true });
+      receipt = releaseReceipt(ctx, candidate);
+      verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
+      fs.writeFileSync(join(ctx.runtimeDir, releaseReceiptName), JSON.stringify(receipt), { flag: 'wx' });
+    } else {
+      moveDirectory(ctx, stagedDesktop, ctx.desktopDir);
+      desktopNew = true;
+    }
+    const current = installedSuite(ctx, release);
+    if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error('The activated suite no longer matches the staged build.');
+    const running = await activateDaemon(ctx, current.version, launch => { startedDaemon = launch; });
+    const desktop = await activateDesktop(ctx, launch => { startedDesktop = launch; });
+    unchanged(ctx, running);
+    assertUpdatePath(ctx, userPath);
+    ctx.recoveryDirectory = null;
+    return { current, daemon: running, desktop };
+  } catch (error) {
+    try {
+      if (error.installerUnconfirmed || error.processError) throw new Error('A Windows process or mutation did not confirm its outcome.');
+      if (shutdown === 'unconfirmed') throw new Error('Cannot confirm the outcome of the original Daemon shutdown.');
+      if (shutdown === 'unchanged' && !runtimeAway) {
+        const original = runningDaemon(ctx, previous.version);
+        if (original?.instance !== daemon?.instance || original?.born !== daemon?.born ||
+            JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
+          throw new Error('The previous suite or Daemon state could not be confirmed.');
+        }
+      } else {
+        for (const [launch, file, runtime] of [[startedDesktop, ctx.desktopExe, false], [startedDaemon, ctx.runtimeExe, true]]) {
+          if (!launch?.born) continue;
+          const result = processIdentity(ctx, file, launch.pid, { born: launch.born, stop: true, runtime });
+          if (runtime && result && result.outcome !== 'clean') throw new Error('The candidate Daemon did not confirm a clean Ctrl+C shutdown.');
+        }
+        assertIdle(ctx);
+        if (runtimeNew && readDaemon(ctx, candidate.version)) throw new Error('A candidate still answers on private IPC.');
+        nsisExited ||= Boolean(error.installerExited);
+        const actual = registry(ctx);
+        const discardDesktop = desktopNew || (nsisExited && ctx.checkPath(ctx.desktopDir, { missing: true }));
+        if ((!nsisExited && actual !== (registryParked ? parkedRegistry : snapshot)) ||
+            (desktopAway && !discardDesktop && ctx.checkPath(ctx.desktopDir, { missing: true }))) {
+          throw new Error('The Desktop path or registry changed before the installer ran.');
+        }
+        if (runtimeAway && !runtimeNew && ctx.checkPath(ctx.runtimeDir, { missing: true })) {
+          throw new Error('The Runtime restore path is occupied.');
+        }
+        if (discardDesktop) {
+          checkDesktopFiles(ctx, ctx.desktopDir, fromRelease, fromRelease);
+          const digests = fromRelease
+            ? { [desktopName]: candidate.desktopPins.AppSha256, 'uninstall.exe': candidate.desktopPins.UninstallerSha256, [notice]: candidate.desktopPins.NoticeSha256 }
+            : { [desktopName]: receipt.sha256[desktopName], [notice]: receipt.sha256[notice] };
+          for (const [name, digest] of Object.entries(digests)) {
+            const file = join(ctx.desktopDir, name);
+            if ((!fromRelease || ctx.checkPath(file, { missing: true })) && ctx.hash(file) !== digest) {
+              throw new Error(`Unexpected candidate Desktop file: ${name}.`);
+            }
+          }
+        }
+        if (runtimeNew) {
+          const name = fromRelease ? releaseReceiptName : receiptName;
+          const entries = checkInventory(ctx, ctx.runtimeDir, ['bin', name], fromRelease);
+          checkInventory(ctx, ctx.binDir, binFiles);
+          if (entries.includes(name)) {
+            const path = join(ctx.runtimeDir, name);
+            ctx.checkPath(path, { privateFile: true });
+            if (!receipt || fs.readFileSync(path, 'utf8') !== JSON.stringify(receipt)) throw new Error('Unexpected candidate installation receipt.');
+          }
+          verifyDigests(ctx, nextDigests, runtimeFiles(ctx.binDir));
+        }
+        if (actual !== snapshot) {
+          verifyRegistry(ctx, actual, candidate.version, { fromRelease, partial: true });
+          if (registry(ctx, actual, snapshot) !== snapshot) throw new Error('The previous Desktop registry could not be restored.');
+        }
+        if (discardDesktop) moveDirectory(ctx, ctx.desktopDir, join(backup, 'candidate-desktop'));
+        if (runtimeNew) moveDirectory(ctx, ctx.runtimeDir, join(backup, 'candidate-runtime'));
+        if (desktopAway) moveDirectory(ctx, oldDesktop, ctx.desktopDir);
+        if (runtimeAway) moveDirectory(ctx, oldRuntime, ctx.runtimeDir);
+        if (JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
+          throw new Error('The restored files or registry did not match the previous suite.');
+        }
+        if (daemon) await activateDaemon(ctx, previous.version, () => {});
+        else if (runningDaemon(ctx, previous.version)) throw new Error('The original stopped Daemon state could not be restored.');
+      }
+    } catch (rollback) {
+      throw new Error(`${error.message} Recovery is unconfirmed: ${rollback.message} Backup: ${backup}. Do not retry automatically.`, { cause: rollback });
+    }
+    ctx.recoveryDirectory = null;
+    throw Object.assign(new Error(`${error.message} Previous suite verified; Daemon ${daemon ? 'running' : 'still stopped'}.`, { cause: error }), {
+      canFallback: !error.policyBlocked && !error.installerNotStarted && Boolean(error.activationFailed || error.candidateRejected),
+    });
+  }
+}
+
+async function update(ctx, release, build, initial, userPath, ready) {
+  if (!initial.runtime || !initial.desktop) throw new Error('--update requires a complete existing Windows Runtime and Desktop installation.');
+  let previous = installedSuite(ctx, release);
+  const selectedVersion = ready.plan?.version ?? ready.version;
+  if (previous && selectedVersion && compareVersions(selectedVersion, previous.version) < 0) {
+    throw new Error(`Refusing to downgrade Windows ${previous.version} to ${selectedVersion}.`);
+  }
+  let candidate;
+  let rejectedRelease = ready.rejected;
+  if (ready.plan) {
+    try {
+      candidate = release.stageRelease(ctx, ready.plan);
+      if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
+      candidate.runtimeDigests = fileDigests(ctx, runtimeFiles(candidate.bin));
+      verifyVersions(ctx, candidate);
+    } catch (error) {
+      if (!error.candidateRejected || error.processError || error.policyBlocked) throw error;
+      candidate = null;
+      rejectedRelease = error.message;
+    }
+  }
+  const withoutReceipt = !previous;
+  if (withoutReceipt) {
+    if (!candidate) throw new Error('The existing installation has no verifiable receipt; nothing was replaced.');
+    previous = installedSuite(ctx, release, candidate);
+  }
+  if (candidate) {
+    const sameBuild = previous.releaseTag === candidate.releaseTag && previous.jcodeVersion === candidate.jcodeVersion &&
+      previous.sha256[desktopName] === candidate.desktopPins.AppSha256 && previous.sha256['uninstall.exe'] === candidate.desktopPins.UninstallerSha256 &&
+      previous.sha256[notice] === candidate.desktopPins.NoticeSha256 &&
+      binFiles.every(name => previous.sha256[name] === candidate.runtimeDigests[name]);
+    if (sameBuild) {
+      if (!release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) throw new Error('The selected release Desktop could not be verified.');
+      assertUpdatePath(ctx, userPath);
+      verifyRegistry(ctx, registry(ctx), previous.version, { fromRelease: true });
+      const daemon = runningDaemon(ctx, previous.version);
+      if (withoutReceipt) {
+        const path = join(ctx.runtimeDir, releaseReceiptName);
+        fs.writeFileSync(path, JSON.stringify(previous), { flag: 'wx' });
+        ctx.checkPath(path, { privateFile: true });
+      }
+      return updateResult(ctx, previous, previous, null, { daemon, noOp: true });
+    }
+    if (withoutReceipt) throw new Error('The existing installation does not match the selected pinned suite; nothing was replaced.');
+    const baseline = updatePreflight(ctx, release, previous, userPath);
+    build.ensureRuntimeTools(ctx, { update: true });
+    try {
+      const result = await replaceSuite(ctx, release, previous, candidate, userPath, baseline);
+      return updateResult(ctx, previous, result.current, null, result);
+    } catch (error) {
+      if (!error.canFallback) throw error;
+      rejectedRelease = error.message;
+    }
+  }
+
+  try {
+    const approved = approvedSource(ctx, selectedVersion, previous);
+    const { version, commit, jcode } = approved;
+    if (previous.version === version && previous.sourceCommit === commit && previous.jcodeTag === jcode.tag &&
+        previous.sha256['jcode.exe'] === jcode.binarySha256) {
+      assertUpdatePath(ctx, userPath);
+      verifyRegistry(ctx, registry(ctx), previous.version);
+      return updateResult(ctx, previous, previous, rejectedRelease, { daemon: runningDaemon(ctx, previous.version), noOp: true });
+    }
+    const baseline = updatePreflight(ctx, release, previous, userPath);
+    candidate = build.buildSource(ctx, { update: true });
+    verifySourceCandidate(ctx, candidate, approved);
+    const result = await replaceSuite(ctx, release, previous, candidate, userPath, baseline);
+    return updateResult(ctx, previous, result.current, rejectedRelease, result);
+  } catch (error) {
+    throw new Error(`Pinned update unavailable (${rejectedRelease || 'no complete release'}). Approved source update stopped: ${error.message}`, { cause: error });
+  }
+}
+
+async function install(ctx, release, build, initial, userPath, ready, releaseOnly) {
+  const receiptFile = join(ctx.runtimeDir, receiptName);
   const existingReceipt = ctx.checkPath(receiptFile, { missing: true });
+  if (releaseOnly && existingReceipt) {
+    throw new Error('Existing local-source installation left unchanged; --release-only does not reuse or replace it.');
+  }
   let candidate;
   let releaseRejected = ready.rejected;
   if (existingReceipt) {
@@ -256,6 +756,7 @@ async function install(ctx, release, build, initial, userPath, ready) {
   } else if (ready.plan) {
     try {
       candidate = release.stageRelease(ctx, ready.plan);
+      candidate.runtimeDigests = fileDigests(ctx, runtimeFiles(candidate.bin));
       verifyVersions(ctx, candidate);
     } catch (error) {
       if (error.processError || error.policyBlocked) throw error;
@@ -263,21 +764,22 @@ async function install(ctx, release, build, initial, userPath, ready) {
       releaseRejected = error.message;
     }
   }
-  const signed = Boolean(candidate?.releaseTag);
+  const fromRelease = Boolean(candidate?.releaseTag);
+  if (releaseOnly && !fromRelease) throw releaseOnlyError(ctx, ready, releaseRejected);
+  let approved;
   if (!candidate) {
     if (initial.runtime || initial.desktop) throw new Error('Source fallback will not replace an existing Runtime or Desktop.');
+    approved = approvedSource(ctx, ready.plan?.version ?? ready.version);
     assertNoDesktopReceipt(ctx);
-    desktopProcesses(ctx, false);
-    console.error(`Signed release not usable: ${releaseRejected || 'no complete suite'}. Building reviewed source.`);
+    console.error(`Pinned release not usable: ${releaseRejected || 'no complete suite'}. Building reviewed source.`);
   }
-  let signedDesktop = false;
-  if (signed) signedDesktop = release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version);
-  const signedDigests = signed && Object.fromEntries(binFiles.map(name => [name, ctx.hash(join(candidate.bin, name))]));
-  desktopProcesses(ctx, signedDesktop || Boolean(candidate?.reusedSource));
-  build.ensureRuntimeTools(ctx);
-  if (!candidate) candidate = build.buildSource(ctx);
-  if (!signed && (candidate.version !== ctx.plan.source.tag.slice('source-v'.length) || candidate.sourceCommit !== ctx.plan.source.commit)) {
-    throw new Error('The Windows build does not match the approved source commit and release version.');
+  let releaseDesktop = false;
+  if (fromRelease) releaseDesktop = release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version);
+  desktopProcesses(ctx, releaseDesktop || Boolean(candidate?.reusedSource));
+  if (candidate) build.ensureRuntimeTools(ctx);
+  else {
+    candidate = build.buildSource(ctx);
+    verifySourceCandidate(ctx, candidate, approved);
   }
   const now = installState(ctx);
   if (now.runtime !== initial.runtime || now.desktop !== initial.desktop) throw new Error('Installation changed during setup; nothing was overwritten.');
@@ -287,18 +789,13 @@ async function install(ctx, release, build, initial, userPath, ready) {
 
   if (candidate.reusedSource) {
     verifyVersions(ctx, candidate);
-  } else if (signed && initial.runtime) {
-    for (const name of binFiles) {
-      const file = join(ctx.binDir, name);
-      ctx.checkPath(file);
-      if (ctx.hash(file) !== ctx.hash(join(candidate.bin, name))) throw new Error('The existing Runtime does not match the verified release.');
-    }
+  } else if (fromRelease && initial.runtime) {
+    verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(ctx.binDir));
     verifyVersions(ctx, { ...candidate, bin: ctx.binDir });
-  } else if (signed) {
+  } else if (fromRelease) {
+    verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(candidate.bin));
     placeRuntime(ctx, candidate);
   } else {
-    verifyVersions(ctx, candidate);
-    verifyDesktopVersion(ctx, candidate.desktopExe, candidate.version);
     const desktopStage = join(ctx.stage, 'desktop-install');
     ctx.newPrivate(desktopStage);
     fs.mkdirSync(join(desktopStage, 'licenses'));
@@ -307,6 +804,7 @@ async function install(ctx, release, build, initial, userPath, ready) {
     fs.renameSync(stockNotice, join(desktopStage, notice));
     fs.renameSync(candidate.desktopExe, join(desktopStage, desktopName));
     const receipt = sourceReceipt(ctx, candidate, receiptFiles(candidate.bin, desktopStage));
+    if (receipt.sha256['jcode.exe'] !== candidate.jcodeSha256) throw new Error('The downloaded Jcode changed before installation.');
     const runtimeStage = placeRuntime(ctx, candidate, receipt);
     try { moveDirectory(ctx, desktopStage, ctx.desktopDir); }
     catch (error) { moveDirectory(ctx, ctx.runtimeDir, runtimeStage); throw error; }
@@ -320,16 +818,9 @@ async function install(ctx, release, build, initial, userPath, ready) {
     daemon = await waitFor(() => readDaemon(ctx, candidate.version));
     if (!daemon || daemon.pid !== pid) throw new Error('The started Daemon did not pass IPC verification.');
   }
-  if (signed && !signedDesktop) {
+  if (fromRelease && !releaseDesktop) {
     try { release.installDesktop(ctx, candidate); }
     finally { unchanged(ctx, daemon); }
-  }
-  if (signed) {
-    for (const name of binFiles) {
-      const file = join(ctx.binDir, name);
-      ctx.checkPath(file);
-      if (ctx.hash(file) !== signedDigests[name]) throw new Error('An installed Runtime file changed during Desktop setup.');
-    }
   }
   verifyDesktopVersion(ctx, ctx.desktopExe, candidate.version);
   const desktopDigest = ctx.hash(ctx.desktopExe);
@@ -350,8 +841,17 @@ async function install(ctx, release, build, initial, userPath, ready) {
   unchanged(ctx, daemon);
   completePath(ctx, userPath);
   unchanged(ctx, daemon);
+  if (fromRelease) {
+    const receipt = releaseReceipt(ctx, candidate);
+    verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
+    const path = join(ctx.runtimeDir, releaseReceiptName);
+    if (!ctx.checkPath(path, { missing: true, privateFile: true })) {
+      fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
+      ctx.checkPath(path, { privateFile: true });
+    }
+  }
   return {
-    Status: 'verified', Origin: signed ? 'signed-release' : 'local-source', Platform: ctx.arch,
+    Status: 'verified', Origin: fromRelease ? 'pinned-release' : 'local-source', Platform: ctx.arch,
     SourceCommit: candidate.sourceCommit || null, Version: candidate.version, ReleaseTag: candidate.releaseTag || null,
     ReleaseRejected: releaseRejected || null, ReusedLocalBuild: Boolean(candidate.reusedSource), Bin: ctx.binDir,
     Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, UserPathPersisted: true,
@@ -359,7 +859,11 @@ async function install(ctx, release, build, initial, userPath, ready) {
 }
 
 async function main(args) {
-  if (args.length && (args.length !== 1 || args[0] !== '--install')) throw new Error('Use install-windows.cjs with --install, or with no argument to preview.');
+  const releaseOnly = args.length === 2 && args.includes('--install') && args.includes('--release-only');
+  const updating = args.length === 1 && args[0] === '--update';
+  if (args.length && !updating && !releaseOnly && (args.length !== 1 || args[0] !== '--install')) {
+    throw new Error('Use install-windows.cjs with --update, --install [--release-only], or no argument to preview.');
+  }
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 12)) throw new Error('Use a native Node.js LTS (22.12 or newer).');
   const release = require('./windows-release.cjs');
@@ -367,12 +871,8 @@ async function main(args) {
   const ctx = host();
   const { localAppData } = ctx.windows;
   const source = require('./macos-release.json').source;
-  if (source?.enabled !== true || typeof source.tag !== 'string' || !source.tag.startsWith('source-v') ||
-      !versionPattern.test(source.tag.slice(8)) || !/^[0-9a-f]{40}$/.test(source.commit)) {
-    throw new Error('No exact public source version is enabled for Windows setup.');
-  }
   Object.assign(ctx, {
-    plan: { source }, binFiles, programs: join(localAppData, 'Programs'),
+    plan: { source, jcode: readJcodeManifest() }, binFiles, programs: join(localAppData, 'Programs'),
     runtimeDir: join(localAppData, 'Programs', 'SAIRN'), binDir: join(localAppData, 'Programs', 'SAIRN', 'bin'),
     desktopDir: join(localAppData, 'SAIRN'), desktopExe: join(localAppData, 'SAIRN', desktopName),
     runtimeExe: join(localAppData, 'Programs', 'SAIRN', 'bin', 'agent-social-runtime.exe'),
@@ -386,10 +886,12 @@ async function main(args) {
   const ready = {};
   try { ready.plan = release.releasePlan(ctx); }
   catch (error) {
-    if (error.processError || error.policyBlocked) throw error;
+    if (error.processError || error.policyBlocked || (updating && !error.candidateRejected)) throw error;
     ready.rejected = error.message;
+    ready.version = error.releaseVersion;
   }
-  if (!args.length) return { Status: 'preview', Platform: ctx.arch, Release: ready.plan?.tag || null, ReleaseRejected: ready.rejected, Source: source.tag, SourceCommit: source.commit };
+  if (!args.length) return { Status: 'preview', Platform: ctx.arch, Release: ready.plan?.tag || null, ReleaseRejected: ready.rejected, Source: source?.tag, SourceCommit: source?.commit };
+  if (releaseOnly && !ready.plan) throw releaseOnlyError(ctx, ready);
 
   const lock = join(localAppData, 'sairn-install.lock');
   if (ctx.checkPath(lock, { missing: true })) throw new Error('A setup lock already exists. No existing state was changed.');
@@ -397,12 +899,16 @@ async function main(args) {
   try {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     ctx.newPrivate(ctx.stage);
-    try { return await install(ctx, release, build, initial, userPath, ready); }
-    finally {
-      try { ctx.checkPath(ctx.stage, { ownerOnly: true }); fs.rmSync(ctx.stage, { recursive: true, force: false }); }
-      catch { console.error(`Could not remove the private stage at ${ctx.stage}.`); }
+    try {
+      return await (updating ? update(ctx, release, build, initial, userPath, ready) : install(ctx, release, build, initial, userPath, ready, releaseOnly));
     }
-  } finally { fs.rmdirSync(lock); }
+    finally {
+      if (!ctx.recoveryDirectory) {
+        try { ctx.checkPath(ctx.stage, { ownerOnly: true }); fs.rmSync(ctx.stage, { recursive: true, force: false }); }
+        catch { console.error(`Could not remove the private stage at ${ctx.stage}.`); }
+      }
+    }
+  } finally { if (!ctx.recoveryDirectory) fs.rmdirSync(lock); }
 }
 
 if (require.main === module) {
@@ -412,4 +918,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { receiptFiles, verifyReceipt, verifyVersions };
+module.exports = { install, update, receiptFiles, startProgram, verifyReceipt, verifyVersions };

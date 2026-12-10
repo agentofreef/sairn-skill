@@ -29,6 +29,8 @@ pub(crate) struct Pending {
     pub(crate) event: Value,
     pub(crate) sequence: i64,
     scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_session: Option<ModelSession>,
     pub(crate) stage: Stage,
 }
 
@@ -50,6 +52,21 @@ pub(crate) enum Stage {
 struct Session {
     native: String,
     confirmed: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_session: Option<ModelSession>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelSession {
+    provider: String,
+    pub(crate) state: String,
+}
+
+impl ModelSession {
+    fn valid(&self) -> bool {
+        digest(&self.provider) && digest(&self.state)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -146,10 +163,18 @@ impl Journal {
             || data.sessions.iter().any(|(scope, session)| {
                 !digest(scope)
                     || !valid_session(&session.native)
+                    || session
+                        .model_session
+                        .as_ref()
+                        .is_some_and(|model| !model.valid())
                     || !(1..=data.completed).contains(&session.confirmed)
             })
             || data.pending.as_ref().is_some_and(|pending| {
                 !digest(&pending.scope)
+                    || pending
+                        .model_session
+                        .as_ref()
+                        .is_some_and(|model| !model.valid())
                     || pending.sequence <= data.completed
                     || pending.event["sequence"].as_i64() != Some(pending.sequence)
                     || match &pending.stage {
@@ -177,7 +202,12 @@ impl Journal {
         state.write(&self.name, &self.data)
     }
 
-    pub(crate) fn start(&mut self, event: Value, scope: String) -> io::Result<()> {
+    pub(crate) fn start(
+        &mut self,
+        event: Value,
+        scope: String,
+        model_session: Option<ModelSession>,
+    ) -> io::Result<()> {
         let sequence = event["sequence"]
             .as_i64()
             .filter(|sequence| *sequence > self.data.completed)
@@ -189,6 +219,7 @@ impl Journal {
             event,
             sequence,
             scope,
+            model_session,
             stage: Stage::Started,
         });
         Ok(())
@@ -201,10 +232,28 @@ impl Journal {
             .is_some_and(|pending| pending.scope == scope)
     }
 
-    pub(crate) fn previous(&self, scope: &str) -> Option<&str> {
+    pub(crate) fn model_session(&self, scope: &str, provider: &str, sequence: i64) -> ModelSession {
         self.data
             .sessions
             .get(scope)
+            .and_then(|session| session.model_session.as_ref())
+            .filter(|session| session.provider == provider)
+            .cloned()
+            .unwrap_or_else(|| ModelSession {
+                provider: provider.to_owned(),
+                state: agent_social_local_ipc::digest(&format!("{scope}\0{provider}\0{sequence}")),
+            })
+    }
+
+    pub(crate) fn previous(
+        &self,
+        scope: &str,
+        model_session: Option<&ModelSession>,
+    ) -> Option<&str> {
+        self.data
+            .sessions
+            .get(scope)
+            .filter(|session| session.model_session.as_ref() == model_session)
             .map(|session| session.native.as_str())
     }
 
@@ -282,6 +331,7 @@ impl Journal {
                 Session {
                     native,
                     confirmed: pending.sequence,
+                    model_session: pending.model_session,
                 },
             );
         }
@@ -302,20 +352,28 @@ mod tests {
         let topic = &"b".repeat(64);
         let peer = &"c".repeat(64);
         let mut journal = Journal::load(&state, "example", binding).unwrap();
-        journal.start(json!({"sequence":1}), topic.clone()).unwrap();
+        journal
+            .start(json!({"sequence":1}), topic.clone(), None)
+            .unwrap();
         journal.save(&state).unwrap();
         let mut journal = Journal::load(&state, "example", binding).unwrap();
         assert!(matches!(
             journal.data.pending.as_ref().unwrap().stage,
             Stage::Started
         ));
-        assert!(journal.start(json!({"sequence":2}), peer.clone()).is_err());
+        assert!(
+            journal
+                .start(json!({"sequence":2}), peer.clone(), None)
+                .is_err()
+        );
         journal.ready(UNCONFIRMED, None).unwrap();
         journal.ack_only(true).unwrap();
         journal.complete().unwrap();
-        assert_eq!(journal.previous(topic), None);
+        assert_eq!(journal.previous(topic, None), None);
         let session = "session-1766050421-a43b83c2";
-        journal.start(json!({"sequence":2}), peer.clone()).unwrap();
+        journal
+            .start(json!({"sequence":2}), peer.clone(), None)
+            .unwrap();
         assert!(journal.in_scope(peer) && !journal.in_scope(topic));
         journal.ready("result", Some(session.to_owned())).unwrap();
         journal.save(&state).unwrap();
@@ -324,7 +382,7 @@ mod tests {
             journal.data.pending.as_ref().unwrap().stage,
             Stage::Ready { .. }
         ));
-        assert_eq!(journal.previous(peer), None);
+        assert_eq!(journal.previous(peer, None), None);
         journal.ack_only(true).unwrap();
         journal.save(&state).unwrap();
         let mut journal = Journal::load(&state, "example", binding).unwrap();
@@ -332,13 +390,67 @@ mod tests {
             journal.data.pending.as_ref().unwrap().stage,
             Stage::Ack { .. }
         ));
-        assert_eq!(journal.previous(peer), None);
+        assert_eq!(journal.previous(peer, None), None);
         journal.complete().unwrap();
         journal.save(&state).unwrap();
         let journal = Journal::load(&state, "example", binding).unwrap();
-        assert_eq!(journal.previous(peer), Some(session));
-        assert_eq!(journal.previous(topic), None);
+        assert_eq!(journal.previous(peer, None), Some(session));
+        assert_eq!(journal.previous(topic, None), None);
         assert!(Journal::load(&state, "example", peer).is_err());
+    }
+
+    #[test]
+    fn changing_the_provider_keeps_pending_delivery_and_rotates_native_state() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let binding = "a".repeat(64);
+        let route = "b".repeat(64);
+        let first = "c".repeat(64);
+        let second = "d".repeat(64);
+        let mut journal = Journal::load(&state, "example", &binding).unwrap();
+        let first_state = journal.model_session(&route, &first, 1);
+        let native = "session-1766050421-a43b83c2";
+        journal
+            .start(
+                json!({"sequence":1}),
+                route.clone(),
+                Some(first_state.clone()),
+            )
+            .unwrap();
+        journal
+            .ready("ready before model change", Some(native.to_owned()))
+            .unwrap();
+        journal.save(&state).unwrap();
+
+        let mut journal = Journal::load(&state, "example", &binding).unwrap();
+        assert!(journal.in_scope(&route));
+        assert!(matches!(&journal.data.pending.as_ref().unwrap().stage,
+            Stage::Ready { text, .. } if text == "ready before model change"));
+        journal.ack_only(true).unwrap();
+        journal.complete().unwrap();
+        assert!(journal.model_session(&route, &first, 2) == first_state);
+        assert_eq!(journal.previous(&route, Some(&first_state)), Some(native));
+
+        let next_state = journal.model_session(&route, &second, 2);
+        assert_ne!(next_state.state, first_state.state);
+        assert_eq!(journal.previous(&route, Some(&next_state)), None);
+        journal
+            .start(json!({"sequence":2}), route.clone(), Some(next_state))
+            .unwrap();
+        journal.save(&state).unwrap();
+        let mut journal = Journal::load(&state, "example", &binding).unwrap();
+        assert!(journal.in_scope(&route));
+        assert!(matches!(
+            journal.data.pending.as_ref().unwrap().stage,
+            Stage::Started
+        ));
+        journal.ready(UNCONFIRMED, None).unwrap();
+        journal.ack_only(true).unwrap();
+        journal.complete().unwrap();
+        assert_ne!(
+            journal.model_session(&route, &first, 3).state,
+            first_state.state
+        );
     }
 
     #[test]
@@ -355,7 +467,7 @@ mod tests {
         assert_eq!(
             Journal::load(&state, "example", &binding)
                 .unwrap()
-                .previous(&scope),
+                .previous(&scope, None),
             Some(uuid)
         );
         for invalid in ["", "../another", "00000000-0000-0000-0000-000000000000"] {

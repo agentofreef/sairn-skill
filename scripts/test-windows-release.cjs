@@ -14,15 +14,22 @@ const binFiles = [...runtimeFiles, 'jcode.exe'];
 const runtimeHash = '1'.repeat(64);
 const runtimeSigner = '2'.repeat(64);
 const jcodeHash = '3'.repeat(64);
-const jcodeSigner = '4'.repeat(64);
+const jcodeTag = 'v1.5.0';
+const jcodeRepo = '1jehuang/jcode';
+const jcodeApi = `https://api.github.com/repos/${jcodeRepo}/releases/tags/${jcodeTag}`;
+const jcodeSize = 124368384;
 const installerHash = '5'.repeat(64);
 const installerSigner = '6'.repeat(64);
 const appHash = '7'.repeat(64);
 const appSigner = '8'.repeat(64);
 const uninstallerHash = '9'.repeat(64);
 const uninstallerSigner = 'a'.repeat(64);
+const noticeHash = 'b'.repeat(64);
 
-function fixture(arch = 'arm64') {
+function fixture(arch = 'arm64', { hashOnly = false } = {}) {
+  const jcodeName = `jcode-windows-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.exe`;
+  const jcodeUrl = `https://github.com/${jcodeRepo}/releases/download/${jcodeTag}/${jcodeName}`;
+  const jcodeTarget = { name: jcodeName, sha256: jcodeHash, binary_sha256: jcodeHash };
   const windows = {
     localAppData: 'C:\\Users\\Fixture User\\AppData\\Local',
     systemDir: 'C:\\Windows\\System32', userSid: 'S-1-5-21-1-2-3-1001', sessionId: 1,
@@ -33,23 +40,32 @@ function fixture(arch = 'arm64') {
   const pins = {
     Status: 'ready', Version: version,
     Runtime: { Name: 'runtime.zip', Sha256: runtimeHash, SignerSha256: runtimeSigner },
-    Jcode: { Name: 'jcode-native.exe', Sha256: jcodeHash, SignerSha256: jcodeSigner, VersionOutput: 'jcode v1.4.0-sairn.1' },
+    Jcode: { Sha256: jcodeHash, VersionOutput: `jcode ${jcodeTag} (abcdef0)` },
     Desktop: {
       Name: 'desktop-setup.exe', Sha256: installerHash, SignerSha256: installerSigner, UninstallKey: 'SAIRN',
       AppSha256: appHash, AppSignerSha256: appSigner, UninstallerSha256: uninstallerHash, UninstallerSignerSha256: uninstallerSigner,
+      NoticeSha256: noticeHash.toUpperCase(),
     },
   };
+  if (hashOnly) {
+    for (const asset of [pins.Runtime, pins.Desktop]) delete asset.SignerSha256;
+    delete pins.Desktop.AppSignerSha256;
+    delete pins.Desktop.UninstallerSignerSha256;
+  }
   const published = {
     tag_name: tag, draft: false, prerelease: false, published_at: '2026-12-08T01:02:03Z',
-    assets: [pins.Runtime, pins.Jcode, pins.Desktop].map(asset => ({
+    assets: [pins.Runtime, pins.Desktop].map(asset => ({
       name: asset.Name, state: 'uploaded', browser_download_url: `${assetBase}/${asset.Name}`, digest: `sha256:${asset.Sha256}`,
     })),
   };
+  const upstream = { ...published, tag_name: jcodeTag, assets: [
+    { name: jcodeName, state: 'uploaded', browser_download_url: jcodeUrl, digest: `sha256:${jcodeHash}`, size: jcodeSize },
+  ] };
   const files = new Map([[stage, { ownerOnly: true }], [win32.join(windows.systemDir, 'curl.exe'), {}]]);
   const events = [];
   const faults = { receipt: 'absent', productVersion: `${version}.0` };
   const ctx = {
-    arch, windows, stage, desktopDir, binFiles,
+    arch, windows, stage, desktopDir, binFiles, plan: { jcode: { tag: jcodeTag, targets: { [`windows-${arch}`]: jcodeTarget } } },
     checkPath(file, { missing = false, ownerOnly = false } = {}) {
       if (missing && !files.has(file)) return false;
       assert(files.has(file), `Missing fixture path ${file}`);
@@ -71,19 +87,25 @@ function fixture(arch = 'arm64') {
       const url = args.at(-1);
       if (!args.includes('--output')) {
         events.push(['metadata', url]);
-        assert.equal(url, `https://api.github.com/repos/${repository}/releases/tags/${tag}`);
         assert(!args.includes('--location'));
-        return { status: 0, stdout: JSON.stringify(published) };
+        if (url === jcodeApi) return { status: 0, stdout: JSON.stringify(upstream) };
+        assert.equal(url, `https://api.github.com/repos/${repository}/releases/tags/${tag}`);
+        return { status: faults.metadataStatus || 0, stdout: JSON.stringify(published) };
       }
       assert.equal(args[args.indexOf('--proto-redir') + 1], '=https');
       assert.equal(args[args.indexOf('--max-redirs') + 1], '4');
-      const asset = [pins.Runtime, pins.Jcode, pins.Desktop].find(entry => `${assetBase}/${entry.Name}` === url);
+      const stock = url === jcodeUrl;
+      const asset = stock ? { Name: jcodeName, Sha256: jcodeHash } : [pins.Runtime, pins.Desktop].find(entry => `${assetBase}/${entry.Name}` === url);
       assert(asset, `Unpinned download ${url}`);
       const destination = args[args.indexOf('--output') + 1];
       const hash = faults.invalidDownload === asset.Name ? 'f'.repeat(64) : asset.Sha256.toLowerCase();
-      files.set(destination, { hash, arch: asset === pins.Jcode && !faults.badJcodeArch ? arch : 'x86', signer: asset.SignerSha256 });
+      files.set(destination, { hash, arch: stock && !faults.badJcodeArch ? arch : 'x86', signer: asset.SignerSha256 });
       events.push(['download', url]);
-      return { status: 0, stdout: '' };
+      if (stock) {
+        assert.equal(args[args.indexOf('--max-filesize') + 1], String(jcodeSize));
+        assert.equal(args[args.indexOf('--write-out') + 1], '%{size_download}');
+      }
+      return { status: 0, stdout: stock ? String(jcodeSize - (faults.badJcodeSize ? 1 : 0)) : '' };
     },
     ps(command, env) {
       assert.match(command, /^\$ErrorActionPreference = 'Stop';/);
@@ -102,12 +124,16 @@ function fixture(arch = 'arm64') {
       const path = env.SAIRN_RELEASE_FILE;
       const file = files.get(path);
       if (command.includes('Get-AuthenticodeSignature')) {
+        assert(!hashOnly, 'an omitted signer must not run a signature probe');
+        assert.notEqual(win32.basename(path), 'jcode.exe', 'official Jcode is hash-bound, not SAIRN-signed');
         assert.match(command, /Status -ne 'Valid'/);
         assert.match(command, /SignatureType -ne 'Authenticode'/);
         assert.match(command, /signature\.TimeStamperCertificate/);
         assert.match(command, /ComputeHash\(\$signature\.SignerCertificate\.RawData\)/);
-        assert.equal(file.signer.toLowerCase(), env.SAIRN_RELEASE_SIGNER, 'Wrong signer DER hash');
+        if (faults.signerError) throw faults.signerError;
+        if (file.signer.toLowerCase() !== env.SAIRN_RELEASE_SIGNER) return 'mismatch';
         events.push(['signer', path]);
+        return 'valid';
       } else if (command.includes('Set-Content')) {
         assert.match(command, /-Stream Zone\.Identifier/);
         assert.match(command, /ZoneId=3/);
@@ -119,7 +145,7 @@ function fixture(arch = 'arm64') {
         assert.match(command, /ExtractToFile\(\$entry, \$destination, \$false\)/);
         assert.equal(file.hash, runtimeHash);
         assert.equal(file.zone, 3);
-        if (faults.badZip) throw new Error('Unexpected entries in the Runtime ZIP.');
+        if (faults.badZip) return 'Unexpected entries in the Runtime ZIP.';
         for (const name of runtimeFiles) files.set(win32.join(env.SAIRN_RELEASE_BIN, name), { arch, hash: runtimeHash, signer: runtimeSigner });
       } else if (command.includes('GetFileSystemEntries')) {
         const entries = [...files.keys()].filter(file => win32.dirname(file) === env.SAIRN_RELEASE_BIN).map(file => win32.basename(file));
@@ -128,8 +154,11 @@ function fixture(arch = 'arm64') {
         assert.match(command, /attachment\.Save\(\)/);
         assert.match(command, /-Stream Zone\.Identifier/);
         assert.equal(file.zone, 3);
-        assert(events.some(([kind, signed]) => kind === 'signer' && signed === path));
-        assert(env.SAIRN_RELEASE_URL.startsWith(`${assetBase}/`));
+        if (win32.basename(path) === 'jcode.exe') assert.equal(env.SAIRN_RELEASE_URL, jcodeUrl);
+        else {
+          if (!hashOnly) assert(events.some(([kind, signed]) => kind === 'signer' && signed === path));
+          assert(env.SAIRN_RELEASE_URL.startsWith(`${assetBase}/`));
+        }
         events.push(['attachment', path]);
         if (faults.blockAttachment) throw new Error('Windows blocked this attachment.');
         if (faults.removeZone) throw new Error('Windows did not preserve the Internet download zone.');
@@ -147,26 +176,34 @@ function fixture(arch = 'arm64') {
         assert.equal(env.SAIRN_RELEASE_RECEIPT, pins.Desktop.UninstallKey);
         return faults.receipt;
       } else if (command.includes('Start-Process')) {
-        assert.match(command, /-ArgumentList \('\/S \/D=' \+ \$desktop\) -Wait -PassThru/);
+        assert.match(command, /'\/S \/NS \/D='.*'\/S \/D='/);
+        assert.match(command, /catch \{\s*ConvertTo-Json -Compress -InputObject @\{notStarted=\$_\.Exception\.Message\}\s*return\s*\}/);
+        assert.match(command, /-ArgumentList \(\$flags \+ \$desktop\) -Wait -PassThru\n\[string\]\$setup\.ExitCode/);
+        assert.doesNotMatch(command, /[' ]\/P\b/);
         assert.match(command, /-Stream Zone\.Identifier/);
         assert.equal(file.attached, true);
         assert.equal(env.SAIRN_RELEASE_DESKTOP, desktopDir);
         assert.equal(env.SAIRN_RELEASE_USER, windows.userSid);
         assert.equal(env.SAIRN_RELEASE_SESSION, String(windows.sessionId));
+        assert.equal(env.SAIRN_RELEASE_UPDATE, faults.update ? '1' : '0');
         events.push(['install', path]);
+        if (faults.nsisOutcome instanceof Error) throw faults.nsisOutcome;
+        if (faults.nsisOutcome !== undefined) return faults.nsisOutcome;
         if (!faults.noDesktop) {
           files.set(desktopDir, {});
           files.set(desktopApp, { arch, hash: appHash, signer: appSigner });
           files.set(win32.join(desktopDir, 'uninstall.exe'), { arch: 'x86', hash: uninstallerHash, signer: uninstallerSigner });
+          files.set(win32.join(desktopDir, 'licenses', 'OFL-KaTeX.txt'), { hash: noticeHash });
           faults.receipt = 'present';
         }
+        return '0';
       } else {
         assert.fail(`Unexpected inline command: ${command}`);
       }
       return '';
     },
   };
-  return { ctx, pins, published, files, events, faults, desktopApp };
+  return { ctx, pins, published, upstream, jcodeTarget, jcodeUrl, files, events, faults, desktopApp };
 }
 
 test('unavailable and malformed contracts fail before any network access', () => {
@@ -175,14 +212,53 @@ test('unavailable and malformed contracts fail before any network access', () =>
     [pins => { pins.Version += '-preview'; }, /stable version/],
     [pins => { pins.Runtime.Name = '..\\runtime.zip'; }, /release filename/],
     [pins => { pins.Runtime.Name = 'NUL.zip'; }, /release filename/],
-    [pins => { pins.Desktop.Name = pins.Jcode.Name.toUpperCase().replace('.EXE', '.exe'); }, /separate release assets/],
-    [pins => { pins.Jcode.VersionOutput = 'jcode v1.0\nextra'; }, /exact Jcode version/],
+    [pins => { pins.Jcode.Name = 'jcode.exe'; }, /official upstream executable SHA-256/],
+    [pins => { pins.Jcode.VersionOutput = 'jcode v1.4.0-sairn.1'; }, /exact upstream Jcode version/],
+    [pins => { pins.Jcode.Sha256 = 'f'.repeat(64); }, /official upstream executable SHA-256/],
     [pins => { pins.Desktop.AppSignerSha256 = 'f'.repeat(40); }, /Desktop\.AppSignerSha256/],
+    [pins => { pins.Desktop.UninstallerSignerSha256 = null; }, /Desktop\.UninstallerSignerSha256/],
+    [pins => { pins.Jcode.SignerSha256 = jcodeHash; }, /official upstream executable SHA-256/],
+    [pins => { delete pins.Runtime.SignerSha256; pins.Runtime.signersha256 = false; }, /Runtime\.SignerSha256/],
+    [pins => { pins.Runtime.signersha256 = runtimeSigner; }, /Ambiguous Runtime\.SignerSha256/],
+    [pins => { delete pins.Runtime.Sha256; delete pins.Runtime.SignerSha256; }, /Runtime\.Sha256/],
+    [pins => { delete pins.Desktop.AppSha256; delete pins.Desktop.AppSignerSha256; }, /Desktop\.AppSha256/],
+    [pins => { delete pins.Desktop.UninstallerSha256; delete pins.Desktop.UninstallerSignerSha256; }, /Desktop\.UninstallerSha256/],
+    [pins => { delete pins.Desktop.NoticeSha256; }, /Desktop\.NoticeSha256/],
+    [pins => { pins.Desktop.NoticeSha256 = 'g'.repeat(64); }, /Desktop\.NoticeSha256/],
   ]) {
     const { ctx, pins, events } = fixture();
     alter(pins);
     assert.throws(() => releasePlan(ctx), detail);
     assert.deepEqual(events, []);
+  }
+});
+
+test('upstream Jcode assets fail closed on wrong arch or unsafe names, releases, digests, and sizes', () => {
+  for (const [mutate, error] of [
+    [target => { target.name = 'jcode-windows-aarch64.tar.gz'; }, /No pinned official/],
+    [target => { target.name = 'jcode-windows-x86_64.exe'; }, /No pinned official/],
+    [target => { target.name = '..\\jcode-windows-aarch64.exe'; }, /No pinned official/],
+    [target => { target.binary_sha256 = 'f'.repeat(64); }, /digests must match/],
+  ]) {
+    const { ctx, jcodeTarget, events } = fixture();
+    mutate(jcodeTarget);
+    assert.throws(() => releasePlan(ctx), error);
+    assert.deepEqual(events, []);
+  }
+  for (const [mutate, error] of [
+    [release => { release.tag_name = 'v1.5.1'; }, /published production/],
+    [release => { release.prerelease = true; }, /published production/],
+    [release => { release.assets[0].state = 'open'; }, /matching public release asset/],
+    [release => { release.assets[0].digest = undefined; }, /matching public release asset/],
+    [release => { release.assets[0].browser_download_url = `${assetBase}/jcode-windows-aarch64.exe`; }, /matching public release asset/],
+    [release => { release.assets.push(release.assets[0]); }, /matching public release asset/],
+    [release => { release.assets[0].size = 0; }, /Invalid public release size/],
+    [release => { release.assets[0].size = 257 * 1024 * 1024; }, /Invalid public release size/],
+  ]) {
+    const { ctx, upstream, events } = fixture();
+    mutate(upstream);
+    assert.throws(() => releasePlan(ctx), error);
+    assert.deepEqual(events.map(([kind]) => kind), ['metadata', 'metadata']);
   }
 });
 
@@ -205,19 +281,31 @@ test('require published stable metadata and exactly one matching tagged asset wi
   }
 });
 
-test('stages exactly the signed Runtime and Jcode, with a separately signed NSIS stub', () => {
+test('missing public metadata retains the intended stable version for source alignment', () => {
+  const { ctx, faults } = fixture();
+  faults.metadataStatus = 22;
+  assert.throws(() => releasePlan(ctx), { candidateRejected: true, releaseVersion: version });
+});
+
+test('stages upstream Jcode separately from the signed Runtime and NSIS stub', () => {
   for (const arch of ['arm64', 'x64']) {
-    const { ctx, pins, files, events } = fixture(arch);
-    pins.Jcode.Url = 'https://example.invalid/jcode.exe';
+    const { ctx, pins, files, events, jcodeUrl } = fixture(arch);
+    delete pins.Runtime.SignerSha256;
+    pins.Runtime.signersha256 = runtimeSigner;
     const plan = releasePlan(ctx);
     assert.equal(plan.tag, tag);
     assert.throws(() => stageRelease(ctx, { ...plan }), /validated release plan/);
     assert.throws(() => stageRelease({ ...ctx, arch: 'x86' }, plan), /architecture/);
     const candidate = stageRelease(ctx, plan);
-    assert.deepEqual(Object.keys(candidate).sort(), ['bin', 'desktopInstaller', 'desktopPins', 'jcodeVersion', 'releaseTag', 'version']);
+    assert.deepEqual(Object.keys(candidate).sort(), ['bin', 'desktopInstaller', 'desktopPins', 'jcodeSha256', 'jcodeTag', 'jcodeVersion', 'releaseTag', 'version']);
     assert.equal(candidate.releaseTag, tag);
     assert.equal(candidate.version, version);
     assert.equal(candidate.jcodeVersion, pins.Jcode.VersionOutput);
+    assert.equal(candidate.jcodeTag, jcodeTag);
+    assert.equal(candidate.jcodeSha256, jcodeHash);
+    assert.deepEqual(events.filter(([kind]) => kind === 'download').map(([, url]) => url),
+      [`${assetBase}/runtime.zip`, `${assetBase}/desktop-setup.exe`, jcodeUrl]);
+    assert.equal(candidate.desktopPins.NoticeSha256, noticeHash);
     const executablePaths = binFiles.map(name => win32.join(candidate.bin, name));
     assert.deepEqual(events.filter(([kind]) => kind === 'native').map(([, file]) => file).sort(), executablePaths.sort());
     for (const file of [...executablePaths, candidate.desktopInstaller]) assert.equal(files.get(file).attached, true);
@@ -225,24 +313,47 @@ test('stages exactly the signed Runtime and Jcode, with a separately signed NSIS
   }
 });
 
+test('hash-only pins still require attachment checks and every installed Desktop hash', () => {
+  for (const arch of ['arm64', 'x64']) {
+    const { ctx, desktopApp, files, events } = fixture(arch, { hashOnly: true });
+    const candidate = stageRelease(ctx, releasePlan(ctx));
+    const executables = [...binFiles.map(name => win32.join(candidate.bin, name)), candidate.desktopInstaller];
+    assert.deepEqual(events.filter(([kind]) => kind === 'attachment').map(([, path]) => path).sort(), executables.sort());
+    assert.equal(installDesktop(ctx, candidate), desktopApp);
+    const receipt = JSON.parse(JSON.stringify(candidate.desktopPins));
+    assert.deepEqual(receipt, { UninstallKey: 'SAIRN', AppSha256: appHash, UninstallerSha256: uninstallerHash, NoticeSha256: noticeHash });
+    assert(verifyInstalledDesktop(ctx, receipt, version));
+    assert.throws(() => verifyInstalledDesktop(ctx, { ...receipt, AppSignerSha256: null }, version), /Desktop\.AppSignerSha256/);
+    for (const name of ['sairn-desktop.exe', 'uninstall.exe', 'licenses\\OFL-KaTeX.txt']) {
+      const file = files.get(win32.join(ctx.desktopDir, name));
+      const original = file.hash;
+      file.hash = runtimeHash;
+      assert.throws(() => verifyInstalledDesktop(ctx, receipt, version), /SHA-256 mismatch/);
+      file.hash = original;
+    }
+  }
+});
+
 test('reject tampering, unsafe archive or staged inventory, and post-policy transformations', () => {
-  for (const [assigned, detail, policy] of [
+  for (const [assigned, detail, policy, hashOnly] of [
     [{ invalidDownload: 'runtime.zip' }, /SHA-256 mismatch/, false],
+    [{ invalidDownload: 'jcode-windows-aarch64.exe' }, /SHA-256 mismatch/, false, true],
+    [{ badJcodeSize: true }, /Downloaded size mismatch/, false],
     [{ badJcodeArch: true }, /Wrong PE machine/, false],
     [{ badZip: true }, /Unexpected entries in the Runtime ZIP/, false],
     [{ badInventory: true }, /Unexpected contents in the staged bin/, false],
-    [{ blockAttachment: true }, /Windows blocked this attachment/, true],
-    [{ removeZone: true }, /did not preserve the Internet download zone/, true],
+    [{ blockAttachment: true }, /Windows blocked this attachment/, true, true],
+    [{ removeZone: true }, /did not preserve the Internet download zone/, true, true],
     [{ changeAttachment: true }, /SHA-256 mismatch/, true],
   ]) {
-    const { ctx, faults, events } = fixture();
+    const { ctx, faults, events } = fixture('arm64', { hashOnly });
     Object.assign(faults, assigned);
     assert.throws(() => stageRelease(ctx, releasePlan(ctx)), error => {
       assert.match(error.message, detail);
       assert.equal(error.policyBlocked === true, policy);
       return true;
     });
-    if (assigned.invalidDownload) assert(!events.some(([kind]) => kind === 'extract'));
+    if (assigned.invalidDownload === 'runtime.zip') assert(!events.some(([kind]) => kind === 'extract'));
     assert(!events.some(([kind]) => kind === 'install'));
   }
 });
@@ -250,16 +361,32 @@ test('reject tampering, unsafe archive or staged inventory, and post-policy tran
 test('Desktop will not install over an existing or partial receipt and never runs a changed installer', () => {
   const { ctx, events, faults, files } = fixture();
   const candidate = stageRelease(ctx, releasePlan(ctx));
-  assert.equal(verifyInstalledDesktop(ctx, candidate.desktopPins, version), false);
-  assert.throws(() => installDesktop(ctx, { ...candidate, desktopInstaller: win32.join(ctx.stage, 'foreign.exe') }), /verified signed Desktop installer/);
+  const verifyNotStarted = detail => error => {
+    assert.match(error.message, detail);
+    assert.equal(error.installerNotStarted, true);
+    assert.ok(!error.installerUnconfirmed && !error.installerExited);
+    return true;
+  };
+  assert.throws(() => installDesktop(ctx, { ...candidate, desktopInstaller: win32.join(ctx.stage, 'foreign.exe') }),
+    verifyNotStarted(/verified release Desktop installer/));
   faults.receipt = 'present';
-  assert.throws(() => installDesktop(ctx, candidate), /incomplete or differs/);
+  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/incomplete or differs/));
   faults.receipt = 'absent';
+  const root = win32.join(ctx.stage, 'release');
+  files.delete(root);
+  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/Missing fixture path/));
+  files.set(root, { ownerOnly: true });
   files.get(candidate.desktopInstaller).hash = runtimeHash;
-  assert.throws(() => installDesktop(ctx, candidate), /SHA-256 mismatch/);
+  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/SHA-256 mismatch/));
   files.get(candidate.desktopInstaller).hash = installerHash;
   files.get(candidate.desktopInstaller).signer = runtimeSigner;
-  assert.throws(() => installDesktop(ctx, candidate), /Wrong signer DER hash/);
+  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/Unexpected signing certificate/));
+  faults.signerError = Object.assign(new Error('Signature probe timed out.'), { processError: true });
+  assert.throws(() => installDesktop(ctx, candidate), error => {
+    assert.equal(error.cause, faults.signerError);
+    assert.ok(!error.processError);
+    return verifyNotStarted(/Signature probe timed out/)(error);
+  });
   assert(!events.some(([kind]) => kind === 'install'));
 });
 
@@ -274,9 +401,55 @@ test('Desktop runs NSIS only once and returns the verified application, not a la
   assert.throws(() => verifyInstalledDesktop(ctx, candidate.desktopPins, version), /product version/);
 });
 
+test('a verified Desktop requires its bundled license notice to match the pin', () => {
+  const { ctx, files } = fixture();
+  const candidate = stageRelease(ctx, releasePlan(ctx));
+  installDesktop(ctx, candidate);
+  const notice = win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt');
+  files.get(notice).hash = appHash;
+  assert.throws(() => verifyInstalledDesktop(ctx, candidate.desktopPins, version), /SHA-256 mismatch: OFL-KaTeX\.txt/);
+  files.delete(notice);
+  assert.throws(() => verifyInstalledDesktop(ctx, candidate.desktopPins, version), /Missing fixture path .*OFL-KaTeX\.txt/);
+});
+
 test('a successful installer process without a verified receipt is a failure', () => {
   const { ctx, faults } = fixture();
   faults.noDesktop = true;
   const candidate = stageRelease(ctx, releasePlan(ctx));
   assert.throws(() => installDesktop(ctx, candidate), /did not produce a verified installation/);
 });
+
+test('signed update still requires an empty Desktop path and runs the scoped silent route', () => {
+  const { ctx, faults, files } = fixture();
+  faults.update = true;
+  const candidate = stageRelease(ctx, releasePlan(ctx));
+  files.set(ctx.desktopDir, {});
+  assert.throws(() => installDesktop(ctx, candidate, { update: true }), /incomplete or differs/);
+  files.delete(ctx.desktopDir);
+  assert.doesNotThrow(() => installDesktop(ctx, candidate, { update: true }));
+});
+
+for (const [label, outcome, flag, message] of [
+  ['attachment preflight refusal', JSON.stringify({ notStarted: 'Windows did not preserve the Internet download zone.' }),
+    'installerNotStarted', /download zone/],
+  ['shell cancellation', Object.assign(new Error('The operation was canceled by the user.'), { nativeErrorCode: 1223 }),
+    'installerUnconfirmed', /canceled by the user/],
+  ['installer exit with the same numeric code', '1223', 'installerExited', /exited 1223/],
+  ['process timeout', Object.assign(new Error('PowerShell timed out.'), { processError: true }), 'installerUnconfirmed', /timed out/],
+  ['unclassified shell error', new Error('PowerShell stopped during launch.'), 'installerUnconfirmed', /stopped during launch/],
+  ['ambiguous outcome', JSON.stringify({ notStarted: 'Refused', exit: 0 }), 'installerUnconfirmed', /not confirmed/],
+  ['missing process evidence', '', 'installerUnconfirmed', /not confirmed/],
+]) {
+  test(`classifies NSIS ${label} without inferring a launch outcome`, () => {
+    const { ctx, faults } = fixture();
+    const candidate = stageRelease(ctx, releasePlan(ctx));
+    Object.assign(faults, { update: true, nsisOutcome: outcome });
+    assert.throws(() => installDesktop(ctx, candidate, { update: true }), error => {
+      assert.match(error.message, message);
+      for (const state of ['installerNotStarted', 'installerUnconfirmed', 'installerExited']) {
+        assert.equal(error[state] === true, state === flag);
+      }
+      return true;
+    });
+  });
+}

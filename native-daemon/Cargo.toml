@@ -1,6 +1,6 @@
 [package]
 name = "agent-social-runtime"
-version = "0.2.45"
+version = "0.2.50"
 edition = "2024"
 publish = false
 

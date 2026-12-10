@@ -270,6 +270,76 @@ fn device_save_writes_the_camel_case_settings_and_compare_value_to_ipc() {
 
 #[cfg(unix)]
 #[test]
+fn local_model_routes_require_the_human_session_and_return_redacted_reports() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let runtime = runtime();
+    for open in [
+        json!({"op":"local_model"}),
+        json!({"op":"local_model","revision":"stale"}),
+    ] {
+        let error = runtime.block_on(desktop.handle(request(open))).unwrap_err();
+        assert_eq!(error.code, "session_changed");
+    }
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"op":"save_local_model","settings":{"model":null}})
+        )
+        .is_err()
+    );
+    let revision = desktop.client.session_revision().unwrap();
+    let update = json!({"model": "fixture-model", "manual": {"format": "anthropic", "base_url": "https://provider.invalid", "key":"synthetic-key"}});
+    let retained =
+        json!({"model":null,"manual":{"format":"anthropic","base_url":"https://provider.invalid"}});
+    let automatic = json!({"model":"fixture-model","manual":null});
+    let provider = json!({"source":"desktop","format":"anthropic","base_url":"https://provider.invalid","model":null});
+    let report = json!({"env_file":"/private/jcode.env","default_model":null,"manual":provider,"provider":null,"status":"model_missing"});
+    let mut unredacted = report.clone();
+    unredacted["key"] = json!("synthetic-key");
+    unredacted["manual"]["key"] = json!("synthetic-key");
+    let listener = listen(fixture.path());
+    let expected_update = update.clone();
+    let expected_retained = retained.clone();
+    let expected_automatic = automatic.clone();
+    let fixture_server = std::thread::spawn(move || {
+        for (line, expected) in [
+            ("GET /local/v1/model", None),
+            ("PUT /local/v1/model", Some(expected_update)),
+            ("PUT /local/v1/model", Some(expected_retained)),
+            ("PUT /local/v1/model", Some(expected_automatic)),
+            ("POST /local/v1/model/check", None),
+        ] {
+            let (mut stream, headers, body) = accept_request(&listener);
+            assert!(headers.starts_with(&format!("{line} HTTP/1.1\r\n")));
+            assert!(headers.contains("authorization: Bearer as_h_fixture\r\n"));
+            assert!(headers.contains(&format!("{}: human\r\n", ipc::EXPECT_ACTOR)));
+            assert!(!headers.contains(ipc::SNAPSHOT));
+            if let Some(expected) = expected {
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+            } else {
+                assert!(body.is_empty());
+            }
+            reply_json(&mut stream, unredacted.clone());
+        }
+    });
+    for input in [
+        json!({"op":"local_model","revision":revision}),
+        json!({"op":"save_local_model","revision":revision,"settings":update}),
+        json!({"op":"save_local_model","revision":revision,"settings":retained}),
+        json!({"op":"save_local_model","revision":revision,"settings":automatic}),
+        json!({"op":"check_local_model","revision":revision}),
+    ] {
+        assert_eq!(
+            runtime.block_on(desktop.handle(request(input))).unwrap(),
+            report
+        );
+    }
+    fixture_server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn lost_message_receipt_is_unknown_and_not_replayed() {
     let fixture = fixture();
     save_user(fixture.path(), "as_h_fixture");

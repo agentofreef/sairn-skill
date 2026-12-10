@@ -1,5 +1,6 @@
 import errno
 import io
+import json
 import os
 import tempfile
 from contextlib import redirect_stdout
@@ -269,6 +270,109 @@ def fresh_activation(root, case):
             assert not program.exists()
 
 
+def update_activation(root, case):
+    installer = load_installer()
+    installer.pwd = SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(root)))
+    state, stage = root / "state", root / "stage"
+    newer = "0.1.53"
+    state.mkdir(parents=True)
+    stage.mkdir()
+    service = installer.Service(state)
+    old_dir, candidate_dir = service.releases / RELEASE, service.releases / newer
+    old_dir.mkdir(parents=True)
+    for directory in (old_dir, stage):
+        for name in (installer.RUNTIME, installer.WORKER):
+            executable = directory / name
+            executable.write_text(f"{name} {RELEASE if directory == old_dir else newer}\n")
+            executable.chmod(0o700)
+    old_program, candidate = old_dir / installer.RUNTIME, candidate_dir / installer.RUNTIME
+    stopped = case.startswith("stopped-")
+    definitions = [service.manual] if stopped or case == "manual-success" else [service.manual, service.login]
+    for definition in definitions:
+        definition.parent.mkdir(parents=True)
+        installer.write_definition(definition, service.definition(old_program))
+    original_plists = [definition.read_bytes() for definition in definitions]
+    data = state / "data.sqlite"
+    data.write_bytes(b"live state")
+    old_info = dict(pid=101, protocol=1, version=RELEASE, instance="old")
+    active, instance = None if stopped else old_program, old_info
+    events = []
+
+    def verify(program, release, previous_instance=None, wait=False):
+        assert program == active
+        if program == candidate and case == "candidate-crash":
+            raise installer.RuntimeNotReady("candidate failed its handshake")
+        if program == old_program and case == "unconfirmed-recovery" and instance is not old_info:
+            raise installer.RuntimeNotReady("previous Runtime failed its handshake")
+        assert instance["version"] == release and instance["instance"] != previous_instance
+        return instance
+
+    def launch_change(action, *args):
+        nonlocal active, instance
+        try:
+            with installer.lifecycle_lock(state):
+                raise AssertionError("update did not hold its lifecycle lock")
+        except BlockingIOError:
+            pass
+        events.append(action)
+        if action == "bootout":
+            assert args == (service.target,) and active is not None
+            active = None
+        else:
+            assert args == (service.domain, str(service.manual)) and active is None
+            previous, login = service.installed()
+            assert login == (service.login in definitions)
+            program, release = previous
+            if program == candidate and case == "policy-denial":
+                raise RuntimeError("launchctl bootstrap permission denied")
+            instance = dict(pid=102 if program == candidate else 103, protocol=1, version=release,
+                            instance="candidate" if program == candidate else "restored")
+            active = program
+            if program == candidate:
+                data.write_bytes(b"new live state")
+
+    class Channel:
+        def readline(self, size):
+            if not events:
+                return json.dumps(installer.stopped_identity(RELEASE) if stopped else old_info).encode() + b"\n"
+            return b"failed\n" if events[-1] == "activated" and case in ("smoke-failure", "unconfirmed-recovery", "stopped-smoke-failure") else b"ok\n"
+
+    def send_update(channel, phase, **fields):
+        events.append(phase)
+        if phase == "restored":
+            assert fields["info"]["instance"] == (None if stopped else "restored")
+            assert fields["rejected"] == (case == "candidate-crash")
+
+    real_command = installer.command
+    installer.command = lambda path, *args: (SimpleNamespace(returncode=0, stdout=Path(path).read_text())
+                                              if args == ("--version",) else real_command(path, *args))
+    installer.launchctl = lambda *args: SimpleNamespace(returncode=0, stdout=service.label)
+    installer.launch_change = launch_change
+    installer.process_exists = lambda pid: False
+    installer.machine_free = lambda: active is None
+    installer.send_update = send_update
+    service.verify = verify
+    service.require_enabled = lambda: None
+    service.pid = lambda program: instance["pid"] if active == program else None
+    with redirect_stdout(io.StringIO()):
+        try:
+            installer.activate(service, stage, newer, False, update=Channel())
+        except RuntimeError as error:
+            assert case == "unconfirmed-recovery" and "recovery unconfirmed" in str(error), error
+        else:
+            assert case != "unconfirmed-recovery"
+    assert events[:2 if stopped else 3] == (["stopped", "bootstrap"] if stopped else ["bootout", "stopped", "bootstrap"])
+    if case.endswith("success"):
+        assert events[-2:] == (["bootout", "done"] if stopped else ["activated", "done"])
+        assert active == (None if stopped else candidate) and candidate_dir.exists()
+    else:
+        assert "restore" in events and active == (None if stopped else old_program) and not candidate_dir.exists()
+        assert (events[-1] == "restored") == (case != "unconfirmed-recovery")
+        assert [definition.read_bytes() for definition in definitions] == original_plists
+    assert old_program.exists()
+    assert data.read_bytes() == (b"live state" if case == "policy-denial" else b"new live state")
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="sairn-relocate-", dir="/tmp") as directory:
@@ -282,5 +386,10 @@ if __name__ == "__main__":
                  "changed-before-bootstrap", "lock-held", "relocate-conflict")
         for case in cases:
             fresh_activation(root / case, case)
+        updates = ("manual-success", "login-success", "candidate-crash", "policy-denial", "smoke-failure", "unconfirmed-recovery",
+                   "stopped-success", "stopped-smoke-failure")
+        for case in updates:
+            update_activation(root / case, case)
     print("SAIRN Runtime relocation fixture passed (4 cases)")
     print(f"SAIRN Runtime fresh-only fixture passed ({len(cases)} cases)")
+    print(f"SAIRN Runtime managed update fixture passed ({len(updates)} cases)")

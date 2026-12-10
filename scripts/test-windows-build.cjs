@@ -10,16 +10,18 @@ const { buildSource, ensureRuntimeTools } = require('../skills/sairn-init/script
 
 const version = '0.2.43';
 const sourceCommit = 'a'.repeat(40);
-const jcodeCommit = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1';
-const jcodeVersion = 'jcode v1.4.0-sairn.1';
+const jcodeTag = 'v1.5.0';
+const jcodeVersion = `jcode ${jcodeTag} (abcdef0)`;
 const binFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe', 'jcode.exe'];
 const llvmFolder = 'clang+llvm-23.1.7-aarch64-pc-windows-msvc';
 const llvmDrivers = ['clang-cl.exe', 'clang.exe'];
 const llvmHash = '68c706884a3f12f1946affcb70f1b35563324a35c0a1c4b8daf1d50f2cb8fd9c';
+const pinnedJcode = 'fixture for the unchanged upstream release';
+const pinnedJcodeHash = createHash('sha256').update(pinnedJcode).digest('hex');
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
-function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch = false, wrongArchive = false,
-  untrustedSource = false, unsignedGit = false, badEncoding = false, partialLlvm = false } = {}) {
+function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongManifest = false, missingManifest = false, wrongArchive = false,
+  untrustedSource = false, unsignedGit = false, badEncoding = false, partialLlvm = false, badJcode } = {}) {
   const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'sairn build 漢 '));
   const stage = join(root, 'stage');
   const install = join(root, 'Program Files');
@@ -51,6 +53,11 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
   const runs = [];
   const native = [];
   const approvals = [];
+  const jcodeName = `jcode-windows-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.exe`;
+  const sourceAsset = { name: jcodeName, sha256: pinnedJcodeHash, binary_sha256: pinnedJcodeHash };
+  const jcodeManifest = { tag: jcodeTag, targets: { [`windows-${arch}`]: sourceAsset } };
+  const sourceUrl = `https://github.com/1jehuang/jcode/releases/download/${jcodeTag}/${jcodeName}`;
+  const metadataUrl = `https://api.github.com/repos/1jehuang/jcode/releases/tags/${jcodeTag}`;
   const ownerOnly = new Set([stage]);
   const file = (path, data = '') => {
     fs.mkdirSync(dirname(path), { recursive: true });
@@ -84,7 +91,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
   });
 
   const ctx = {
-    arch, stage, binFiles, plan: { source: { tag: `source-v${version}`, commit: sourceCommit } },
+    arch, stage, binFiles, plan: { source: { enabled: true, tag: `source-v${version}`, commit: sourceCommit }, jcode: jcodeManifest },
     windows: { programFiles: install, programFilesX86: installX86, localAppData, systemDir: system, sessionId: 1, userSid: 'S-1-5-21-1' },
     hash: path => basename(path) === `${llvmFolder}.tar.xz` && !wrongArchive ? llvmHash : hash(path),
     checkPath(path, { missing = false, ownerOnly: privatePath = false } = {}) {
@@ -101,15 +108,21 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
     },
     assertNative(exe) {
       assert.equal(fs.statSync(exe).isFile(), true);
+      if (badJcode === 'machine' && basename(exe) === 'jcode.exe') throw new Error('Wrong PE machine');
       native.push(basename(exe));
     },
     ps(inline, env = {}) {
       assert.doesNotMatch(inline, /\.ps1|ExecutionPolicy|Unblock-File/i);
       assert.ok(!inline.includes(root));
+      assert.equal(env.SAIRN_RELEASE_SIGNER, undefined, 'official Jcode must not be verified as SAIRN-signed');
       if (inline.includes('Zone.Identifier') || inline.includes('SAIRN_RELEASE_URL')) {
         assert.ok(env.SAIRN_RELEASE_FILE.startsWith(stage));
-        assert.match(env.SAIRN_RELEASE_URL, /^https:\/\/github\.com\/llvm\/llvm-project\//);
-        if (inline.includes('::Confirm(')) approvals.push(basename(env.SAIRN_RELEASE_FILE));
+        if (basename(env.SAIRN_RELEASE_FILE) === 'jcode.exe') assert.equal(env.SAIRN_RELEASE_URL, sourceUrl);
+        else assert.match(env.SAIRN_RELEASE_URL, /^https:\/\/github\.com\/llvm\/llvm-project\//);
+        if (inline.includes('::Confirm(')) {
+          if (badJcode === 'policy' && basename(env.SAIRN_RELEASE_FILE) === 'jcode.exe') throw new Error('Windows blocked this attachment');
+          approvals.push(basename(env.SAIRN_RELEASE_FILE));
+        }
         return '';
       }
       if (inline.includes('GetFolderPath')) return JSON.stringify({ profile, roaming, programData });
@@ -134,6 +147,17 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
       runs.push({ exe, args, env: { ...env }, cwd });
       const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
       if (exe === curl) {
+        if (args.at(-1) === metadataUrl) {
+          assert(!args.includes('--location'));
+          return ok(JSON.stringify({ tag_name: jcodeTag, draft: false, prerelease: false, published_at: '2026-12-08T06:25:14Z',
+            assets: [{ name: jcodeName, state: 'uploaded', browser_download_url: sourceUrl, size: pinnedJcode.length,
+              digest: `sha256:${badJcode === 'metadata' ? 'f'.repeat(64) : pinnedJcodeHash}` }] }));
+        }
+        if (args.at(-1) === sourceUrl) {
+          assert.equal(args[args.indexOf('--max-filesize') + 1], String(pinnedJcode.length));
+          file(args[args.indexOf('--output') + 1], badJcode === 'digest' ? 'wrong Jcode' : pinnedJcode);
+          return ok(String(pinnedJcode.length));
+        }
         assert.deepEqual(args.slice(-2), ['--', `https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/${encodeURIComponent(llvmFolder)}.tar.xz`]);
         assert.ok(args.includes('=https'));
         file(args[args.indexOf('--output') + 1]);
@@ -166,21 +190,22 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
         const checkout = args[args.indexOf('-C') + 1];
         if (args.includes('fetch')) {
           assert.ok(args.includes('--no-recurse-submodules'));
-          assert.equal(args.at(-1), basename(checkout) === 'kit' ? `refs/tags/source-v${version}` : 'refs/tags/v1.4.0');
+          assert.equal(basename(checkout), 'kit');
+          assert.equal(args.at(-1), `refs/tags/source-v${version}`);
         }
-        if (args.includes('rev-parse')) return ok(basename(checkout) === 'jcode' ? jcodeCommit : wrongTag ? 'b'.repeat(40) : sourceCommit);
+        if (args.includes('rev-parse')) return ok(wrongTag ? 'b'.repeat(40) : sourceCommit);
         if (args.includes('checkout') && basename(checkout) === 'kit') {
           file(join(checkout, 'release-versions.json'), JSON.stringify({ desktop: version }));
           for (const dir of ['native-cli', 'native-daemon', join('desktop-tauri', 'src-tauri')]) {
             file(join(checkout, dir, 'Cargo.toml'), `[package]\nversion = "${version}"\n\n[dependencies]\n`);
           }
           file(join(checkout, 'desktop-tauri', 'src-tauri', 'licenses', 'OFL-KaTeX.txt'), 'fixture license');
-          for (const name of ['jcode-v1.4.0-stdin.patch', 'jcode-v1.4.0-stdin-no-logs.patch']) {
-            file(join(checkout, 'third_party', name), wrongPatch && name.includes('no-logs') ? 'modified' :
-              fs.readFileSync(join(__dirname, '..', 'third_party', name)));
+          if (!missingManifest) {
+            file(join(checkout, 'skills', 'sairn-init', 'scripts', 'jcode-release.json'),
+              JSON.stringify(wrongManifest ? { ...jcodeManifest, tag: 'v1.4.0' } : jcodeManifest));
           }
         }
-        if (args.includes('checkout') && basename(checkout) === 'jcode') file(join(checkout, 'Cargo.toml'), '[workspace]\n');
+        assert(!args.includes('apply'));
         return ok();
       }
       if (basename(exe) === 'vswhere.exe') return ok(vs);
@@ -210,14 +235,17 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongPatch 
         assert.ok(args[args.indexOf('--manifest-path') + 1].startsWith(stage));
         const apps = args.flatMap((arg, index) => arg === '--bin' ? [args[index + 1]] : []);
         for (const name of apps) file(join(env.CARGO_TARGET_DIR, triple, 'release', `${name}.exe`), name);
-        if (apps.includes('jcode')) assert.equal(env.JCODE_BUILD_SEMVER, '1.4.0-sairn.1');
+        assert(!apps.includes('jcode'));
         if (apps.includes('agent-social-worker')) {
           assert.equal(env.SAIRN_WINDOWS_JCODE_SHA256, hash(join(stage, 'source-build', 'bin', 'jcode.exe')));
           assert.equal(env.JCODE_BUILD_SEMVER, undefined);
         }
         return ok();
       }
-      if (basename(exe) === 'jcode.exe') return ok(args.includes('--help') ? 'Options:\n    --stdin  Read stdin' : jcodeVersion);
+      if (basename(exe) === 'jcode.exe') {
+        assert.deepEqual(args, ['--no-update', '--no-selfdev', '--version']);
+        return ok(badJcode === 'version' ? 'jcode v1.4.0-sairn.1' : jcodeVersion);
+      }
       if (basename(exe) === 'sairn.exe') return ok(JSON.stringify({ version }));
       if (binFiles.includes(basename(exe))) return ok(`${basename(exe, '.exe')} ${version}`);
       assert.fail(`unexpected executable: ${basename(exe)}`);
@@ -234,19 +262,50 @@ for (const arch of ['x64', 'arm64']) {
     assert.deepEqual(fs.readdirSync(candidate.bin).sort(), [...binFiles].sort());
     assert.equal(fs.readFileSync(join(dirname(candidate.desktopExe), 'licenses', 'OFL-KaTeX.txt'), 'utf8'), 'fixture license');
     for (const name of [...binFiles, 'sairn-desktop.exe', 'node.exe']) assert.ok(native.includes(name));
-    assert.equal(runs.filter(({ args }) => args.includes('apply')).length, 2);
+    assert.equal(candidate.jcodeSha256, pinnedJcodeHash);
+    assert.deepEqual(fs.readFileSync(join(candidate.bin, 'jcode.exe')), Buffer.from(pinnedJcode));
     assert.deepEqual(runs.filter(({ args }) => args[0] === 'install').map(({ args }) => args[2]), arch === 'arm64' ?
       ['Git.Git', 'Microsoft.EdgeWebView2Runtime', 'Rustlang.Rustup', 'Microsoft.VisualStudio.2022.BuildTools'] : []);
-    assert.deepEqual(approvals, arch === 'arm64' ? [`${llvmFolder}.tar.xz`, ...llvmDrivers] : []);
+    assert.deepEqual(approvals, arch === 'arm64' ? ['jcode.exe', `${llvmFolder}.tar.xz`, ...llvmDrivers] : ['jcode.exe']);
     assert.equal(runs.filter(({ args }) => args.includes('--no-same-permissions')).length, arch === 'arm64' ? 1 : 0);
     assert.ok(runs.some(({ exe, args }) => exe === git && args[0] === '--version'));
+  });
+  test(`updates from the exact ${arch} Kit tag with the same executable and digest as fresh setup`, t => {
+    const { ctx, runs, approvals } = fixture(t, { arch });
+    const candidate = buildSource(ctx, { update: true });
+    assert.deepEqual([candidate.version, candidate.sourceCommit, candidate.jcodeVersion, candidate.jcodeSha256],
+      [version, sourceCommit, jcodeVersion, pinnedJcodeHash]);
+    assert.deepEqual(fs.readFileSync(join(candidate.bin, 'jcode.exe')), Buffer.from(pinnedJcode));
+    assert(approvals.includes('jcode.exe'));
+    assert.deepEqual(runs.filter(({ args }) => args.includes('fetch')).map(({ args }) => args.at(-1)), [`refs/tags/source-v${version}`]);
+    assert(!runs.some(({ args }) => args.includes('apply') || (args.includes('cargo') && args.includes('jcode'))));
+  });
+}
+
+for (const update of [false, true]) {
+  test(`${update ? 'update' : 'fresh'} source build requires a valid current-architecture Jcode pin before invoking tools`, t => {
+    const { ctx, runs } = fixture(t);
+    ctx.plan.jcode.targets['windows-x64'].binary_sha256 = null;
+    assert.throws(() => buildSource(ctx, { update }), /executable SHA-256/);
+    delete ctx.plan.jcode.targets['windows-x64'];
+    assert.throws(() => buildSource(ctx, { update }), /No pinned official/);
+    assert.deepEqual(runs, []);
+  });
+}
+
+for (const [badJcode, expected] of [['digest', /SHA-256 mismatch/], ['machine', /PE machine/], ['metadata', /matching public release asset/],
+  ['policy', /attachment approval failed/], ['version', /pinned upstream version/]]) {
+  test(`the official Jcode must pass the ${badJcode} check before Runtime Cargo`, t => {
+    const { ctx, runs } = fixture(t, { badJcode });
+    assert.throws(() => buildSource(ctx, { update: true }), expected);
+    assert(!runs.some(({ args }) => args.includes('cargo')));
   });
 }
 
 test('stages both ARM64 drivers if installed LLVM has only clang-cl', t => {
   const { ctx, approvals } = fixture(t, { arch: 'arm64', partialLlvm: true });
   buildSource(ctx);
-  assert.deepEqual(approvals, [`${llvmFolder}.tar.xz`, ...llvmDrivers]);
+  assert.deepEqual(approvals, ['jcode.exe', `${llvmFolder}.tar.xz`, ...llvmDrivers]);
 });
 
 test('rejects a mismatched LLVM archive before extraction or Cargo', t => {
@@ -269,11 +328,12 @@ test('does not mistake misdecoded MSVC output for missing prerequisites', t => {
   assert.ok(!runs.some(({ args }) => args[0] === 'install'));
 });
 
-for (const [option, error] of [['wrongTag', /does not match its approved commit/], ['wrongPatch', /patch hash mismatch/]]) {
-  test(`fails closed on ${option} before applying a patch or invoking Cargo`, t => {
+for (const [option, error] of [['wrongTag', /does not match its approved commit/],
+  ['wrongManifest', /approved source checkout does not pin/], ['missingManifest', /approved source checkout does not pin/]]) {
+  test(`fails closed on ${option} before downloading Jcode or invoking Cargo`, t => {
     const { ctx, runs } = fixture(t, { [option]: true });
     assert.throws(() => buildSource(ctx), error);
-    assert.ok(!runs.some(({ args }) => args.includes('apply') || args.includes('cargo')));
+    assert.ok(!runs.some(({ args }) => args.at(-1).includes('1jehuang/jcode') || args.includes('cargo')));
   });
 }
 

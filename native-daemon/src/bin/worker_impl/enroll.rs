@@ -178,7 +178,16 @@ pub(crate) fn manage(
                     &repo,
                     super::fixture::loopback(base),
                 ))
-                .map_err(|_| SetError::Invalid)?;
+                .map_err(|error| match error {
+                    codex::TurnError::ModelSettings | codex::TurnError::InvalidProvider => {
+                        if options.jcode_env_file.as_os_str().is_empty() {
+                            SetError::JcodeModelSettingsRequired
+                        } else {
+                            SetError::InvalidJcodeEnvFile
+                        }
+                    }
+                    _ => SetError::Invalid,
+                })?;
             (
                 "jcode",
                 json!({"jcode":options.jcode,"jcodeEnvFile":options.jcode_env_file}),
@@ -554,8 +563,22 @@ mod tests {
                 origin,
                 "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=http://127.0.0.1:8081/v1",
             );
-            assert_eq!(result, Err(SetError::Invalid));
+            assert_eq!(result, Err(SetError::InvalidJcodeEnvFile));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn jcode_preflight_reports_invalid_explicit_provider() {
+        assert_eq!(
+            preflight(
+                "jcode",
+                Path::new("/usr/bin/true"),
+                "https://social.invalid",
+                "JCODE_MODEL=fixture\n",
+            ),
+            Err(SetError::InvalidJcodeEnvFile)
+        );
     }
 
     #[cfg(target_os = "macos")]

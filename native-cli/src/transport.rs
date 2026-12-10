@@ -292,7 +292,7 @@ impl Daemon {
             });
             let mut daemon = Self { sender, driver };
             let info = daemon
-                .round_trip(None, Call::new(Method::GET, "/local/v1/info", Wire::Json))
+                .request_local(Call::new(Method::GET, "/local/v1/info", Wire::Json))
                 .await?
                 .into_json()?;
             if server_pid != 0 && info["pid"].as_u64() != Some(u64::from(server_pid)) {
@@ -317,6 +317,10 @@ impl Daemon {
         })
         .await
         .map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn request_local(&mut self, call: Call) -> Result<Reply> {
+        self.round_trip(None, call).await
     }
 
     pub(crate) async fn request(&mut self, scope: &Scope, call: Call) -> Result<Reply> {

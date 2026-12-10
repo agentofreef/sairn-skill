@@ -10,6 +10,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { ArrowLeftIcon, ArrowPathIcon, ArrowTopRightOnSquareIcon, ChevronRightIcon, ClipboardDocumentIcon, ComputerDesktopIcon, EyeIcon, EyeSlashIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
+import { LocalModel } from './local-model';
 import { agentPresence, authorization, validSettings, type Agent, type Settings } from './model';
 import type { Desktop, View } from './state';
 import { Action, copyText, Identity, Notice, RowButton } from './ui';
@@ -127,8 +128,10 @@ function isHidden(agent: Agent, view: View) {
 
 export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice?: RefObject<LeaveDevice | null> }) {
   const [showHidden, setShowHidden] = useState(false);
+  const [showLocalModel, setShowLocalModel] = useState(false);
   const [rosterNotice, setRosterNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
+  const localModelButton = useRef<HTMLButtonElement>(null);
   const previous = useRef<string | undefined>(undefined);
   const groups = useMemo(() => {
     const groups = new Map<string, { name?: string; status?: Agent['presence']; agents: Agent[] }>();
@@ -143,17 +146,19 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
     return [...groups.entries()];
   }, [view.devices, view.hidden, view.settings, showHidden]);
   const selected = view.devices.find(row => row.id === view.selected.device);
-  const selectedId = selected?.id;
+  const selectedId = selected?.id ?? (showLocalModel ? 'local-model' : undefined);
   const hiddenExists = view.devices.some(row => isHidden(row, view));
   useLayoutEffect(() => {
     if (!selectedId && previous.current) {
-      (document.getElementById(`device-${previous.current}`) ?? heading.current)?.focus();
+      const target = previous.current === 'local-model' ? localModelButton.current : document.getElementById(`device-${previous.current}`);
+      (target ?? heading.current)?.focus();
     } else if (selectedId) heading.current?.focus();
     previous.current = selectedId;
   }, [selectedId]);
 
   if (selected) return <Inspector key={selected.id} agent={selected} desktop={desktop} view={view} t={t} heading={heading}
     report={setRosterNotice} leaveDevice={leaveDevice} />;
+  if (showLocalModel) return <LocalModel desktop={desktop} view={view} t={t} heading={heading} onBack={() => setShowLocalModel(false)} />;
   return <Layout content={<LayoutContent>
       <VStack as="section" className="page" gap={4} padding={6}>
         <HStack as="header" gap={3} align="center" justify="between" wrap="wrap">
@@ -161,10 +166,13 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
             <Heading level={1} ref={heading} tabIndex={-1}>{t('devices')}</Heading>
             {groups.length > 0 && <Text as="p" color="secondary">{t('devicesIntro')}</Text>}
           </VStack>
-          {(hiddenExists || showHidden) && <Button label={t(showHidden ? 'hideHidden' : 'showHidden')} size="sm" variant="ghost"
-            icon={<Icon icon={showHidden ? EyeSlashIcon : EyeIcon} />}
-            aria-pressed={showHidden}
-            onClick={() => setShowHidden(value => !value)} />}
+          <HStack gap={2} align="center" wrap="wrap">
+            {(hiddenExists || showHidden) && <Button label={t(showHidden ? 'hideHidden' : 'showHidden')} size="sm" variant="ghost"
+              icon={<Icon icon={showHidden ? EyeSlashIcon : EyeIcon} />}
+              aria-pressed={showHidden}
+              onClick={() => setShowHidden(value => !value)} />}
+            <Button ref={localModelButton} label={t('localModel')} size="sm" onClick={() => setShowLocalModel(true)} />
+          </HStack>
         </HStack>
         <Notice>{rosterNotice && t(rosterNotice)}</Notice>
         {groups.length ? groups.map(([key, group]) => <VStack as="section" gap={2} key={key}>

@@ -16,9 +16,7 @@ function Get-WindowsSourcePlan([ValidateSet('arm64', 'x64')][string] $Platform, 
         Target = $target; HostTarget = $hostTarget; Machine = $machine
         HostVcvars = $hostVcvars; Vcvars = $vcvars; MsvcComponents = $components
         Repository = 'https://github.com/agentofreef/sairn-skill.git'; Rust = '1.100.1'
-        SourceTag = 'source-v0.2.45'; SourceCommit = '14de368d193b58d7a248d8c89b465240a10de54b'
-        JcodeRepository = 'https://github.com/1jehuang/jcode.git'; JcodeRef = 'v1.4.0'
-        JcodeCommit = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1'
+        SourceTag = ''; SourceCommit = ''
         Prerequisites = $prerequisites
     }
 }
@@ -326,7 +324,20 @@ function Get-WindowsSourceFingerprint([string] $Kit) {
     finally { $sha.Dispose() }
 }
 
+function Assert-WindowsSourceJcodeFile([string] $Path, [string] $Sha256) {
+    Assert-Hash $Path $Sha256
+    $zone = Get-Content -LiteralPath $Path -Stream Zone.Identifier -Raw -ErrorAction SilentlyContinue
+    if ($zone -isnot [string] -or $zone -notmatch '(?m)^[ \t]*ZoneId[ \t]*=[ \t]*[34][ \t]*\r?$') {
+        throw 'The staged Jcode lost its Internet download zone.'
+    }
+}
+
 function New-WindowsSourceReceipt($Candidate) {
+    $jcode = Get-WindowsJcodePin $Candidate.Platform (Join-Path $PSScriptRoot 'jcode-release.json')
+    if ($Candidate.JcodeTag -cne $jcode.Tag -or $Candidate.JcodeSha256 -cne $jcode.Sha256) {
+        throw 'The staged candidate does not match the official Jcode pin.'
+    }
+    Assert-WindowsSourceJcodeFile "$($Candidate.PackageRoot)\SAIRN\bin\jcode.exe" $jcode.Sha256
     $files = [ordered]@{}
     foreach ($file in @($binFiles | ForEach-Object { "SAIRN\bin\$_" }) + @('desktop\sairn-desktop.exe', 'desktop\licenses\OFL-KaTeX.txt')) {
         $files[$file] = (Get-FileHash -LiteralPath "$($Candidate.PackageRoot)\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -334,7 +345,7 @@ function New-WindowsSourceReceipt($Candidate) {
     [pscustomobject]@{
         Schema = 1; Origin = $Candidate.Origin; Platform = $Candidate.Platform; Target = $Candidate.Target
         Version = $Candidate.Version; SourceCommit = $Candidate.SourceCommit; SourceKind = $Candidate.SourceKind
-        SourceFingerprint = $Candidate.SourceFingerprint; JcodeCommit = $Candidate.JcodeCommit
+        SourceFingerprint = $Candidate.SourceFingerprint; JcodeTag = $Candidate.JcodeTag
         JcodeVersion = $Candidate.JcodeVersion; HostPlatform = $Candidate.HostPlatform; RuntimeProbed = $Candidate.RuntimeProbed; Sha256 = $files
     }
 }
@@ -361,9 +372,18 @@ function Get-ReusableWindowsSource($Plan, [string] $Version, [string] $SourceKin
     $receipt = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($receipt.Schema -ne 1 -or $receipt.Origin -cne 'local-source' -or $receipt.Platform -cne $Plan.Platform -or
         $receipt.Target -cne $Plan.Target -or $receipt.Version -cne $Version -or $receipt.RuntimeProbed -ne $true -or
-        $receipt.SourceKind -cne $SourceKind -or $receipt.SourceCommit -cne $SourceCommit -or $receipt.SourceFingerprint -cne $SourceFingerprint -or
-        $receipt.JcodeCommit -cne $Plan.JcodeCommit -or $receipt.JcodeVersion -cnotmatch '\Ajcode v1\.4\.0-sairn\.1(?: [ -~]+)?\z') {
+        $receipt.SourceKind -cne $SourceKind -or $receipt.SourceCommit -cne $SourceCommit -or $receipt.SourceFingerprint -cne $SourceFingerprint) {
         throw 'The existing local build does not match the selected source and platform; nothing was replaced.'
+    }
+    if ($null -ne $receipt.PSObject.Properties['JcodeTag']) {
+        $pin = Get-WindowsJcodePin $Plan.Platform (Join-Path $PSScriptRoot 'jcode-release.json')
+        if ($receipt.JcodeTag -cne $pin.Tag -or !(Test-UpstreamJcodeVersion $receipt.JcodeVersion $pin.Tag) -or
+            (Get-ManifestField $receipt.Sha256 'SAIRN\bin\jcode.exe') -cne $pin.Sha256) {
+            throw 'The existing local build does not match the official Jcode pin; nothing was replaced.'
+        }
+    } elseif ((Get-ManifestField $receipt 'JcodeCommit') -cne 'bd3c2a49736bae1c603835f88a82d952dcf20bb1' -or
+              $receipt.JcodeVersion -cnotmatch '\Ajcode v1\.4\.0-sairn\.1(?: [ -~]+)?\z') {
+        throw 'The existing local build has no recognized Jcode evidence; nothing was replaced.'
     }
     Assert-WindowsSourceReceiptFiles $receipt
     foreach ($name in $binFiles) { Assert-NativeExecutable "$installDir\$name" }
@@ -387,10 +407,10 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
     $work = "$Stage\work"
     $package = "$Stage\package"
     $kit = "$work\kit"
-    $jcode = "$work\jcode"
     foreach ($directory in $work, $package) { New-PrivateDirectory $directory }
     $environment = New-WindowsBuildEnvironment $work
     $inputs = @('native-cli', 'native-daemon', 'local-ipc', 'desktop-tauri', 'third_party', 'release-versions.json')
+    $vendorManifest = 'skills\sairn-init\scripts\jcode-release.json'
     $fingerprint = $null
     $sourceKind = 'official-checkout'
     if ($SourceRoot) {
@@ -398,6 +418,8 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
         if (!(Test-InstallDirectories $SourceRoot)) { throw 'The reviewed local source directory does not exist.' }
         New-PrivateDirectory $kit
         foreach ($name in $inputs) { Copy-WindowsBuildSource "$SourceRoot\$name" "$kit\$name" }
+        [void] [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$kit\$vendorManifest"))
+        Copy-WindowsBuildSource "$SourceRoot\$vendorManifest" "$kit\$vendorManifest"
         $fingerprint = Get-WindowsSourceFingerprint $kit
         $sourceKind = 'trusted-local-checkout'
     }
@@ -424,16 +446,27 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
             throw "The source version in $manifest does not match release-versions.json."
         }
     }
+    $jcode = Get-WindowsJcodePin $Platform (Join-Path $PSScriptRoot 'jcode-release.json')
+    if ($null -eq (Get-PlainAttributes "$kit\$vendorManifest")) {
+        throw 'The source checkout does not pin this official Jcode executable.'
+    }
+    $sourceJcode = Get-WindowsJcodePin $Platform "$kit\$vendorManifest"
+    if ($sourceJcode.Tag -cne $jcode.Tag -or $sourceJcode.Sha256 -cne $jcode.Sha256) {
+        throw 'The source checkout does not pin this official Jcode executable.'
+    }
     if ($ReuseInstalled) { return (Get-ReusableWindowsSource $plan $suite.desktop $sourceKind $commit $fingerprint) }
-    $patches = @(
-        @{ Name = 'jcode-v1.4.0-stdin.patch'; Sha256 = '89c9e57b1ca327c2b203e7be1a93d63bf83d0d6feb72bcf2d0768b9c10b478a8' },
-        @{ Name = 'jcode-v1.4.0-stdin-no-logs.patch'; Sha256 = 'be298d95a6a8aa3ceaffa0786f34faa5cedcb9c25442ec51900a7b5cf18a8cc8' }
-    )
-    Get-WindowsPinnedCheckout $git $gitFlags $plan.JcodeRepository $plan.JcodeRef $plan.JcodeCommit $jcode $work $environment
-    foreach ($patch in $patches) {
-        $path = "$kit\third_party\$($patch.Name)"
-        Assert-Hash $path $patch.Sha256
-        [void] (Invoke-WindowsBuildCommand $git ($gitFlags + @('apply', '--unidiff-zero', '--', $path)) $jcode $environment)
+    $stockJcode = Get-PublishedWindowsJcode $jcode
+    $payload = "$package\SAIRN"
+    $bin = "$payload\bin"
+    $desktop = "$package\desktop"
+    foreach ($directory in $payload, $bin, $desktop, "$desktop\licenses") { New-PrivateDirectory $directory }
+    $jcodeExe = "$bin\jcode.exe"
+    Save-WindowsUpstreamJcode $stockJcode $jcodeExe $plan.Machine
+    Confirm-WindowsUpstreamJcode $stockJcode $jcodeExe
+    $jcodeVersion = "jcode $($jcode.Tag)"
+    if (!$plan.Cross) {
+        $jcodeVersion = Read-WindowsJcodeVersion $jcodeExe
+        if (!(Test-UpstreamJcodeVersion $jcodeVersion $jcode.Tag)) { throw 'The staged Jcode does not report the pinned upstream version.' }
     }
 
     $tools = Get-WindowsCompilerTools $plan $work $environment $ClangCl
@@ -451,28 +484,9 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
 
     $cargo = @('run', $toolchain, 'cargo', 'build', '--locked', '--release', '--target', $plan.Target)
     $built = "$($environment.CARGO_TARGET_DIR)\$($plan.Target)\release"
-    $payload = "$package\SAIRN"
-    $bin = "$payload\bin"
-    $desktop = "$package\desktop"
-    foreach ($directory in $payload, $bin, $desktop, "$desktop\licenses") { New-PrivateDirectory $directory }
-
-    Write-Host "Building Jcode and SAIRN Runtime for $Platform."
-    $jcodeEnvironment = $environment.Clone()
-    $jcodeEnvironment.JCODE_RELEASE_BUILD = '1'
-    $jcodeEnvironment.JCODE_CI_BUILD = '1'
-    $jcodeEnvironment.JCODE_BUILD_SEMVER = '1.4.0-sairn.1'
-    [void] (Invoke-WindowsBuildCommand $tools.Rustup ($cargo + @('--config', "build.rustc-wrapper=''", '--no-default-features', '--features', 'pdf', '-p', 'jcode', '--bin', 'jcode')) $jcode $jcodeEnvironment)
-    [IO.File]::Copy("$built\jcode.exe", "$bin\jcode.exe")
-    Assert-NativeExecutable "$bin\jcode.exe" $plan.Machine
-    $jcodeVersion = "jcode v$($jcodeEnvironment.JCODE_BUILD_SEMVER)"
-    if (!$plan.Cross) {
-        $probe = Read-Command "$bin\jcode.exe" '--no-update --no-selfdev --version'
-        if ($probe.ExitCode -ne 0 -or $probe.Out -cnotmatch ('\A{0}(?: [ -~]+)?\z' -f [regex]::Escape($jcodeVersion))) {
-            throw 'The built Jcode version is not the pinned SAIRN variant of 1.4.0.'
-        }
-        $jcodeVersion = $probe.Out
-    }
-    $environment.SAIRN_WINDOWS_JCODE_SHA256 = (Get-FileHash -LiteralPath "$bin\jcode.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Building SAIRN Runtime for $Platform with official Jcode $($jcode.Tag)."
+    Assert-Hash $jcodeExe $jcode.Sha256
+    $environment.SAIRN_WINDOWS_JCODE_SHA256 = $jcode.Sha256
     [void] (Invoke-WindowsBuildCommand $tools.Rustup ($cargo + @('--features', 'native-worker', '--bin', 'agent-social-runtime', '--bin', 'agent-social-worker')) "$kit\native-daemon" $environment)
     [void] (Invoke-WindowsBuildCommand $tools.Rustup ($cargo + @('--bin', 'sairn')) "$kit\native-cli" $environment)
     foreach ($name in $runtimeFiles) {
@@ -495,7 +509,7 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
     [pscustomobject]@{
         Origin = 'local-source'; Platform = $Platform; Target = $plan.Target; SourceCommit = $commit
         SourceKind = $sourceKind; HostPlatform = $plan.HostPlatform; SourceFingerprint = $fingerprint; ReuseInstalled = $false
-        JcodeCommit = $plan.JcodeCommit; Version = $suite.desktop; JcodeVersion = $jcodeVersion; RuntimeProbed = !$plan.Cross; ReleaseTag = $null
+        JcodeTag = $jcode.Tag; JcodeSha256 = $jcode.Sha256; Version = $suite.desktop; JcodeVersion = $jcodeVersion; RuntimeProbed = !$plan.Cross; ReleaseTag = $null
         RuntimeRoot = $payload; Bin = $bin; DesktopExe = $desktopExe; PackageRoot = $package
         DesktopSha256 = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash; ReleaseRejected = $null
     }

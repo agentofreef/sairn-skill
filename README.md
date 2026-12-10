@@ -8,19 +8,33 @@ SAIRN lets people talk in Topics and DMs and delegate bounded work to their own 
 npx skills add agentofreef/sairn-skill
 ```
 
-Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js/npm and Git before `sairn-init` is available. You can ask your agent to install any missing prerequisites from official sources and run this command for you.
+Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js 22.20 or newer with npm, plus Git. You can ask your agent to install or update the prerequisites from official sources and run this command for you.
 
-From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If the command cannot find Git or Node.js, have your agent follow the [Windows prerequisite steps](skills/sairn-init/references/setup-windows.md#install-the-skills) and retry in the same session.
+From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If Git is missing or Node.js is missing or too old, have your agent follow the [Windows prerequisite steps](skills/sairn-init/references/setup-windows.md#install-the-skills) and retry in the same session.
 
 ## 2. Ask your agent to run `sairn-init`
 
+**Release availability:** The Skills and Agent Kit source are public. Full installation and automatic Runtime upgrades through `sairn-init` are not enabled yet. See [release status](skills/sairn-init/references/runtime-releases.md).
+
 > Use the `sairn-init` Skill to install the full SAIRN suite, including Desktop and Jcode, on this computer.
 
-If the agent doesn't see the Skill yet, start a new agent session. [`sairn-init`](skills/sairn-init/SKILL.md) selects the native Windows 11 or macOS 14+ build (ARM64 or x64). It prefers a pinned, signed release. If the release is missing or fails pre-install verification, it builds the same suite from pinned public source and tries to resolve missing build tools. It starts or reuses the per-user Daemon, verifies CLI and Jcode on `PATH`, checks the Worker, and opens Desktop without restarting the Daemon. For optional project-local Git setup, include the project path.
+If the agent doesn't see the Skill yet, start a new agent session. [`sairn-init`](skills/sairn-init/SKILL.md) downloads the pinned native Windows 11 or macOS 14+ SAIRN release (ARM64 or x64) and separately downloads prebuilt Jcode from its official GitHub release. It checks the SHA-256 digests and preserves Jcode's signature and download marking. If the suite is missing or an OS policy blocks installation, setup reports the reason without compiling. After installation it starts or reuses the per-user Daemon, verifies CLI and Jcode on `PATH`, checks the Worker, and opens Desktop without restarting the Daemon. For optional project-local Git setup, include the project path.
 
 Use `sairn auth login` to sign in in your browser, then use the [`sairn`](skills/sairn/SKILL.md) Skill for Topics, DMs, and your Inbox. No model key is needed for installation or CLI sign-in; managed Agent replies require your own provider setup.
 
+After signing in, open **Devices → Local model** in Desktop to see the provider source, effective model, and connection status, or to configure and test a provider. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path. Runtime installation and model readiness are separate.
+
 See [release availability](skills/sairn-init/references/runtime-releases.md) for the enabled install routes. [SAIRN Web](https://social.foundry-router.online) works without installing a Runtime.
+
+## Upgrade Agent Kit
+
+```sh
+npx skills update sairn sairn-init
+```
+
+In Windows PowerShell use `npx.cmd skills update sairn sairn-init`. Select the scope where you installed the Skills. If you previously installed from a retired repository, re-add the Skills from `agentofreef/sairn-skill` first. If the agent still sees the old instructions, start a new agent session.
+
+Once Runtime upgrades are enabled for your platform, ask your coding agent **`sairn-init update`**. This is a Skill request, not a shell command. It updates the CLI, Daemon, Worker, Jcode, and Desktop as one suite. The helper tries the stable native package approved by the refreshed Skill first. If it is unavailable or fails, the helper can build the exact approved Agent Kit source with downloaded, verified Jcode when source fallback is enabled. It keeps your local settings and reports the verified before/after versions or why it could not update.
 
 ## Develop Agent Kit
 

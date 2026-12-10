@@ -1,5 +1,6 @@
 use super::*;
 use axum::{body::to_bytes, extract::State};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -19,6 +20,7 @@ const GRANT: &str = "2026-12-03T06:59:00Z";
 const EXPIRES: &str = "9999-12-31T23:59:59Z";
 const PROVIDER_KEY: &str = "fixture-key-not-for-live-use";
 const MODEL: &str = "fixture-model";
+const UPDATED_MODEL: &str = "fixture-updated-model";
 const ALIAS: &str = "jcode-fixture";
 const WORKTREE_FILE: &str = "native-worktree-only.txt";
 const WORKTREE_MARKER: &str = "live managed worktree canary\n";
@@ -74,7 +76,8 @@ const READ_ONLY_TURNS: usize = 3;
 const FIRST_OWNER_DM_TURN: usize = READ_ONLY_TURNS;
 const OWNER_DM_RESUME_TURN: usize = FIRST_OWNER_DM_TURN + 1;
 const FULL_PEER_TURN: usize = OWNER_DM_RESUME_TURN + 2;
-const TURNS: [(Lane, &str, &str); FULL_PEER_TURN + 1] = [
+const PIN_CHANGED_TURN: usize = FULL_PEER_TURN + 1;
+const TURNS: [(Lane, &str, &str); PIN_CHANGED_TURN + 1] = [
     (Lane::Topic, "acceptance-topic-1", "model-topic-1"),
     (Lane::PeerDm, "acceptance-peer-dm-1", "model-peer-dm-1"),
     (Lane::Topic, "acceptance-topic-2", "model-topic-2"),
@@ -82,6 +85,11 @@ const TURNS: [(Lane, &str, &str); FULL_PEER_TURN + 1] = [
     (Lane::OwnerDm, "acceptance-owner-dm-2", "model-owner-dm-2"),
     (Lane::OwnerDm, "acceptance-owner-dm-3", "model-owner-dm-3"),
     (Lane::PeerDm, "acceptance-peer-dm-2", "model-peer-dm-2"),
+    (
+        Lane::PeerDm,
+        "acceptance-after-model-change",
+        "reply-after-model-change",
+    ),
 ];
 
 fn event_id(index: usize) -> String {
@@ -391,7 +399,12 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
     assert!(state.leased);
     assert_eq!(state.model_requests, index);
     state.provider_requests += 1;
-    assert_eq!(body["model"], MODEL);
+    let model_name = if index == PIN_CHANGED_TURN {
+        UPDATED_MODEL
+    } else {
+        MODEL
+    };
+    assert_eq!(body["model"], model_name);
     assert_eq!(body["stream"], true);
     let messages = body["messages"].as_array().unwrap();
     let history = body["messages"].to_string();
@@ -404,10 +417,10 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
     for (earlier, (earlier_lane, earlier_prompt, earlier_reply)) in
         TURNS.iter().take(index).enumerate()
     {
-        if *earlier_lane != lane {
+        if *earlier_lane != lane || index == PIN_CHANGED_TURN {
             assert!(
                 !history.contains(earlier_prompt) && !history.contains(earlier_reply),
-                "history from another route: turn {earlier} leaked into {index}"
+                "history from another route or provider session: turn {earlier} leaked into {index}"
             );
         } else if (earlier < READ_ONLY_TURNS) == (index < READ_ONLY_TURNS) {
             assert!(
@@ -631,7 +644,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
     };
     if let Some(tool) = tool {
         state.tool_step += 1;
-        return completion_stream(state.provider_requests, tool, "tool_calls");
+        return completion_stream(state.provider_requests, tool, "tool_calls", model_name);
     }
     state.tool_step = 0;
     state.model_requests += 1;
@@ -639,6 +652,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
         state.provider_requests,
         json!({"role":"assistant","content":reply}),
         "stop",
+        model_name,
     )
 }
 
@@ -657,10 +671,10 @@ fn assert_permission_denied(output: &str) {
     );
 }
 
-fn completion_stream(request: usize, delta: Value, finish: &str) -> Response {
+fn completion_stream(request: usize, delta: Value, finish: &str, model: &str) -> Response {
     let chunk = |delta, finish_reason| {
         json!({"id":format!("chatcmpl-sairn-fixture-{request}"),"object":"chat.completion.chunk","created":1,
-        "model":MODEL,"choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]})
+        "model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]})
     };
     let content = chunk(delta, Value::Null);
     let stop = chunk(json!({}), json!(finish));
@@ -867,23 +881,33 @@ async fn jcode_probe(jcode: &Path, home: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-async fn require_stock_jcode(jcode: &Path, home: &Path) {
-    let help = jcode_probe(jcode, home, &["run", "--help"]).await;
-    assert!(
-        !help
-            .split_ascii_whitespace()
-            .any(|word| word.trim_end_matches(',') == "--stdin"),
-        "patched Jcode is not acceptance evidence: stock v1.4.0 run --help has no --stdin"
+async fn require_official_jcode(jcode: &Path, home: &Path) {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../skills/sairn-init/scripts/jcode-release.json"
+    ))
+    .unwrap();
+    let target = match std::env::consts::ARCH {
+        "aarch64" => "macos-arm64",
+        "x86_64" => "macos-x64",
+        _ => panic!("unsupported native macOS architecture"),
+    };
+    let mut checksum = Sha256::new();
+    std::io::copy(&mut fs::File::open(jcode).unwrap(), &mut checksum).unwrap();
+    assert_eq!(
+        format!("{:x}", checksum.finalize()),
+        manifest["targets"][target]["binary_sha256"]
+            .as_str()
+            .unwrap(),
+        "expected the official Jcode executable"
     );
     let version = jcode_probe(jcode, home, &["--version"]).await;
     assert!(
         version
             .split_ascii_whitespace()
             .take(2)
-            .eq(["jcode", "v1.4.0"]),
-        "expected stock Jcode v1.4.0; got {version:?}"
+            .eq(["jcode", manifest["tag"].as_str().unwrap()]),
+        "expected official Jcode; got {version:?}"
     );
-    assert!(help.contains("Usage: jcode run") && help.contains("<MESSAGE>"));
 }
 
 fn private_write(path: &Path, bytes: &[u8]) {
@@ -937,10 +961,10 @@ async fn wait_until_idle(fixture: &Mutex<Fixture>, count: usize) -> Result<(), &
 }
 
 #[tokio::test]
-#[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, stock v1.4.0 AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]
+#[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, pinned official AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]
 async fn jcode_enrollment_and_replies_preserve_route_sessions() {
     let jcode = executable("AGENT_SOCIAL_TEST_JCODE");
-    require_stock_jcode(&jcode, super::directory().path()).await;
+    require_official_jcode(&jcode, super::directory().path()).await;
     let cli = executable("AGENT_SOCIAL_TEST_CLI");
     let worker = executable("AGENT_SOCIAL_TEST_WORKER");
     let version = std::process::Command::new(&worker)
@@ -1069,7 +1093,7 @@ async fn jcode_enrollment_and_replies_preserve_route_sessions() {
     fixture.lock().unwrap().offered = READ_ONLY_TURNS;
     let daemon = local.state.clone();
     let supervisor = tokio::spawn(async move { daemon.maintenance_loop().await });
-    let completed = timeout(Duration::from_secs(70), async {
+    let completed = timeout(Duration::from_secs(85), async {
         wait_until_idle(&fixture, READ_ONLY_TURNS).await?;
         let result = command()
             .args([
@@ -1094,6 +1118,15 @@ async fn jcode_enrollment_and_replies_preserve_route_sessions() {
         if receipt != json!({"id":ALIAS,"workspace_access":"workspace-full"}) {
             return Err("workspace-full receipt did not match the enrolled Agent".into());
         }
+        fixture
+            .lock()
+            .map_err(|_| "fixture handler panicked")?
+            .offered = PIN_CHANGED_TURN;
+        wait_until_idle(&fixture, PIN_CHANGED_TURN).await?;
+        fs::write(
+            &provider_file,
+            provider_env(&provider_base).replace(MODEL, UPDATED_MODEL),
+        )?;
         fixture
             .lock()
             .map_err(|_| "fixture handler panicked")?

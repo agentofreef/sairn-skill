@@ -11,37 +11,57 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+class WindowsReleaseRejectedException : System.Exception {
+    WindowsReleaseRejectedException([string] $Message) : base($Message) {}
+}
+
 function Test-StableVersion($Version) {
     $Version -is [string] -and $Version -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z'
 }
 
+function Get-OptionalSignerPin([hashtable] $Pins, [string] $Field) {
+    if (!$Pins.ContainsKey($Field)) { return }
+    $value = $Pins[$Field]
+    if ($value -isnot [string] -or $value -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw "Invalid signer pin: $Field." }
+    $value
+}
+
 function Assert-ReleasePins([hashtable] $Pins) {
     if ($Pins['Status'] -isnot [string]) { throw 'The Windows release contract has no valid status.' }
-    if ($Pins['Status'] -ceq 'unavailable') { throw ([string] $Pins['Reason']) }
+    if ($Pins['Status'] -ceq 'unavailable') {
+        $reason = [string] $Pins['Reason']
+        if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'No approved Windows release is available.' }
+        throw [WindowsReleaseRejectedException]::new($reason)
+    }
     if ($Pins['Status'] -cne 'ready' -or !(Test-StableVersion $Pins['Version'])) {
         throw 'The Windows release contract does not pin a stable version.'
     }
-    foreach ($component in 'Runtime', 'Jcode', 'Desktop') {
+    foreach ($component in 'Runtime', 'Desktop') {
         $asset = $Pins[$component]
         $extension = if ($component -eq 'Runtime') { 'zip' } else { 'exe' }
         if ($asset -isnot [hashtable] -or $asset['Name'] -isnot [string] -or
             $asset['Name'] -cnotmatch "\A[A-Za-z0-9][A-Za-z0-9._-]*\.$extension\z") {
-            throw "Missing release filename, digest, or signer pin for $component."
+            throw "Missing release filename for $component."
         }
-        foreach ($field in 'Sha256', 'SignerSha256') {
-            if ($asset[$field] -isnot [string] -or $asset[$field] -notmatch '\A[0-9a-f]{64}\z') { throw "Missing ${component} pin: $field." }
-        }
+        if ($asset['Sha256'] -isnot [string] -or $asset['Sha256'] -notmatch '\A[0-9a-f]{64}\z') { throw "Missing ${component} pin: Sha256." }
+        [void] (Get-OptionalSignerPin $asset 'SignerSha256')
     }
-    if ($Pins.Jcode.Name -ieq $Pins.Desktop.Name) { throw 'Jcode and Desktop must be separate release assets.' }
-    if ($Pins.Jcode['VersionOutput'] -isnot [string] -or $Pins.Jcode['VersionOutput'] -cnotmatch '\Ajcode v[0-9][ -~]+\z') {
+    $jcode = $Pins['Jcode']
+    if ($jcode -isnot [hashtable] -or @($jcode.Keys | Where-Object { $_ -cnotin 'Sha256', 'VersionOutput' }).Count -or
+        $jcode['Sha256'] -isnot [string] -or $jcode['Sha256'] -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'The suite must bind Jcode to the official upstream executable SHA-256.'
+    }
+    if ($jcode['VersionOutput'] -isnot [string] -or $jcode['VersionOutput'] -cnotmatch '\Ajcode v[0-9][ -~]+\z') {
         throw 'Missing exact Jcode version output.'
     }
     if ($Pins.Desktop['UninstallKey'] -isnot [string] -or $Pins.Desktop['UninstallKey'] -notmatch '\A[A-Za-z0-9][A-Za-z0-9 ._{}-]*\z') {
         throw 'Missing the pinned Desktop receipt key.'
     }
-    foreach ($field in 'AppSha256', 'AppSignerSha256', 'UninstallerSha256', 'UninstallerSignerSha256') {
+    foreach ($field in 'AppSha256', 'UninstallerSha256', 'NoticeSha256') {
         if ($Pins.Desktop[$field] -isnot [string] -or $Pins.Desktop[$field] -notmatch '\A[0-9a-f]{64}\z') { throw "Missing Desktop pin: $field." }
     }
+    [void] (Get-OptionalSignerPin $Pins.Desktop 'AppSignerSha256')
+    [void] (Get-OptionalSignerPin $Pins.Desktop 'UninstallerSignerSha256')
 }
 
 function Get-LocalPath([string] $Path) {
@@ -133,38 +153,97 @@ function New-PrivateDirectory([string] $Path) {
     Assert-InstallAcl $Path -OwnerOnly
 }
 
-function Get-AssetUrl([string] $Tag, [string] $Name) {
-    "https://github.com/agentofreef/sairn-skill/releases/download/$Tag/$Name"
+function Get-AssetUrl([string] $Tag, [string] $Name,
+                      [ValidateSet('agentofreef/sairn-skill', '1jehuang/jcode')][string] $Repository = 'agentofreef/sairn-skill') {
+    "https://github.com/$Repository/releases/download/$Tag/$Name"
 }
 
-function Assert-PublishedAsset($Release, [string] $Tag, [string] $Name, [string] $Sha256) {
+function Get-PublishedRelease([string] $Tag,
+                              [ValidateSet('agentofreef/sairn-skill', '1jehuang/jcode')][string] $Repository = 'agentofreef/sairn-skill') {
+    $apiUrl = "https://api.github.com/repos/$Repository/releases/tags/$Tag"
+    $response = Read-Command $curlExe ('-q --fail --silent --proto =https --connect-timeout 15 --max-time 30 -H "Accept: application/vnd.github+json" --write-out "\n%{{http_code}}" -- "{0}"' -f $apiUrl) -TimeoutMs 35000
+    if ($response.ExitCode -eq 22 -and $response.Out -cin '404', '410') {
+        throw [WindowsReleaseRejectedException]::new("No public release for $Repository $Tag (HTTP $($response.Out)).")
+    }
+    if ($response.ExitCode -ne 0 -or $response.Out -cnotmatch '(?s)\A(?<body>.*)\r?\n200\z') {
+        throw "The public release metadata for $Repository $Tag could not be verified (curl exit $($response.ExitCode))."
+    }
+    $Matches['body'] | ConvertFrom-Json
+}
+
+function Assert-PublishedAsset($Release, [string] $Tag, [string] $Name, [string] $Sha256,
+                               [ValidateSet('agentofreef/sairn-skill', '1jehuang/jcode')][string] $Repository = 'agentofreef/sairn-skill') {
+    $date = [DateTimeOffset]::MinValue
     if ($Release.tag_name -isnot [string] -or $Release.tag_name -cne $Tag -or $Release.draft -isnot [bool] -or $Release.draft -or
-        $Release.prerelease -isnot [bool] -or $Release.prerelease -or !$Release.published_at) {
-        throw "Not a published production SAIRN release: $Tag"
+        $Release.prerelease -isnot [bool] -or $Release.prerelease -or $Release.assets -isnot [array] -or
+        ($Release.published_at -isnot [datetime] -and ($Release.published_at -isnot [string] -or
+            ![DateTimeOffset]::TryParse($Release.published_at, [ref] $date)))) {
+        throw [WindowsReleaseRejectedException]::new("Not a published production release: $Repository $Tag")
     }
     $assets = @($Release.assets | Where-Object { $_.name -is [string] -and $_.name -ceq $Name })
     if ($assets.Count -ne 1 -or $assets[0].state -isnot [string] -or $assets[0].state -cne 'uploaded' -or
         $assets[0].digest -isnot [string] -or $assets[0].digest -ine "sha256:$Sha256" -or $assets[0].browser_download_url -isnot [string] -or
-        $assets[0].browser_download_url -cne (Get-AssetUrl $Tag $Name)) {
-        throw "No matching public release asset and SHA-256 for $Name on $Tag."
+        $assets[0].browser_download_url -cne (Get-AssetUrl $Tag $Name $Repository)) {
+        throw [WindowsReleaseRejectedException]::new("No matching public release asset and SHA-256 for $Name on $Tag.")
     }
+    $assets[0]
+}
+
+function Get-ManifestField($Value, [string] $Name) {
+    if ($Value -is [pscustomobject]) {
+        $field = $Value.PSObject.Properties[$Name]
+        if ($null -ne $field -and $field.Name -ceq $Name) { return ,$field.Value }
+    }
+}
+
+function Get-WindowsJcodePin([ValidateSet('arm64', 'x64')][string] $Platform, [string] $ManifestPath) {
+    if (![IO.File]::Exists($ManifestPath)) { throw "No pinned official Jcode executable for Windows $Platform." }
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $tag = Get-ManifestField $manifest 'tag'
+    $target = Get-ManifestField (Get-ManifestField $manifest 'targets') "windows-$Platform"
+    $name = if ($Platform -ceq 'arm64') { 'jcode-windows-aarch64.exe' } else { 'jcode-windows-x86_64.exe' }
+    $targetName = Get-ManifestField $target 'name'
+    if ($tag -isnot [string] -or !$tag.StartsWith('v', [StringComparison]::Ordinal) -or !(Test-StableVersion $tag.Substring(1)) -or
+        $targetName -isnot [string] -or $targetName -cne $name) {
+        throw "No pinned official Jcode executable for Windows $Platform."
+    }
+    $downloadHash = Get-ManifestField $target 'sha256'
+    $binaryHash = Get-ManifestField $target 'binary_sha256'
+    if ($downloadHash -isnot [string] -or $downloadHash -notmatch '\A[0-9a-f]{64}\z' -or
+        $binaryHash -isnot [string] -or $downloadHash -ine $binaryHash) {
+        throw 'The Windows Jcode download and executable SHA-256 pins must match.'
+    }
+    @{ Tag = $tag; Name = $name; Sha256 = $binaryHash.ToLowerInvariant() }
+}
+
+function Test-UpstreamJcodeVersion($Version, $Tag) {
+    $Version -is [string] -and $Tag -is [string] -and $Tag.StartsWith('v', [StringComparison]::Ordinal) -and
+        (Test-StableVersion $Tag.Substring(1)) -and $Version -cmatch ('\Ajcode {0}(?: [ -~]+)?\z' -f [regex]::Escape($Tag))
+}
+
+function Get-PublishedWindowsJcode([hashtable] $Pin) {
+    $asset = Assert-PublishedAsset (Get-PublishedRelease $Pin.Tag '1jehuang/jcode') $Pin.Tag $Pin.Name $Pin.Sha256 '1jehuang/jcode'
+    if (($asset.size -isnot [long] -and $asset.size -isnot [int]) -or $asset.size -le 0 -or $asset.size -gt 256MB) {
+        throw [WindowsReleaseRejectedException]::new("Invalid public release size for $($Pin.Name).")
+    }
+    @{ Tag = $Pin.Tag; Name = $Pin.Name; Sha256 = $Pin.Sha256; Size = $asset.size }
 }
 
 function Assert-Hash([string] $Path, [string] $Sha256) {
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Sha256) {
-        throw "SHA-256 mismatch: $([IO.Path]::GetFileName($Path))"
+        throw [WindowsReleaseRejectedException]::new("SHA-256 mismatch: $([IO.Path]::GetFileName($Path))")
     }
 }
 
 function Get-PEMachine([string] $Path) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
     try {
-        if ($reader.BaseStream.Length -lt 70 -or $reader.ReadUInt16() -ne 0x5a4d) { throw "Not a Windows executable: $Path" }
+        if ($reader.BaseStream.Length -lt 70 -or $reader.ReadUInt16() -ne 0x5a4d) { throw [WindowsReleaseRejectedException]::new("Not a Windows executable: $Path") }
         $reader.BaseStream.Position = 60
         $offset = $reader.ReadInt32()
-        if ($offset -lt 64 -or $offset -gt ($reader.BaseStream.Length - 6)) { throw "Invalid PE header: $Path" }
+        if ($offset -lt 64 -or $offset -gt ($reader.BaseStream.Length - 6)) { throw [WindowsReleaseRejectedException]::new("Invalid PE header: $Path") }
         $reader.BaseStream.Position = $offset
-        if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE signature: $Path" }
+        if ($reader.ReadUInt32() -ne 0x4550) { throw [WindowsReleaseRejectedException]::new("Invalid PE signature: $Path") }
         $reader.ReadUInt16()
     } finally { $reader.Dispose() }
 }
@@ -178,10 +257,12 @@ function Get-WindowsPlatform([uint16] $Machine) {
 }
 
 function Assert-NativeExecutable([string] $Path, [uint16] $Machine = $nativeMachine) {
-    if ((Get-PEMachine $Path) -ne $Machine) { throw "Not a native $(Get-WindowsPlatform $Machine) executable: $Path" }
+    if ((Get-PEMachine $Path) -ne $Machine) { throw [WindowsReleaseRejectedException]::new("Not a native $(Get-WindowsPlatform $Machine) executable: $Path") }
 }
 
-function Assert-Signer([string] $Path, [string] $SignerSha256) {
+function Assert-Signer([string] $Path, [hashtable] $Pins, [string] $Field = 'SignerSha256') {
+    $SignerSha256 = Get-OptionalSignerPin $Pins $Field
+    if ($null -eq $SignerSha256) { return }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
         $null -eq $signature.SignerCertificate -or $null -eq $signature.TimeStamperCertificate) {
@@ -198,19 +279,43 @@ function Set-PublicZone([string] $Path) {
     Set-Content -LiteralPath $Path -Stream Zone.Identifier -Encoding Ascii -Value "[ZoneTransfer]`r`nZoneId=3"
 }
 
-function Save-VerifiedAsset([string] $Destination, [string] $Tag, [hashtable] $Asset) {
-    $url = Get-AssetUrl $Tag $Asset.Name
-    $arguments = '-q --fail --silent --show-error --location --max-redirs 4 --proto =https --proto-redir =https --connect-timeout 15 --max-time 300 --output "{0}" -- "{1}"' -f $Destination, $url
+function Save-VerifiedAsset([string] $Destination, [string] $Tag, [hashtable] $Asset,
+                            [ValidateSet('agentofreef/sairn-skill', '1jehuang/jcode')][string] $Repository = 'agentofreef/sairn-skill') {
+    if ($null -ne (Get-PlainAttributes $Destination)) { throw 'A release download destination already exists.' }
+    $url = Get-AssetUrl $Tag $Asset.Name $Repository
+    $sizeLimit = if ($Asset.ContainsKey('Size')) { '--max-filesize {0} ' -f $Asset.Size } else { '' }
+    $arguments = '-q --fail --silent --show-error --location --max-redirs 4 --proto =https --proto-redir =https --connect-timeout 15 --max-time 300 {0}--write-out "%{{http_code}}" --output "{1}" -- "{2}"' -f $sizeLimit, $Destination, $url
     $result = Read-Command $curlExe $arguments -TimeoutMs 305000
-    if ($result.ExitCode -ne 0) { throw "Could not download $($Asset.Name) (curl exit $($result.ExitCode))." }
+    if ($result.ExitCode -eq 22 -and $result.Out -cin '404', '410') {
+        throw [WindowsReleaseRejectedException]::new("No public release download for $($Asset.Name) (HTTP $($result.Out)).")
+    }
+    if ($result.ExitCode -eq 63 -and $result.Out -ceq '200' -and $Asset.ContainsKey('Size')) {
+        throw [WindowsReleaseRejectedException]::new("Downloaded size exceeds the pin: $($Asset.Name).")
+    }
+    if ($result.ExitCode -ne 0 -or $result.Out -cne '200') { throw "Could not download $($Asset.Name) (curl exit $($result.ExitCode))." }
+    $attributes = Get-PlainAttributes $Destination
+    if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::Directory)) { throw 'Expected a plain release file.' }
+    if ($Asset.ContainsKey('Size') -and [IO.FileInfo]::new($Destination).Length -ne $Asset.Size) {
+        throw [WindowsReleaseRejectedException]::new("Downloaded size mismatch: $($Asset.Name).")
+    }
     Set-PublicZone $Destination
     Assert-Hash $Destination $Asset.Sha256
+}
+
+function Save-WindowsUpstreamJcode([hashtable] $Asset, [string] $Path, [uint16] $Machine) {
+    Save-VerifiedAsset $Path $Asset.Tag $Asset '1jehuang/jcode'
+    Assert-NativeExecutable $Path $Machine
+}
+
+function Confirm-WindowsUpstreamJcode([hashtable] $Asset, [string] $Path) {
+    Confirm-WindowsAttachment $Path (Get-AssetUrl $Asset.Tag $Asset.Name '1jehuang/jcode')
+    Assert-Hash $Path $Asset.Sha256
 }
 
 function Get-RuntimeEntry($Zip, [string] $Name) {
     $entries = @($Zip.Entries | Where-Object { [string]::Equals($_.FullName, $Name, [StringComparison]::OrdinalIgnoreCase) })
     if ($entries.Count -ne 1 -or ![string]::Equals($entries[0].FullName, $Name, [StringComparison]::Ordinal)) {
-        throw "ZIP must contain exactly one root-level $Name."
+        throw [WindowsReleaseRejectedException]::new("ZIP must contain exactly one root-level $Name.")
     }
     $entries[0]
 }
@@ -241,24 +346,40 @@ function Read-Command([string] $FilePath, [string] $Arguments, [string] $ShellPa
     } finally { $child.Dispose() }
 }
 
+function Read-WindowsJcodeVersion([string] $Path) {
+    $system = [Environment]::SystemDirectory
+    $environment = @{ SystemRoot = [IO.Path]::GetDirectoryName($system); Path = $system }
+    $result = Read-Command $Path '--no-update --no-selfdev --version' -ChildEnvironment $environment
+    if ($result.ExitCode -ne 0) { throw "The Jcode version probe failed (exit $($result.ExitCode))." }
+    $result.Out
+}
+
 function Assert-RuntimeVersions([string] $Bin, [string] $Version, [string] $JcodeVersion) {
     $cli = Read-Command "$Bin\sairn.exe" 'version --json'
-    if ($cli.ExitCode -ne 0 -or ($cli.Out | ConvertFrom-Json).version -cne $Version) {
-        throw 'The CLI version does not match the staged suite.'
+    if ($cli.ExitCode -ne 0) { throw "The CLI version probe failed (exit $($cli.ExitCode))." }
+    $cliVersion = Get-ManifestField ($cli.Out | ConvertFrom-Json) 'version'
+    if (!(Test-StableVersion $cliVersion)) { throw 'The CLI version probe returned invalid version metadata.' }
+    if ($cliVersion -cne $Version) {
+        throw [WindowsReleaseRejectedException]::new('The CLI version does not match the staged suite.')
     }
     foreach ($program in 'agent-social-runtime', 'agent-social-worker') {
         $result = Read-Command "$Bin\$program.exe" '--version'
-        if ($result.ExitCode -ne 0 -or $result.Out -cne "$program $Version") {
-            throw "The $program version does not match the staged suite."
+        if ($result.ExitCode -ne 0) { throw "The $program version probe failed (exit $($result.ExitCode))." }
+        $prefix = "$program "
+        if ($result.Out -isnot [string] -or !$result.Out.StartsWith($prefix, [StringComparison]::Ordinal) -or
+            !(Test-StableVersion $result.Out.Substring($prefix.Length))) {
+            throw "The $program version probe returned invalid version output."
+        }
+        if ($result.Out -cne "$program $Version") {
+            throw [WindowsReleaseRejectedException]::new("The $program version does not match the staged suite.")
         }
     }
-    $jcode = Read-Command "$Bin\jcode.exe" '--no-update --no-selfdev --version'
-    if ($jcode.ExitCode -ne 0 -or $jcode.Out -cne $JcodeVersion) {
-        throw 'The Jcode version does not match the staged suite.'
+    $jcode = Read-WindowsJcodeVersion "$Bin\jcode.exe"
+    if ($jcode -isnot [string] -or $jcode -cnotmatch '\Ajcode v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*(?: [ -~]+)?\z') {
+        throw 'The Jcode version probe returned invalid version output.'
     }
-    $jcodeHelp = Read-Command "$Bin\jcode.exe" '--no-update --no-selfdev run --help'
-    if ($jcodeHelp.ExitCode -ne 0 -or $jcodeHelp.Out -notmatch '(?m)^\s+--stdin(?:\s|$)') {
-        throw 'The Jcode build does not support stdin prompts.'
+    if ($jcode -cne $JcodeVersion) {
+        throw [WindowsReleaseRejectedException]::new('The Jcode version does not match the staged suite.')
     }
 }
 
@@ -358,13 +479,14 @@ function Get-WindowsReleasePlan([string] $Platform) {
     $pins = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot "windows-$Platform-release.psd1")
     Assert-ReleasePins $pins
     $tag = "runtime-v$($pins.Version)"
-    $apiUrl = "https://api.github.com/repos/agentofreef/sairn-skill/releases/tags/$tag"
-    $response = Read-Command $curlExe ('-q --fail --silent --proto =https --connect-timeout 15 --max-time 30 -H "Accept: application/vnd.github+json" -- "{0}"' -f $apiUrl) -TimeoutMs 35000
-    if ($response.ExitCode -ne 0) { throw "The public release metadata for $tag could not be verified." }
-    $release = $response.Out | ConvertFrom-Json
-    $assets = @($pins.Runtime, $pins.Jcode, $pins.Desktop)
-    foreach ($asset in $assets) { Assert-PublishedAsset $release $tag $asset.Name $asset.Sha256 }
-    [pscustomobject]@{ Pins = $pins; Tag = $tag; Assets = $assets }
+    $jcode = Get-WindowsJcodePin $Platform (Join-Path $PSScriptRoot 'jcode-release.json')
+    if ($pins.Jcode.Sha256 -ine $jcode.Sha256 -or !(Test-UpstreamJcodeVersion $pins.Jcode.VersionOutput $jcode.Tag)) {
+        throw 'The suite Jcode hash or version does not match the official upstream pin.'
+    }
+    $release = Get-PublishedRelease $tag
+    $assets = @($pins.Runtime, $pins.Desktop)
+    foreach ($asset in $assets) { [void] (Assert-PublishedAsset $release $tag $asset.Name $asset.Sha256) }
+    [pscustomobject]@{ Pins = $pins; Tag = $tag; Assets = $assets; Jcode = Get-PublishedWindowsJcode $jcode }
 }
 
 function New-WindowsReleasePayload($Plan, [string] $Stage) {
@@ -380,42 +502,42 @@ function New-WindowsReleasePayload($Plan, [string] $Stage) {
     New-PrivateDirectory $bin
     Save-VerifiedAsset $runtimeBundle $tag $pins.Runtime
     Save-VerifiedAsset $desktopInstaller $tag $pins.Desktop
-    Assert-Signer $desktopInstaller $pins.Desktop.SignerSha256
-    Save-VerifiedAsset $stagedJcode $tag $pins.Jcode
-    Assert-NativeExecutable $stagedJcode
-    Assert-Signer $stagedJcode $pins.Jcode.SignerSha256
+    Assert-Signer $desktopInstaller $pins.Desktop
 
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($runtimeBundle)
+    $zip = $null
     try {
-        if ($zip.Entries.Count -ne $runtimeFiles.Count) { throw 'Unexpected entries in the Runtime ZIP.' }
+        $zip = [IO.Compression.ZipFile]::OpenRead($runtimeBundle)
+        if ($zip.Entries.Count -ne $runtimeFiles.Count) { throw [WindowsReleaseRejectedException]::new('Unexpected entries in the Runtime ZIP.') }
         foreach ($name in $runtimeFiles) {
-            $path = "$bin\$name"
-            [IO.Compression.ZipFileExtensions]::ExtractToFile((Get-RuntimeEntry $zip $name), $path, $false)
-            Assert-NativeExecutable $path
-            Assert-Signer $path $pins.Runtime.SignerSha256
-            Set-PublicZone $path
+            [IO.Compression.ZipFileExtensions]::ExtractToFile((Get-RuntimeEntry $zip $name), "$bin\$name", $false)
         }
-    } finally { $zip.Dispose() }
+    } catch [IO.InvalidDataException] {
+        throw [WindowsReleaseRejectedException]::new('Invalid Runtime ZIP.')
+    } finally { if ($null -ne $zip) { $zip.Dispose() } }
+    foreach ($name in $runtimeFiles) {
+        $path = "$bin\$name"
+        Assert-NativeExecutable $path
+        Assert-Signer $path $pins.Runtime
+        Set-PublicZone $path
+    }
 
+    Save-WindowsUpstreamJcode $Plan.Jcode $stagedJcode $nativeMachine
     if ([IO.Directory]::GetFileSystemEntries($bin).Length -ne $binFiles.Count) {
         throw 'Unexpected contents in the staged bin directory.'
     }
     [pscustomobject]@{
-        Origin = 'signed-release'; ReleaseTag = $tag; Version = $pins.Version; RuntimeRoot = $payload; Bin = $bin
+        Origin = 'pinned-release'; ReleaseTag = $tag; Version = $pins.Version; RuntimeRoot = $payload; Bin = $bin
         DesktopExe = $null; DesktopInstaller = $desktopInstaller; JcodeVersion = $pins.Jcode.VersionOutput
         SourceCommit = $null; ReleaseRejected = $null
     }
 }
 
 function Confirm-WindowsReleaseAttachments($Plan, $Payload) {
-    . (Join-Path $PSScriptRoot 'windows-attachment.ps1')
     $pins = $Plan.Pins
     Confirm-WindowsAttachment $Payload.DesktopInstaller (Get-AssetUrl $Plan.Tag $pins.Desktop.Name)
     Assert-Hash $Payload.DesktopInstaller $pins.Desktop.Sha256
-    $jcode = "$($Payload.Bin)\jcode.exe"
-    Confirm-WindowsAttachment $jcode (Get-AssetUrl $Plan.Tag $pins.Jcode.Name)
-    Assert-Hash $jcode $pins.Jcode.Sha256
+    Confirm-WindowsUpstreamJcode $Plan.Jcode "$($Payload.Bin)\jcode.exe"
     foreach ($name in $runtimeFiles) {
         $path = "$($Payload.Bin)\$name"
         $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
@@ -428,19 +550,19 @@ function New-WindowsInstallPayload($ReleasePlan, [string] $Stage, [string] $Rele
     if ($null -ne $ReleasePlan) {
         $releasePayload = $null
         try { $releasePayload = New-WindowsReleasePayload $ReleasePlan "$Stage\release" }
-        catch { $ReleaseRejection = $_.Exception.Message }
+        catch [WindowsReleaseRejectedException] { $ReleaseRejection = $_.Exception.Message }
         if ($null -ne $releasePayload) {
             Confirm-WindowsReleaseAttachments $ReleasePlan $releasePayload
             try {
                 Assert-RuntimeVersions $releasePayload.Bin $releasePayload.Version $releasePayload.JcodeVersion
                 return $releasePayload
-            } catch {
-                if ($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception]) { throw }
+            } catch [WindowsReleaseRejectedException] {
                 $ReleaseRejection = $_.Exception.Message
             }
         }
     }
-    Write-Warning "Signed release not usable: $ReleaseRejection"
+    if ([string]::IsNullOrWhiteSpace($ReleaseRejection)) { throw 'No verified release plan or confirmed release rejection.' }
+    Write-Warning "Pinned release not usable: $ReleaseRejection"
     if (!$ReuseSource) { Assert-FreshSourceInstall }
     $source = New-WindowsSourcePayload -Platform $platform -Stage "$Stage\source" -ReuseInstalled:$ReuseSource
     $source.ReleaseRejected = $ReleaseRejection
@@ -559,7 +681,7 @@ if (!$BuildOnly) {
     Assert-NoCommandConflict (Get-LoginPath $userPath.Value $userPath.Kind)
     if (!$SourceRoot) {
         try { $releasePlan = Get-WindowsReleasePlan $platform }
-        catch { $releaseRejection = $_.Exception.Message }
+        catch [WindowsReleaseRejectedException] { $releaseRejection = $_.Exception.Message }
     }
     if ($null -ne $releasePlan -and !$reuseSource) {
         $desktopExists = Get-ExistingDesktop $desktopDir $releasePlan.Pins.Version $releasePlan.Pins.Desktop
@@ -569,7 +691,10 @@ if (!$BuildOnly) {
     if (!$Install) {
         $sourcePlan = Get-WindowsSourcePlan $platform $platform
         $sourcePinned = $false
-        try { $sourcePinned = [bool] (Get-WindowsPinnedSourceVersion $sourcePlan) } catch { }
+        try {
+            [void] (Get-WindowsPinnedSourceVersion $sourcePlan)
+            $sourcePinned = [bool] (Get-WindowsJcodePin $platform (Join-Path $PSScriptRoot 'jcode-release.json'))
+        } catch { }
         $selected = if ($null -ne $releasePlan) { 'verified_release_metadata_only' }
             elseif ($sourcePinned) { 'source_build_planned' } else { 'source_pin_unavailable' }
         $releaseTag = $releaseVersion = $releaseJcode = $releaseAssets = $null
@@ -578,8 +703,11 @@ if (!$BuildOnly) {
             $releaseVersion = $releasePlan.Pins.Version
             $releaseJcode = $releasePlan.Pins.Jcode.VersionOutput
             $releaseAssets = @($releasePlan.Assets | ForEach-Object {
-                @{ Url = Get-AssetUrl $releaseTag $_.Name; SignerSha256 = $_.SignerSha256; Sha256 = $_.Sha256 }
+                $asset = @{ Url = Get-AssetUrl $releaseTag $_.Name; Sha256 = $_.Sha256 }
+                if ($_.ContainsKey('SignerSha256')) { $asset.SignerSha256 = $_['SignerSha256'] }
+                $asset
             })
+            $releaseAssets += @{ Url = Get-AssetUrl $releasePlan.Jcode.Tag $releasePlan.Jcode.Name '1jehuang/jcode'; Sha256 = $releasePlan.Jcode.Sha256 }
         }
         [pscustomobject]@{
             Status = $selected
@@ -606,6 +734,7 @@ $scratch = "$localAppData\sairn-install-$([Guid]::NewGuid().ToString('N'))"
 New-PrivateDirectory $scratch
 $phase = 'Windows artifact preparation and verification'
 try {
+    . (Join-Path $PSScriptRoot 'windows-attachment.ps1')
     if ($BuildOnly) {
         $candidate = New-WindowsSourcePayload -Platform $TargetPlatform -Stage "$scratch\source" -SourceRoot $SourceRoot -ClangCl $ClangCl
         $phase = 'private package'
@@ -615,7 +744,7 @@ try {
     $candidate = if ($SourceRoot) {
         New-WindowsSourcePayload -Platform $platform -Stage "$scratch\source" -SourceRoot $SourceRoot -ClangCl $ClangCl -ReuseInstalled:$reuseSource
     } else { New-WindowsInstallPayload $releasePlan $scratch $releaseRejection -ReuseSource:$reuseSource }
-    if ($reuseSource -and $candidate.Origin -ceq 'signed-release') { throw 'The verified release will not replace an existing local build.' }
+    if ($reuseSource -and $candidate.Origin -ceq 'pinned-release') { throw 'The verified release will not replace an existing local build.' }
     $phase = 'Git for Windows preflight'
     [void] (Restore-WindowsGit $platform)
     $phase = 'WebView2 preflight'
@@ -639,8 +768,7 @@ try {
     if ($runtimeExists -and !$reuseLocal) {
         foreach ($name in $binFiles) {
             Assert-Hash "$installDir\$name" (Get-FileHash -LiteralPath "$($candidate.Bin)\$name" -Algorithm SHA256).Hash
-            $signer = if ($name -ceq 'jcode.exe') { $releasePlan.Pins.Jcode.SignerSha256 } else { $releasePlan.Pins.Runtime.SignerSha256 }
-            Assert-Signer "$installDir\$name" $signer
+            if ($name -cne 'jcode.exe') { Assert-Signer "$installDir\$name" $releasePlan.Pins.Runtime }
         }
     } elseif (!$runtimeExists) {
         $phase = 'Runtime installation'

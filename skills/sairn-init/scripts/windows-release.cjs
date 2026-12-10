@@ -1,8 +1,11 @@
 'use strict';
 
+const { readFileSync } = require('node:fs');
 const { join, win32 } = require('node:path');
 
 const repository = 'agentofreef/sairn-skill';
+const jcodeRepository = '1jehuang/jcode';
+const jcodeNames = { arm64: 'jcode-windows-aarch64.exe', x64: 'jcode-windows-x86_64.exe' };
 const runtimeFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe'];
 const binFiles = [...runtimeFiles, 'jcode.exe'];
 const stableVersion = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
@@ -23,7 +26,7 @@ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
 foreach ($directory in $env:SAIRN_RELEASE_STAGE, $env:SAIRN_RELEASE_PAYLOAD, $env:SAIRN_RELEASE_BIN) {
     try {
         [void] [IO.File]::GetAttributes($directory)
-        throw 'A signed release staging path already exists.'
+        throw 'A release staging path already exists.'
     } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
     [void] [IO.Directory]::CreateDirectory($directory, $acl)
 }`;
@@ -47,12 +50,12 @@ const verifySigner = plainFile + String.raw`
 $signature = Get-AuthenticodeSignature -LiteralPath $env:SAIRN_RELEASE_FILE
 if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
     $null -eq $signature.SignerCertificate -or $null -eq $signature.TimeStamperCertificate) {
-    throw 'A valid timestamped embedded Authenticode signature is required.'
+    'invalid'; return
 }
 $hash = [Security.Cryptography.SHA256]::Create()
 try {
     $actual = [BitConverter]::ToString($hash.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '')
-    if ($actual -ine $env:SAIRN_RELEASE_SIGNER) { throw 'Unexpected signing certificate.' }
+    if ($actual -ine $env:SAIRN_RELEASE_SIGNER) { 'mismatch' } else { 'valid' }
 } finally { $hash.Dispose() }
 `;
 
@@ -118,13 +121,15 @@ namespace SairnSetup {
 const extractRuntime = plainFile + String.raw`
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $names = @('agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe')
-$zip = [IO.Compression.ZipFile]::OpenRead($env:SAIRN_RELEASE_FILE)
+try { $zip = [IO.Compression.ZipFile]::OpenRead($env:SAIRN_RELEASE_FILE) }
+catch [IO.InvalidDataException] { 'Invalid Runtime ZIP.'; return }
 try {
-    if ($zip.Entries.Count -ne $names.Count) { throw 'Unexpected entries in the Runtime ZIP.' }
-    $entries = foreach ($name in $names) {
+    if ($zip.Entries.Count -ne $names.Count) { 'Unexpected entries in the Runtime ZIP.'; return }
+    $entries = @()
+    foreach ($name in $names) {
         $matchingEntries = @($zip.Entries | Where-Object { [string]::Equals($_.FullName, $name, [StringComparison]::Ordinal) })
-        if ($matchingEntries.Count -ne 1) { throw "ZIP must contain exactly one root-level $name." }
-        $matchingEntries[0]
+        if ($matchingEntries.Count -ne 1) { "ZIP must contain exactly one root-level $name."; return }
+        $entries += $matchingEntries[0]
     }
     foreach ($entry in $entries) {
         $destination = [IO.Path]::Combine($env:SAIRN_RELEASE_BIN, $entry.FullName)
@@ -176,7 +181,7 @@ foreach ($hive in 'LocalMachine', 'CurrentUser') {
 if ($found) { 'present' } else { 'absent' }
 `;
 
-const installNsis = plainFile + requireZone + verifyDesktopDir + String.raw`
+const installNsis = 'try {' + plainFile + requireZone + verifyDesktopDir + String.raw`
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($identity.User.Value -cne $env:SAIRN_RELEASE_USER -or !$session -or
@@ -185,8 +190,14 @@ if ($identity.User.Value -cne $env:SAIRN_RELEASE_USER -or !$session -or
     throw 'Desktop requires the installing user in their interactive Windows session without elevation.'
 }
 $installer = $env:SAIRN_RELEASE_FILE
-$setup = Start-Process -FilePath $installer -WorkingDirectory ([IO.Path]::GetDirectoryName($installer)) -ArgumentList ('/S /D=' + $desktop) -Wait -PassThru
-if ($setup.ExitCode -ne 0) { throw "Desktop installer exited $($setup.ExitCode)." }
+$workingDirectory = [IO.Path]::GetDirectoryName($installer)
+$flags = if ($env:SAIRN_RELEASE_UPDATE -eq '1') { '/S /NS /D=' } else { '/S /D=' }
+} catch {
+    ConvertTo-Json -Compress -InputObject @{notStarted=$_.Exception.Message}
+    return
+}
+$setup = Start-Process -FilePath $installer -WorkingDirectory $workingDirectory -ArgumentList ($flags + $desktop) -Wait -PassThru
+[string]$setup.ExitCode
 `;
 
 function ps(ctx, command, env, options) {
@@ -194,11 +205,21 @@ function ps(ctx, command, env, options) {
 }
 
 function digest(value, label) {
-  if (typeof value !== 'string' || !sha256.test(value)) throw new Error(`Missing ${label} pin.`);
+  if (typeof value !== 'string' || !sha256.test(value)) throw new Error(`Missing or invalid ${label} pin.`);
   return value.toLowerCase();
 }
 
-function pinnedAsset(value, component, extension, tag) {
+function signerPin(pins, field, component) {
+  const keys = Object.keys(pins).filter(key => key.toLowerCase() === field.toLowerCase());
+  if (keys.length > 1) throw new Error(`Ambiguous ${component}.${field} pin.`);
+  if (keys.length === 1) return digest(pins[keys[0]], `${component}.${field}`);
+}
+
+function rejected(message) {
+  return Object.assign(new Error(message), { candidateRejected: true });
+}
+
+function pinnedAsset(value, component, extension, tag, signerField = 'SignerSha256') {
   const name = value?.Name;
   if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || !name.endsWith(extension) ||
       /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\./i.test(name)) {
@@ -207,7 +228,7 @@ function pinnedAsset(value, component, extension, tag) {
   return Object.freeze({
     name, url: `https://github.com/${repository}/releases/download/${tag}/${name}`,
     sha256: digest(value.Sha256, `${component}.Sha256`),
-    signerSha256: digest(value.SignerSha256, `${component}.SignerSha256`),
+    signerSha256: signerPin(value, signerField, component),
   });
 }
 
@@ -216,13 +237,17 @@ function desktopReceiptPins(pins) {
   if (typeof key !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._{}-]*$/.test(key)) {
     throw new Error('Missing the pinned Desktop receipt key.');
   }
-  return {
+  const receipt = {
     UninstallKey: key,
     AppSha256: digest(pins.AppSha256, 'Desktop.AppSha256'),
-    AppSignerSha256: digest(pins.AppSignerSha256, 'Desktop.AppSignerSha256'),
     UninstallerSha256: digest(pins.UninstallerSha256, 'Desktop.UninstallerSha256'),
-    UninstallerSignerSha256: digest(pins.UninstallerSignerSha256, 'Desktop.UninstallerSignerSha256'),
+    NoticeSha256: digest(pins.NoticeSha256, 'Desktop.NoticeSha256'),
   };
+  for (const field of ['AppSignerSha256', 'UninstallerSignerSha256']) {
+    const signer = signerPin(pins, field, 'Desktop');
+    if (signer !== undefined) receipt[field] = signer;
+  }
+  return receipt;
 }
 
 function requirePath(ctx, file, options) {
@@ -237,57 +262,114 @@ function curl(ctx, args, timeout) {
   });
 }
 
+function readJcodeManifest(file = join(__dirname, 'jcode-release.json')) {
+  try { return JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+function upstreamJcodePin(arch, manifest) {
+  const name = jcodeNames[arch];
+  const tag = manifest?.tag;
+  const target = manifest?.targets?.[`windows-${arch}`];
+  if (!Object.hasOwn(jcodeNames, arch) || target?.name !== name ||
+      typeof tag !== 'string' || !tag.startsWith('v') || !stableVersion.test(tag.slice(1))) {
+    throw new Error(`No pinned official Jcode executable for Windows ${arch}.`);
+  }
+  const downloadHash = digest(target.sha256, 'Jcode download SHA-256');
+  const binarySha256 = digest(target.binary_sha256, 'Jcode executable SHA-256');
+  if (downloadHash !== binarySha256) throw new Error('The Windows Jcode download and executable digests must match.');
+  return { tag, name, url: `https://github.com/${jcodeRepository}/releases/download/${tag}/${name}`, sha256: downloadHash, binarySha256 };
+}
+
+function upstreamJcodeVersion(value, tag) {
+  const prefix = `jcode ${tag}`;
+  return typeof value === 'string' && typeof tag === 'string' && tag.startsWith('v') && stableVersion.test(tag.slice(1)) &&
+    (value === prefix || (value.startsWith(`${prefix} `) && /^[ -~]+$/.test(value.slice(prefix.length + 1))));
+}
+
+function publishedRelease(ctx, repo, tag) {
+  const result = curl(ctx, ['--max-time', '30', '--header', 'Accept: application/vnd.github+json', '--',
+    `https://api.github.com/repos/${repo}/releases/tags/${tag}`], 35_000);
+  if (result.status !== 0) throw rejected(`The public release metadata for ${repo} ${tag} could not be verified.`);
+  let release;
+  try { release = JSON.parse(result.stdout); }
+  catch { throw rejected(`The public release metadata for ${repo} ${tag} is not JSON.`); }
+  if (release?.tag_name !== tag || release.draft !== false || release.prerelease !== false ||
+      typeof release.published_at !== 'string' || !Number.isFinite(Date.parse(release.published_at)) || !Array.isArray(release.assets)) {
+    throw rejected(`Not a published production release: ${repo} ${tag}.`);
+  }
+  return release;
+}
+
+function publishedAsset(release, asset) {
+  const matches = release.assets.filter(entry => entry?.name === asset.name);
+  if (matches.length !== 1 || matches[0].state !== 'uploaded' || matches[0].browser_download_url !== asset.url ||
+      typeof matches[0].digest !== 'string' || matches[0].digest.toLowerCase() !== `sha256:${asset.sha256}`) {
+    throw rejected(`No matching public release asset and SHA-256 for ${asset.name} on ${release.tag_name}.`);
+  }
+  return matches[0];
+}
+
+function publishedJcode(ctx, pin) {
+  const { size } = publishedAsset(publishedRelease(ctx, jcodeRepository, pin.tag), pin);
+  if (!Number.isSafeInteger(size) || size <= 0 || size > 256 * 1024 * 1024) {
+    throw rejected(`Invalid public release size for ${pin.name}.`);
+  }
+  return Object.freeze({ ...pin, size });
+}
+
 function releasePlan(ctx) {
   if (ctx.arch !== 'arm64' && ctx.arch !== 'x64') throw new Error('Windows release requires native ARM64 or x64.');
   const manifest = join(__dirname, `windows-${ctx.arch}-release.psd1`);
   const pins = JSON.parse(ps(ctx, readPins, { SAIRN_RELEASE_MANIFEST: manifest }));
   if (pins?.Status === 'unavailable') {
-    throw new Error(typeof pins.Reason === 'string' && pins.Reason.trim() ? pins.Reason : 'No approved Windows release is available.');
+    throw rejected(typeof pins.Reason === 'string' && pins.Reason.trim() ? pins.Reason : 'No approved Windows release is available.');
   }
   const version = pins?.Version;
   if (pins?.Status !== 'ready' || typeof version !== 'string' || !stableVersion.test(version)) {
-    throw new Error('The Windows release contract does not pin a stable version.');
+    throw rejected('The Windows release contract does not pin a stable version.');
   }
-  const releaseTag = `runtime-v${version}`;
-  const runtime = pinnedAsset(pins.Runtime, 'Runtime', '.zip', releaseTag);
-  const jcode = pinnedAsset(pins.Jcode, 'Jcode', '.exe', releaseTag);
-  const desktop = pinnedAsset(pins.Desktop, 'Desktop', '.exe', releaseTag);
-  if (jcode.name.toLowerCase() === desktop.name.toLowerCase()) throw new Error('Jcode and Desktop must be separate release assets.');
-  const jcodeVersion = pins.Jcode.VersionOutput;
-  if (typeof jcodeVersion !== 'string' || !/^jcode v[0-9][ -~]+$/.test(jcodeVersion)) {
-    throw new Error('Missing exact Jcode version output.');
-  }
-  const desktopPins = Object.freeze(desktopReceiptPins(pins.Desktop));
-  const assets = Object.freeze([runtime, jcode, desktop]);
+  try { return taggedRelease(ctx, pins, version); }
+  catch (error) { throw Object.assign(error, { releaseVersion: version }); }
+}
 
-  const result = curl(ctx, ['--max-time', '30', '--header', 'Accept: application/vnd.github+json', '--',
-    `https://api.github.com/repos/${repository}/releases/tags/${releaseTag}`], 35_000);
-  if (result.status !== 0) throw new Error(`The public release metadata for ${releaseTag} could not be verified.`);
-  const release = JSON.parse(result.stdout);
-  if (release?.tag_name !== releaseTag || release.draft !== false || release.prerelease !== false ||
-      typeof release.published_at !== 'string' || !Number.isFinite(Date.parse(release.published_at)) || !Array.isArray(release.assets)) {
-    throw new Error(`Not a published production SAIRN release: ${releaseTag}.`);
-  }
-  for (const asset of assets) {
-    const matches = release.assets.filter(entry => entry?.name === asset.name);
-    if (matches.length !== 1 || matches[0].state !== 'uploaded' || matches[0].browser_download_url !== asset.url ||
-        typeof matches[0].digest !== 'string' || matches[0].digest.toLowerCase() !== `sha256:${asset.sha256}`) {
-      throw new Error(`No matching public release asset and SHA-256 for ${asset.name} on ${releaseTag}.`);
+function taggedRelease(ctx, pins, version) {
+  const releaseTag = `runtime-v${version}`;
+  let runtime, jcode, desktop, desktopPins;
+  try {
+    runtime = pinnedAsset(pins.Runtime, 'Runtime', '.zip', releaseTag);
+    jcode = upstreamJcodePin(ctx.arch, ctx.plan?.jcode);
+    if (!pins.Jcode || Object.keys(pins.Jcode).some(key => !['Sha256', 'VersionOutput'].includes(key)) ||
+        digest(pins.Jcode.Sha256, 'Jcode.Sha256') !== jcode.binarySha256) {
+      throw new Error('The suite must bind Jcode to the official upstream executable SHA-256.');
     }
+    desktop = pinnedAsset(pins.Desktop, 'Desktop', '.exe', releaseTag);
+    desktopPins = Object.freeze(desktopReceiptPins(pins.Desktop));
+  } catch (error) { throw rejected(error.message); }
+  const jcodeVersion = pins.Jcode.VersionOutput;
+  if (!upstreamJcodeVersion(jcodeVersion, jcode.tag)) {
+    throw rejected('Missing exact upstream Jcode version output.');
   }
-  const plan = Object.freeze({ arch: ctx.arch, version, tag: releaseTag, jcodeVersion, assets, desktopPins });
+  const release = publishedRelease(ctx, repository, releaseTag);
+  const assets = Object.freeze([runtime, desktop]);
+  for (const asset of assets) publishedAsset(release, asset);
+  const plan = Object.freeze({ arch: ctx.arch, version, tag: releaseTag, jcodeVersion, jcode: publishedJcode(ctx, jcode), assets, desktopPins });
   releasePlans.add(plan);
   return plan;
 }
 
 function assertHash(ctx, file, expected) {
   requirePath(ctx, file);
-  if (ctx.hash(file) !== expected) throw new Error(`SHA-256 mismatch: ${win32.basename(file)}.`);
+  if (ctx.hash(file) !== expected) throw rejected(`SHA-256 mismatch: ${win32.basename(file)}.`);
 }
 
 function assertSigner(ctx, file, signer) {
+  if (signer === undefined) return;
   requirePath(ctx, file);
-  ps(ctx, verifySigner, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_SIGNER: signer });
+  const result = ps(ctx, verifySigner, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_SIGNER: signer });
+  if (result === 'invalid') throw rejected('A valid timestamped embedded Authenticode signature is required.');
+  if (result === 'mismatch') throw rejected('Unexpected signing certificate.');
+  if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
 
 function checkAttachment(ctx, command, file, url, expectedHash) {
@@ -304,9 +386,15 @@ function checkAttachment(ctx, command, file, url, expectedHash) {
 
 function download(ctx, asset, destination, seconds = 300) {
   if (ctx.checkPath(destination, { missing: true })) throw new Error('A release download destination already exists.');
+  const sizeLimit = asset.size === undefined ? [] : ['--max-filesize', String(asset.size), '--write-out', '%{size_download}'];
   const result = curl(ctx, ['--location', '--max-redirs', '4', '--proto-redir', '=https', '--max-time', String(seconds),
-    '--output', destination, '--', asset.url], (seconds + 5) * 1000);
-  if (result.status !== 0) throw new Error(`Could not download ${asset.name} (curl exit ${result.status}).`);
+    ...sizeLimit, '--output', destination, '--', asset.url], (seconds + 5) * 1000);
+  if (result.status !== 0) {
+    const message = `Could not download ${asset.name} (curl exit ${result.status}).`;
+    if ([5, 6, 7, 18, 22, 28, 52, 55, 56, 63].includes(result.status)) throw rejected(message);
+    throw new Error(message);
+  }
+  if (asset.size !== undefined && result.stdout !== String(asset.size)) throw rejected(`Downloaded size mismatch: ${asset.name}.`);
   checkAttachment(ctx, markZone, destination, asset.url);
   assertHash(ctx, destination, asset.sha256);
 }
@@ -314,6 +402,17 @@ function download(ctx, asset, destination, seconds = 300) {
 function confirmDownloadedFile(ctx, file, url, expected = ctx.hash(file)) {
   if (!/\.(?:tar\.xz|zip)$/i.test(file)) checkAttachment(ctx, markZone, file, url, expected);
   checkAttachment(ctx, confirmAttachment, file, url, expected);
+}
+
+function stageJcode(ctx, asset, file) {
+  download(ctx, asset, file);
+  ctx.assertNative(file, ctx.arch);
+  checkAttachment(ctx, confirmAttachment, file, asset.url, asset.binarySha256);
+}
+
+function stageSourceJcode(ctx, file) {
+  const pin = upstreamJcodePin(ctx.arch, ctx.plan?.jcode);
+  stageJcode(ctx, publishedJcode(ctx, pin), file);
 }
 
 function stageRelease(ctx, plan) {
@@ -325,28 +424,24 @@ function stageRelease(ctx, plan) {
   const root = win32.join(ctx.stage, 'release');
   const payload = win32.join(root, 'SAIRN');
   const bin = win32.join(payload, 'bin');
-  if (ctx.checkPath(root, { missing: true })) throw new Error('A signed release staging directory already exists.');
+  if (ctx.checkPath(root, { missing: true })) throw new Error('A release staging directory already exists.');
   ps(ctx, createStage, {
     SAIRN_RELEASE_STAGE: root, SAIRN_RELEASE_PAYLOAD: payload, SAIRN_RELEASE_BIN: bin, SAIRN_RELEASE_USER: ctx.windows.userSid,
   });
   for (const directory of [root, payload, bin]) requirePath(ctx, directory, { ownerOnly: true });
 
-  const [runtime, jcode, desktop] = plan.assets;
+  const [runtime, desktop] = plan.assets;
   const archive = win32.join(root, runtime.name);
   const desktopInstaller = win32.join(root, desktop.name);
   const stagedJcode = win32.join(bin, 'jcode.exe');
   download(ctx, runtime, archive);
   download(ctx, desktop, desktopInstaller);
   assertSigner(ctx, desktopInstaller, desktop.signerSha256);
-  download(ctx, jcode, stagedJcode);
-  ctx.assertNative(stagedJcode, ctx.arch);
-  assertSigner(ctx, stagedJcode, jcode.signerSha256);
-
   assertHash(ctx, archive, runtime.sha256);
-  ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
+  const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
+  if (zipError) throw rejected(zipError);
   const attachments = [
     [desktopInstaller, desktop.url, desktop.sha256],
-    [stagedJcode, jcode.url, jcode.sha256],
   ];
   for (const name of runtimeFiles) {
     const file = win32.join(bin, name);
@@ -357,16 +452,17 @@ function stageRelease(ctx, plan) {
     checkAttachment(ctx, markZone, file, runtime.url, hash);
     attachments.push([file, runtime.url, hash]);
   }
+  stageJcode(ctx, plan.jcode, stagedJcode);
   const entries = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject @([IO.Directory]::GetFileSystemEntries($env:SAIRN_RELEASE_BIN) | ForEach-Object { [IO.Path]::GetFileName($_) })', {
     SAIRN_RELEASE_BIN: bin,
   }));
   if (!Array.isArray(entries) || entries.length !== binFiles.length || !binFiles.every(name => entries.includes(name))) {
-    throw new Error('Unexpected contents in the staged bin directory.');
+    throw rejected('Unexpected contents in the staged bin directory.');
   }
   for (const [file, url, hash] of attachments) checkAttachment(ctx, confirmAttachment, file, url, hash);
   const { desktopPins, tag: releaseTag, version, jcodeVersion } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, asset: desktop, desktopInstaller, version, releaseTag });
-  return { version, releaseTag, bin, jcodeVersion, desktopInstaller, desktopPins };
+  return { version, releaseTag, bin, jcodeVersion, jcodeTag: plan.jcode.tag, jcodeSha256: plan.jcode.binarySha256, desktopInstaller, desktopPins };
 }
 
 function verifyInstalledDesktop(ctx, pins, version) {
@@ -388,6 +484,7 @@ function verifyInstalledDesktop(ctx, pins, version) {
   ctx.assertNative(app, ctx.arch);
   assertHash(ctx, uninstaller, receipt.UninstallerSha256);
   assertSigner(ctx, uninstaller, receipt.UninstallerSignerSha256);
+  assertHash(ctx, win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt'), receipt.NoticeSha256);
   const productVersion = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:SAIRN_RELEASE_FILE).ProductVersion)', {
     SAIRN_RELEASE_FILE: app,
   }));
@@ -395,26 +492,48 @@ function verifyInstalledDesktop(ctx, pins, version) {
   return true;
 }
 
-function installDesktop(ctx, candidate) {
-  const staged = stagedDesktops.get(candidate.desktopPins);
-  if (!staged || staged.root !== win32.join(ctx.stage, 'release') || staged.arch !== ctx.arch ||
-      staged.desktopInstaller !== candidate.desktopInstaller || staged.version !== candidate.version || staged.releaseTag !== candidate.releaseTag) {
-    throw new Error('Expected the verified signed Desktop installer from this staging run.');
+function installDesktop(ctx, candidate, { update = false } = {}) {
+  let params;
+  try {
+    const staged = stagedDesktops.get(candidate.desktopPins);
+    if (!staged || staged.root !== win32.join(ctx.stage, 'release') || staged.arch !== ctx.arch ||
+        staged.desktopInstaller !== candidate.desktopInstaller || staged.version !== candidate.version || staged.releaseTag !== candidate.releaseTag) {
+      throw new Error('Expected the verified release Desktop installer from this staging run.');
+    }
+    if (verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
+      throw new Error('Desktop already exists; no installer was run.');
+    }
+    requirePath(ctx, staged.root, { ownerOnly: true });
+    assertHash(ctx, staged.desktopInstaller, staged.asset.sha256);
+    assertSigner(ctx, staged.desktopInstaller, staged.asset.signerSha256);
+    params = {
+      SAIRN_RELEASE_FILE: staged.desktopInstaller, SAIRN_RELEASE_DESKTOP: ctx.desktopDir,
+      SAIRN_RELEASE_USER: ctx.windows.userSid, SAIRN_RELEASE_SESSION: String(ctx.windows.sessionId),
+      SAIRN_RELEASE_UPDATE: update ? '1' : '0',
+    };
+  } catch (error) {
+    throw Object.assign(error.processError ? new Error(error.message, { cause: error }) : error, { installerNotStarted: true });
   }
-  if (verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
-    throw new Error('Desktop already exists; no installer was run.');
-  }
-  requirePath(ctx, staged.root, { ownerOnly: true });
-  assertHash(ctx, staged.desktopInstaller, staged.asset.sha256);
-  assertSigner(ctx, staged.desktopInstaller, staged.asset.signerSha256);
-  ps(ctx, installNsis, {
-    SAIRN_RELEASE_FILE: staged.desktopInstaller, SAIRN_RELEASE_DESKTOP: ctx.desktopDir,
-    SAIRN_RELEASE_USER: ctx.windows.userSid, SAIRN_RELEASE_SESSION: String(ctx.windows.sessionId),
-  }, { timeout: 300_000 });
-  if (!verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
-    throw new Error('Desktop installer did not produce a verified installation.');
-  }
+  let exit, refusal;
+  try {
+    exit = ps(ctx, installNsis, params, { timeout: 300_000 });
+    if (!/^-?\d+$/.test(exit)) {
+      const result = JSON.parse(exit || 'null');
+      if (typeof result?.notStarted !== 'string' || !result.notStarted || Object.keys(result).length !== 1) {
+        throw new Error('Desktop installer exit was not confirmed.');
+      }
+      refusal = result.notStarted;
+    }
+  } catch (error) { throw Object.assign(error, { installerUnconfirmed: true }); }
+  if (refusal) throw Object.assign(new Error(refusal), { installerNotStarted: true });
+  try {
+    if (exit !== '0') throw new Error(`Desktop installer exited ${exit}.`);
+    if (!verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
+      throw rejected('Desktop installer did not produce a verified installation.');
+    }
+  } catch (error) { throw Object.assign(error, { installerExited: true }); }
   return win32.join(ctx.desktopDir, 'sairn-desktop.exe');
 }
 
-module.exports = { releasePlan, stageRelease, verifyInstalledDesktop, installDesktop, download, confirmDownloadedFile };
+module.exports = { releasePlan, stageRelease, verifyInstalledDesktop, installDesktop, download, confirmDownloadedFile,
+  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, stageSourceJcode, assertSigner, rejected };

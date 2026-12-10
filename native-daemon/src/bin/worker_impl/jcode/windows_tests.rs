@@ -1,5 +1,6 @@
 use super::*;
 use crate::jcode::WorkspaceAccess;
+const FIXTURE_KEY: &str = "fixture-only";
 use axum::{
     Json, Router,
     http::{HeaderMap, header},
@@ -108,7 +109,7 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
         "fixture-model"
     );
     assert_eq!(
-        verify_binary(&boundary.executable(&layout.binary).unwrap()),
+        verify_binary(&boundary.executable(&layout.binary).unwrap().file),
         Err(TurnError::JcodeStockRequired)
     );
     assert!(boundary.turn_state(&layout.state).is_ok());
@@ -195,8 +196,9 @@ async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
 
 #[test]
 fn provider_requires_https_except_the_explicit_local_fixture() {
-    let parse =
-        |base, key, allow_loopback| parse_provider(config(base, key).as_bytes(), allow_loopback);
+    let parse = |base, key, allow_loopback| {
+        Provider::explicit(config(base, key).as_bytes(), allow_loopback).ok()
+    };
     assert_eq!(
         parse("https://models.example/openai/v1/", "fixture-key", false)
             .unwrap()
@@ -228,8 +230,9 @@ fn rotating_the_provider_credential_discards_the_session_without_crossing_worktr
     let boundary = Boundary::open(&layout.runtime, &layout.repo, Some(&layout.checkout)).unwrap();
     let state = boundary.turn_state(&layout.state).unwrap();
     let _lock = state.lock_jcode_turn().unwrap();
-    let provider =
-        |key| parse_provider(config("https://models.example/v1", key).as_bytes(), false).unwrap();
+    let provider = |key| {
+        Provider::explicit(config("https://models.example/v1", key).as_bytes(), false).unwrap()
+    };
     let original = provider("first-test-credential");
     let changed = provider("different-test-credential");
     let id = "session_20261208_000001_000001_test";
@@ -238,6 +241,7 @@ fn rotating_the_provider_credential_discards_the_session_without_crossing_worktr
         session: Some(SavedSession {
             snapshot: json!({"id":id}),
             journal: vec![],
+            prompts: PromptRefs::default(),
         }),
     };
     binding.save(&state).unwrap();
@@ -322,8 +326,24 @@ fn cleans_previous_scratch_and_does_not_adopt_an_untrusted_directory() {
 }
 
 #[test]
-fn argv_contains_only_fixed_flags_and_the_validated_session_id() {
+fn reads_and_preserves_only_bounded_download_zone_marks() {
+    let layout = Layout::new();
+    let raw = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    write_private(&layout.binary, b"synthetic executable").unwrap();
+    assert!(read_zone_mark(&layout.binary).unwrap().is_none());
+    write_zone_mark(&layout.binary, raw).unwrap();
+    assert_eq!(
+        read_zone_mark(&layout.binary).unwrap().as_deref(),
+        Some(raw.as_slice())
+    );
+    assert!(write_zone_mark(&layout.binary, b"replacement").is_err());
+}
+
+#[test]
+fn argv_contains_only_fixed_flags_the_session_id_and_an_opaque_reference() {
     let location = Path::new(r"C:\SAIRN private scratch");
+    let secret_prompt = "a synthetic test prompt that must not be in argv";
+    let prompt_id = PromptRefs::default().add(secret_prompt);
     let child = command(
         location,
         location,
@@ -331,14 +351,21 @@ fn argv_contains_only_fixed_flags_and_the_validated_session_id() {
         location,
         Some("session-1"),
         "127.0.0.1:4088",
+        prompt_id,
     )
     .unwrap();
     let command = child.as_std();
     let arguments = command.get_args().collect::<Vec<_>>();
-    assert_eq!(arguments.len(), 15);
+    assert_eq!(arguments.len(), 16);
     assert_eq!(
-        arguments[10..],
-        ["--resume", "session-1", "run", "--json", "--stdin"]
+        arguments[10..15],
+        ["--resume", "session-1", "run", "--json", "--"]
+    );
+    assert_eq!(arguments[15], OsStr::new(&reference(prompt_id)));
+    assert!(
+        arguments
+            .iter()
+            .all(|argument| !argument.to_string_lossy().contains(secret_prompt))
     );
     assert!(
         command
@@ -389,8 +416,8 @@ fn text_only_relay_never_admits_tool_definitions_or_finishes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned stdin-capable executable in SAIRN_TEST_JCODE_WINDOWS"]
-async fn stdin_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
+#[ignore = "requires the pinned official executable in SAIRN_TEST_JCODE_WINDOWS"]
+async fn upstream_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
     let layout = Layout::new();
     let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
         .or_else(|| std::env::var_os("SAIRN_TEST_JCODE_ARM64"))
@@ -445,7 +472,10 @@ async fn stdin_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
         }));
         axum::serve(listener, app).await.unwrap();
     });
-    let first = layout.run(TOPIC, None).await.unwrap();
+    let first = layout.run(TOPIC, None).await.unwrap_or_else(|error| {
+        let calls = requests.lock().unwrap().len();
+        panic!("upstream fresh turn failed after {calls} provider request(s): {error:?}")
+    });
     assert_eq!(first.text.trim(), "ARM64_REPLY_ONE");
     layout.check_clean();
     let second = layout.run(DM, Some(&first.session)).await.unwrap();
@@ -494,7 +524,9 @@ async fn stdin_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
             }
         );
         assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(!request.to_string().contains("sairn-prompt-ref-"));
         for forbidden in [
+            "# Session Context",
             "CHECKOUT_STARTUP_SENTINEL",
             "INHERITED_FIXTURE_SENTINEL",
             "worktree-alias",

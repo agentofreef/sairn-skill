@@ -198,7 +198,7 @@ fn raw_loader_rejects_invalid_and_conflicting_configs_without_using_status_lock(
 }
 
 #[test]
-fn jcode_registry_requires_its_own_absolute_provider_fields() {
+fn jcode_registry_accepts_device_defaults_or_an_absolute_provider_file() {
     let fixture = Fixture::new();
     let mut binding = fixture.agent("jcode-agent", '3');
     let fields = binding.as_object_mut().unwrap();
@@ -212,9 +212,12 @@ fn jcode_registry_requires_its_own_absolute_provider_fields() {
     );
     fields.insert("workspaceRead".into(), json!(true));
     assert!(validate_configs(vec![binding.clone()]).is_ok());
+    let mut device = binding.clone();
+    device["jcodeEnvFile"] = json!("");
+    assert!(validate_configs(vec![device]).is_ok());
     for (field, value) in [
         ("jcode", json!("bin/jcode")),
-        ("jcodeEnvFile", json!("")),
+        ("jcodeEnvFile", json!("nearby.env")),
         ("codex", json!("/opt/codex")),
         ("claudeEnvFile", json!("/private/legacy.env")),
         ("contextFile", json!("README.md")),

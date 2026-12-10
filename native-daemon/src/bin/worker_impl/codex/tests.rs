@@ -52,8 +52,8 @@ fn provider_supports_private_env_and_json_without_reading_shell() {
     private_dir(&workspace).unwrap();
     private_write(&file, credentials());
     let config = codex_provider(&file, &temp.path().join("state"), Some(&workspace)).unwrap();
-    assert_eq!(config.endpoint.path(), "/fixture/v1/responses");
-    assert!(config.key == KEY && config.model == MODEL);
+    assert_eq!(config.connection.endpoint.path(), "/fixture/v1/responses");
+    assert!(config.connection.key == KEY && config.connection.model == MODEL);
     let json = temp.path().join("private.json");
     private_write(
         &json,
@@ -151,9 +151,7 @@ fn state_binds_worktree_and_confirmed_session_and_refuses_a_second_turn() {
         executable: PathBuf::from("/bin/cat"),
     };
     let mut provider = Provider {
-        key: KEY.into(),
-        endpoint: Url::parse("https://example.org/v1/responses").unwrap(),
-        model: MODEL.into(),
+        connection: llm::Provider::codex(KEY.into(), Url::parse("https://example.org/v1/responses").unwrap(), MODEL.into()),
         harness: Harness::Codex,
     };
     assert_eq!(
@@ -176,12 +174,12 @@ fn state_binds_worktree_and_confirmed_session_and_refuses_a_second_turn() {
         open_binding(&paths, &provider, Some(SESSION), Access::WorkspaceRead).err(),
         Some(TurnError::InvalidState)
     );
-    provider.model = "other-model".into();
+    provider.connection.model = "other-model".into();
     assert_eq!(
         open_binding(&paths, &provider, Some(SESSION), Access::TextOnly).err(),
         Some(TurnError::InvalidState)
     );
-    provider.model = MODEL.into();
+    provider.connection.model = MODEL.into();
     fs::rename(paths.workspace.as_ref().unwrap(), temp.path().join("moved")).unwrap();
     private_dir(paths.workspace.as_ref().unwrap()).unwrap();
     assert_eq!(
@@ -450,7 +448,7 @@ async fn native_codex_fresh_resume_and_cancel_against_loopback() {
         };
         let paths = paths(&turn, Harness::Codex).unwrap();
         let mut provider = codex_provider(&file, &paths.state, paths.workspace.as_deref()).unwrap();
-        provider.endpoint =
+        provider.connection.endpoint =
             Url::parse(&format!("http://127.0.0.1:{port}/fixture/v1/responses")).unwrap();
         let execute_turn = execute(turn, paths, provider, Access::TextOnly);
         if prompt == interrupted {
@@ -680,7 +678,7 @@ async fn native_codex_workspace_read_via_responses_lite() {
         };
         let paths = paths(&turn, Harness::Codex).unwrap();
         let mut provider = codex_provider(&file, &paths.state, paths.workspace.as_deref()).unwrap();
-        provider.endpoint =
+        provider.connection.endpoint =
             Url::parse(&format!("http://127.0.0.1:{port}/fixture/v1/responses")).unwrap();
         timeout(
             Duration::from_secs(45),

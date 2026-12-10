@@ -32,6 +32,12 @@ PROTOCOL_HEADER = "X-Agent-Social-Daemon-Protocol"
 DARWIN_LIB = "/usr/lib/libSystem.B.dylib"
 SOL_LOCAL, LOCAL_PEERPID, RENAME_EXCL = 0, 0x002, 0x00000004
 UID = os.geteuid()
+UPDATE_ERRORS = (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.TimeoutExpired,
+                 plistlib.InvalidFileException, KeyboardInterrupt)
+
+
+class RuntimeNotReady(RuntimeError):
+    pass
 
 
 def require(condition, message):
@@ -250,6 +256,15 @@ class Service:
         entry = re.search(rf'^\s*"{re.escape(self.label)}" => ([^\n]+)$', disabled[1], re.M)
         require(not entry or entry[1] in ("enabled", "false"), "runtime is disabled in launchd; refusing to change startup policy")
 
+    def require_only_registration(self):
+        for path in (self.manual, self.login):
+            if checked(path.parent, stat.S_ISDIR, 0o022, optional=True):
+                require(not any(other != path for other in path.parent.glob(f"{LABEL}*.plist")),
+                        "another Runtime registration exists; refusing update")
+        domain = launchctl("print", self.domain)
+        labels = {label.removesuffix(".plist") for label in re.findall(rf"{re.escape(LABEL)}[.\w-]*", domain.stdout)}
+        require(domain.returncode == 0 and labels <= {self.label}, "another Runtime job exists or the GUI domain could not be verified")
+
     def verify(self, program, release, previous_instance=None, wait=False):
         deadline = time.monotonic() + (20 if wait else 0)
         while True:
@@ -263,7 +278,8 @@ class Service:
                     require(info["instance"] != previous_instance and self.pid(program) == pid,
                             "launchd/IPC instance changed or the previous instance is still running")
                     return info
-            require(time.monotonic() < deadline, "expected launchd job never completed its IPC v1 handshake")
+            if time.monotonic() >= deadline:
+                raise RuntimeNotReady("expected launchd job never completed its IPC v1 handshake")
             time.sleep(0.25)
 
 
@@ -297,7 +313,139 @@ def require_same_pair(source, installed, mismatch):
         require(filecmp.cmp(source / name, installed / name, shallow=False), mismatch.format(name=name))
 
 
-def activate(service, stage, release, dry_run, relocate_legacy=False, *, fresh_only=False):
+def send_update(channel, phase, **fields):
+    channel.write(json.dumps(dict(phase=phase, **fields)).encode() + b"\n")
+    channel.flush()
+
+
+def stopped_identity(release):
+    return dict(version=release, pid=None, protocol=None, instance=None)
+
+
+def stop_job(service, program, pid):
+    launch_change("bootout", service.target)
+    deadline = time.monotonic() + 20
+    while service.pid(program) is not None or (pid and process_exists(pid)):
+        require(time.monotonic() < deadline, "previous launchd job or PID did not exit")
+        time.sleep(0.25)
+
+
+def update_copy(source, destination):
+    result = command("/usr/bin/ditto", "--qtn", source, destination)
+    require(result.returncode == 0, f"could not stage {destination.name} with its original attributes")
+    original = command("/usr/bin/xattr", "-px", "com.apple.quarantine", source)
+    if original.returncode == 0:
+        copied = command("/usr/bin/xattr", "-px", "com.apple.quarantine", destination)
+        require(copied.returncode == 0 and copied.stdout == original.stdout,
+                f"quarantine did not survive copying {destination.name}")
+
+
+def managed_update(service, stage, release, program, installed, previous, old_info, channel):
+    old_program, old_release = previous
+    service.require_only_registration()
+    service.releases.mkdir(mode=0o700, exist_ok=True)
+    service.manual.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    recovery = Path(tempfile.mkdtemp(prefix=".sairn-update-", dir=service.releases))
+    pending = recovery / release
+    if not installed:
+        pending.mkdir(mode=0o700)
+        for name in (RUNTIME, WORKER):
+            update_copy(stage / name, pending / name)
+        require_same_pair(stage, pending, "copy of staged {name} changed before update")
+    originals = {}
+    for kind, path in (("manual", service.manual), ("login", service.login)):
+        if service.read_definition(path) is not None:
+            original = recovery / f"{kind}.plist"
+            update_copy(path, original)
+            originals[path] = original
+    require(originals and service.installed() == (previous, service.login in originals), "previous startup definition changed before update")
+    if old_info:
+        require(service.verify(*previous) == old_info, "previous Runtime changed before update")
+    else:
+        require(service.pid(old_program) is None, "previously stopped Runtime appeared before update")
+    print(f"Runtime recovery files: {recovery}", flush=True)
+    new_files, new_definitions, bootstrap_attempted = False, [], False
+    info = None
+    try:
+        if old_info:
+            stop_job(service, old_program, old_info["pid"])
+        require_idle(service.state)
+        send_update(channel, "stopped")
+        require(channel.readline(16) == b"ok\n", "installer did not approve publishing the staged Runtime")
+        if not installed:
+            publish_new(pending, program.parent)
+            new_files = True
+        for path in (service.manual, service.login):
+            original = originals.get(path)
+            require((service.read_definition(path) is None if original is None else path.read_bytes() == original.read_bytes()),
+                    "startup definition changed during update")
+            if path == service.manual or original:
+                write_definition(path, service.definition(program), exclusive=original is None)
+                new_definitions.append(path)
+        require_idle(service.state)
+        service.require_enabled()
+        bootstrap_attempted = True
+        launch_change("bootstrap", service.domain, str(service.manual))
+        info = service.verify(program, release, old_info["instance"] if old_info else None, wait=True)
+        send_update(channel, "activated", info=info)
+        require(channel.readline(16) == b"ok\n", "installer did not confirm the installed candidate")
+        if not old_info:
+            stop_job(service, program, info["pid"])
+            require_idle(service.state)
+        else:
+            require(service.verify(program, release) == info, "candidate Runtime changed during installed verification")
+    except UPDATE_ERRORS as error:
+        try:
+            if bootstrap_attempted:
+                pid = service.pid(program)
+                if pid is not None:
+                    stop_job(service, program, pid)
+                require(not info or not process_exists(info["pid"]), "candidate PID did not exit before recovery")
+                old_pid = None
+            else:
+                old_pid = service.pid(old_program)
+                require(old_pid is None or (old_info and old_pid == old_info["pid"]), "previous job changed during recovery")
+            for path in reversed(new_definitions):
+                require(service.read_definition(path) == (program, release), "startup definition changed before recovery")
+                original = originals.get(path)
+                if original:
+                    with tempfile.TemporaryDirectory(prefix=".runtime-restore-", dir=path.parent) as directory:
+                        copy = Path(directory) / path.name
+                        update_copy(original, copy)
+                        os.replace(copy, path)
+                else:
+                    publish_new(path, recovery / "candidate-manual.plist")
+            if new_files:
+                require_same_pair(stage, program.parent, "installed {name} changed before recovery")
+                publish_new(program.parent, pending)
+            send_update(channel, "restore")
+            require(channel.readline(16) == b"ok\n", "installer did not confirm restoring the previous app and tools")
+            require(service.installed() == (previous, service.login in originals), "previous startup policy was not restored")
+            for path in (service.manual, service.login):
+                original = originals.get(path)
+                require((service.read_definition(path) is None if original is None else path.read_bytes() == original.read_bytes()),
+                        "previous startup definition was not restored")
+            if not old_info:
+                require(service.pid(old_program) is None, "previously stopped Runtime appeared during recovery")
+                require_idle(service.state)
+                restored = stopped_identity(old_release)
+            elif old_pid is None:
+                require(not process_exists(old_info["pid"]), "previous PID did not exit before recovery")
+                require_idle(service.state)
+                service.require_enabled()
+                launch_change("bootstrap", service.domain, str(next(iter(originals))))
+                restored = service.verify(old_program, old_release, old_info["instance"], wait=True)
+            else:
+                restored = service.verify(*previous)
+                require(restored == old_info, "previous IPC instance changed during recovery")
+        except UPDATE_ERRORS as recovery_error:
+            raise RuntimeError(f"{error}; recovery unconfirmed: {recovery_error}; keep backups at {recovery}") from recovery_error
+        send_update(channel, "restored", info=restored, reason=str(error), rejected=isinstance(error, RuntimeNotReady))
+        return
+    send_update(channel, "done", info=info, stopped=old_info is None)
+
+
+def activate(service, stage, release, dry_run, relocate_legacy=False, *, fresh_only=False, update=None):
     require(not (relocate_legacy and fresh_only), "--fresh-only cannot be used with --relocate-legacy")
     checked(stage, stat.S_ISDIR, 0o022)
     for name in (RUNTIME, WORKER):
@@ -339,6 +487,15 @@ def activate(service, stage, release, dry_run, relocate_legacy=False, *, fresh_o
             require(old_info["pid"] == old_pid, "previous launchd PID changed during verification")
         else:
             require_idle(service.state)
+        if update is not None:
+            raw = update.readline(8193)
+            require(raw.endswith(b"\n") and len(raw) <= 8192 and previous is not None
+                    and json.loads(raw) == (old_info or stopped_identity(old_release)),
+                    "managed update requires the same verified Runtime and launchd state")
+            require(version(release) > version(old_release), "managed update must advance the existing Runtime version")
+            service.require_enabled()
+            managed_update(service, stage, release, program, installed, previous, old_info, update)
+            return
         if old_program == program and old_info:
             print(f"Already active: {json.dumps(old_info, sort_keys=True)}")
             return
@@ -369,11 +526,7 @@ def activate(service, stage, release, dry_run, relocate_legacy=False, *, fresh_o
                 if relocate_legacy:
                     require_same_pair(destination if installed else pending, old_program.parent,
                                       "publication {name} differs from the installed legacy pair")
-                launch_change("bootout", service.target)
-                deadline = time.monotonic() + 20
-                while service.pid(old_program) is not None or process_exists(old_pid):
-                    require(time.monotonic() < deadline, "previous launchd job or PID did not exit")
-                    time.sleep(0.25)
+                stop_job(service, old_program, old_pid)
             if fresh_only:
                 service.require_fresh_registration()
             require_idle(service.state)
@@ -398,6 +551,8 @@ def main():
         mode = modes.add_parser(name)
         mode.add_argument("--version", required=True)
         mode.add_argument("--state-dir", type=absolute, required=True)
+        if name == "verify":
+            mode.add_argument("--stopped", action="store_true", help="verify a saved definition without starting its Runtime")
         if name == "activate":
             mode.add_argument("--stage-dir", type=absolute, required=True)
             operation = mode.add_mutually_exclusive_group()
@@ -405,6 +560,8 @@ def main():
                                    help="move the verified running Rust pair to the current layout at the same version")
             operation.add_argument("--fresh-only", action="store_true",
                                    help="refuse existing Runtime registrations, launchd jobs, or a live Daemon")
+            operation.add_argument("--managed-update-fd", type=int,
+                                   help="coordinate an installer update and recovery over an inherited private socket")
             consent = mode.add_mutually_exclusive_group(required=True)
             consent.add_argument("--dry-run", action="store_true")
             consent.add_argument("--yes", action="store_true")
@@ -417,7 +574,16 @@ def main():
     os.umask(0o077)
     service = Service(args.state_dir)
     if args.mode == "activate":
-        activate(service, args.stage_dir, args.version, args.dry_run, args.relocate_legacy, fresh_only=args.fresh_only)
+        if args.managed_update_fd is not None:
+            require(args.yes and args.managed_update_fd > 2, "managed update requires --yes and an inherited socket")
+            with socket.socket(fileno=args.managed_update_fd) as connection:
+                require(connection.family == socket.AF_UNIX and connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM,
+                        "managed update requires a private Unix stream socket")
+                connection.settimeout(600)
+                with connection.makefile("rwb") as channel:
+                    activate(service, args.stage_dir, args.version, False, update=channel)
+        else:
+            activate(service, args.stage_dir, args.version, args.dry_run, args.relocate_legacy, fresh_only=args.fresh_only)
     else:
         previous, _ = service.installed()
         require(previous in ((service.releases / args.version / RUNTIME, args.version),
@@ -426,7 +592,14 @@ def main():
         program, _ = previous
         executable(program.with_name(WORKER))
         verify_worker_version(program.with_name(WORKER), args.version)
-        print(f"Verified {service.target}: {json.dumps(service.verify(program, args.version), sort_keys=True)}")
+        if args.stopped:
+            service.require_only_registration()
+            require(service.pid(program) is None, "expected the previously stopped Runtime to be unloaded")
+            require_idle(service.state)
+            info = stopped_identity(args.version)
+        else:
+            info = service.verify(program, args.version)
+        print(f"Verified {service.target}: {json.dumps(info, sort_keys=True)}")
 
 
 if __name__ == "__main__":

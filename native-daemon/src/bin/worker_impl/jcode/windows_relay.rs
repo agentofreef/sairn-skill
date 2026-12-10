@@ -1,5 +1,6 @@
-use super::Provider;
+use super::{PromptRefs, Provider};
 use crate::{codex::TurnError, jcode::Chat};
+use agent_social_runtime::llm::Status;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -91,6 +92,7 @@ pub(super) struct Relay<'a> {
     pub(super) capability: &'a str,
     pub(super) pid: u32,
     pub(super) chat: Arc<Chat>,
+    pub(super) prompts: Arc<PromptRefs>,
     pub(super) provider: Provider,
     pub(super) cancel: watch::Receiver<()>,
 }
@@ -102,6 +104,7 @@ struct Route {
     address: SocketAddrV4,
     pid: u32,
     chat: Arc<Chat>,
+    prompts: Arc<PromptRefs>,
     provider: Provider,
     client: reqwest::Client,
     cancel: watch::Receiver<()>,
@@ -124,6 +127,7 @@ impl Relay<'_> {
             address: self.address,
             pid: self.pid,
             chat: self.chat,
+            prompts: self.prompts,
             provider: self.provider,
             client,
             cancel: self.cancel,
@@ -191,44 +195,28 @@ async fn complete(route: &Route, request: Request) -> Result<String, StatusCode>
     let raw = to_bytes(request.into_body(), MAX_REQUEST)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let raw = route
+        .prompts
+        .resolve(&raw, MAX_REQUEST)
+        .ok_or(StatusCode::FORBIDDEN)?;
     let secrets = [route.provider.key.as_str()];
     let request = route
         .chat
         .request(&raw, &route.provider.model, &secrets)
         .ok_or(StatusCode::FORBIDDEN)?;
-    let mut response = route
-        .client
-        .post(route.provider.endpoint.clone())
-        .bearer_auth(&route.provider.key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "text/event-stream")
-        .header(header::ACCEPT_ENCODING, "identity")
-        .body(request)
-        .send()
+    let data = route
+        .provider
+        .complete_chat(&route.client, request, MAX_RESPONSE)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if response.status() != StatusCode::OK
-        || !media_type(response.headers(), "text/event-stream")
-        || response.headers().contains_key(header::CONTENT_ENCODING)
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE as u64)
-    {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
-    {
-        if chunk.len() > MAX_RESPONSE - data.len() {
-            return Err(StatusCode::BAD_GATEWAY);
-        }
-        data.extend_from_slice(&chunk);
-    }
-    route
-        .chat
-        .response(&data, &secrets)
-        .ok_or(StatusCode::BAD_GATEWAY)
+        .map_err(|status| {
+            route.provider.record(status);
+            StatusCode::BAD_GATEWAY
+        })?;
+    let stream = route.chat.response(&data, &secrets);
+    route.provider.record(if stream.is_some() {
+        Status::Connected
+    } else {
+        Status::Unavailable
+    });
+    stream.ok_or(StatusCode::BAD_GATEWAY)
 }

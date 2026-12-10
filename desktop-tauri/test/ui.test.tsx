@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createElement } from 'react';
+import { createElement, createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Conversations, lastVisibleSequence } from '../src/conversation';
 import { Devices } from '../src/directory';
+import { LocalModel } from '../src/local-model';
 import { translator } from '../src/locale';
-import type { Agent, Message, Room } from '../src/model';
+import type { Agent, LocalModelReport, Message, Room } from '../src/model';
 import { Desktop } from '../src/state';
 import { Topics } from '../src/topics';
 import { Action, Mark } from '../src/ui';
@@ -13,6 +14,25 @@ import { Action, Mark } from '../src/ui';
 const desktop = new Desktop(async () => { throw new Error('Unexpected IPC from static UI'); });
 const locale = 'en';
 const t = translator(locale);
+
+test('Devices opens a localized local model panel with a blank credential field', () => {
+  const view = { ...desktop.get(), phase: 'workspace', page: 'devices' } as const;
+  assert.match(renderToStaticMarkup(createElement(Devices, { desktop, t, locale, view })), /Local model/);
+  const provider = { source: 'desktop', format: 'anthropic', base_url: 'https://provider.invalid', model: 'fixture-model' } as const;
+  const report: LocalModelReport = { env_file: '/private/jcode.env', default_model: null, manual: provider, provider, status: 'unverified' };
+  const rendered = renderToStaticMarkup(createElement(LocalModel, {
+    desktop, view: { ...view, localModel: { report } }, t: translator('zh-CN'), heading: createRef<HTMLHeadingElement>(), onBack() {},
+  }));
+  assert.match(rendered, /本地模型/);
+  assert.match(rendered, /手动（桌面端）/);
+  assert.match(rendered, /<dd>https:\/\/provider\.invalid<\/dd>/);
+  assert.match(rendered, /fixture-model/);
+  assert.match(rendered, /默认模型/);
+  assert.match(rendered, /请输入此服务商支持的模型名称/);
+  assert.match(rendered, /尚未测试/);
+  assert.match(rendered, /测试连接/);
+  assert.match(rendered.match(/<input\b[^>]*type="password"[^>]*>/)?.[0] ?? '', /value=""/);
+});
 
 test('the Dashboard action renders a sized SVG with its accessible button name', () => {
   const rendered = renderToStaticMarkup(createElement(Action, { label: 'Dashboard', icon: Mark, onClick() {} }));

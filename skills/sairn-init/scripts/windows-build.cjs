@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const { basename, dirname, isAbsolute, join, parse, sep } = require('node:path');
-const { download, confirmDownloadedFile } = require('./windows-release.cjs');
+const { download, confirmDownloadedFile, readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, stageSourceJcode } = require('./windows-release.cjs');
 
 const LONG = 3_600_000;
 const RUST = '1.100.1';
@@ -14,14 +14,6 @@ const LLVM_ASSET = {
   sha256: '68c706884a3f12f1946affcb70f1b35563324a35c0a1c4b8daf1d50f2cb8fd9c',
 };
 const KIT = 'https://github.com/agentofreef/sairn-skill.git';
-const JCODE = {
-  repository: 'https://github.com/1jehuang/jcode.git', tag: 'v1.4.0',
-  commit: 'bd3c2a49736bae1c603835f88a82d952dcf20bb1', version: '1.4.0-sairn.1',
-};
-const PATCHES = [
-  ['jcode-v1.4.0-stdin.patch', '89c9e57b1ca327c2b203e7be1a93d63bf83d0d6feb72bcf2d0768b9c10b478a8'],
-  ['jcode-v1.4.0-stdin-no-logs.patch', 'be298d95a6a8aa3ceaffa0786f34faa5cedcb9c25442ec51900a7b5cf18a8cc8'],
-];
 const RUNTIME = ['sairn.exe', 'agent-social-runtime.exe', 'agent-social-worker.exe'];
 const GIT_FLAGS = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
   '-c', 'http.sslVerify=true', '-c', 'http.followRedirects=false', '-c', 'credential.helper=',
@@ -157,15 +149,17 @@ function workerGit(ctx) {
   return null;
 }
 
-function ensureRuntimeTools(ctx) {
+function ensureRuntimeTools(ctx, { update = false } = {}) {
   target(ctx);
   let git = workerGit(ctx);
   if (!git) {
+    if (update) throw new Error('Verify or repair the standard Git for Windows installation before updating.');
     wingetInstall(ctx, 'Git.Git', ['--architecture', ctx.arch, '--scope', 'user', '--custom', '/o:PathOption=BashOnly']);
     git = workerGit(ctx);
     if (!git) throw new Error('Git for Windows was not found in a standard install location after WinGet recovery.');
   }
   if (ctx.ps(WEBVIEW2) !== 'yes') {
+    if (update) throw new Error('Verify or repair the official WebView2 Runtime before updating.');
     wingetInstall(ctx, 'Microsoft.EdgeWebView2Runtime', ['--architecture', ctx.arch, '--scope', 'user']);
     if (ctx.ps(WEBVIEW2) !== 'yes') throw new Error('The official WebView2 Runtime is not registered after installation.');
   }
@@ -324,23 +318,30 @@ function cargoBase(ctx) {
   }
 }
 
-function buildSource(ctx) {
+function buildSource(ctx, { update = false } = {}) {
   const triple = target(ctx);
   const { tag, commit } = ctx.plan?.source ?? {};
   const version = typeof tag === 'string' && /^source-v((?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})$/.exec(tag)?.[1];
-  if (!version || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit)) {
+  if (!version || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) || ctx.plan.source.enabled !== true) {
     throw new Error('No approved tagged Windows source pin.');
   }
   const expected = [...RUNTIME, 'jcode.exe'];
   if (!Array.isArray(ctx.binFiles) || ctx.binFiles.length !== expected.length ||
       !expected.every(name => ctx.binFiles.includes(name))) throw new Error('Invalid Windows Runtime artifact names.');
 
+  const jcodeAsset = upstreamJcodePin(ctx.arch, ctx.plan.jcode);
   const stage = local(ctx.stage);
   if (!ctx.checkPath(stage, { ownerOnly: true }) || !fs.lstatSync(stage).isDirectory()) {
     throw new Error('An existing owner-only Windows stage is required.');
   }
   const work = join(stage, 'source-build');
   ctx.newPrivate(work);
+  const bin = join(work, 'bin');
+  const desktop = join(work, 'desktop');
+  ctx.newPrivate(bin);
+  ctx.newPrivate(desktop);
+  ctx.newPrivate(join(desktop, 'licenses'));
+  const jcodeExe = join(bin, 'jcode.exe');
   const known = folders(ctx);
   const env = buildEnv(ctx, work, known);
   const opts = { cwd: work, env };
@@ -356,9 +357,8 @@ function buildSource(ctx) {
     throw new Error('The pinned Desktop source requires native Node.js 22.12 or newer with bundled npm.');
   }
   command(ctx, node, [npm, '--version'], opts, 'The bundled npm CLI could not run');
-  const { git } = ensureRuntimeTools(ctx);
+  const { git } = ensureRuntimeTools(ctx, { update });
   const kit = join(work, 'kit');
-  const jcode = join(work, 'jcode');
   const fetchOpts = { ...opts, timeout: 600_000 };
   checkout(ctx, git, KIT, tag, commit, kit, fetchOpts);
   const versions = join(kit, 'release-versions.json');
@@ -370,14 +370,15 @@ function buildSource(ctx) {
     const pkg = fs.readFileSync(manifest, 'utf8').split(/^\[/m).find(table => table.startsWith('package]'));
     if (pkg?.match(/^version\s*=\s*"([^"]+)"/m)?.[1] !== version) throw new Error('A Cargo package version does not match the pinned tag.');
   }
-  checkout(ctx, git, JCODE.repository, JCODE.tag, JCODE.commit, jcode, fetchOpts);
-  const patches = PATCHES.map(([name, digest]) => {
-    const file = join(kit, 'third_party', name);
-    checked(ctx, file);
-    if (ctx.hash(file) !== digest) throw new Error(`Jcode patch hash mismatch: ${name}.`);
-    return file;
-  });
-  for (const file of patches) command(ctx, git, [...GIT_FLAGS, 'apply', '--unidiff-zero', '--', file], { ...opts, cwd: jcode });
+  const manifest = join(kit, 'skills', 'sairn-init', 'scripts', 'jcode-release.json');
+  const sourceJcode = checked(ctx, manifest, { missing: true }) && upstreamJcodePin(ctx.arch, readJcodeManifest(manifest));
+  if (!sourceJcode || sourceJcode.tag !== jcodeAsset.tag || sourceJcode.binarySha256 !== jcodeAsset.binarySha256) {
+    throw new Error('The approved source checkout does not pin this official Jcode executable.');
+  }
+  stageSourceJcode(ctx, jcodeExe);
+  const jcodeVersion = command(ctx, jcodeExe, ['--no-update', '--no-selfdev', '--version'], opts);
+  if (!upstreamJcodeVersion(jcodeVersion, jcodeAsset.tag)) throw new Error('The staged Jcode does not report the pinned upstream version.');
+  if (ctx.hash(jcodeExe) !== jcodeAsset.binarySha256) throw new Error('The staged Jcode hash changed before the Worker build.');
 
   const { rustup, visualStudio, clang } = compiler(ctx, opts, known.profile);
   Object.assign(env, visualStudio.env);
@@ -402,27 +403,8 @@ function buildSource(ctx) {
       '--manifest-path', manifest, ...args], { ...long, cwd: cargoBase(ctx), env: buildVariables });
   };
   const built = join(env.CARGO_TARGET_DIR, triple, 'release');
-  const bin = join(work, 'bin');
-  const desktop = join(work, 'desktop');
-  ctx.newPrivate(bin);
-  ctx.newPrivate(desktop);
-  ctx.newPrivate(join(desktop, 'licenses'));
-
-  cargo(jcode, ['--config', 'build.jobs=4', '--no-default-features', '--features', 'pdf', '-p', 'jcode', '--bin', 'jcode'], {
-    ...env, JCODE_RELEASE_BUILD: '1', JCODE_CI_BUILD: '1', JCODE_BUILD_SEMVER: JCODE.version,
-  });
-  const jcodeExe = join(bin, 'jcode.exe');
-  stagedFile(ctx, join(built, 'jcode.exe'), jcodeExe, true);
-  const jcodeFlags = ['--no-update', '--no-selfdev'];
-  const jcodeVersion = command(ctx, jcodeExe, [...jcodeFlags, '--version'], opts);
-  if (!/^jcode v1\.4\.0-sairn\.1(?: [ -~]+)?$/.test(jcodeVersion) ||
-      !/^\s+--stdin(?:\s|$)/m.test(command(ctx, jcodeExe, [...jcodeFlags, 'run', '--help'], opts))) {
-    throw new Error('The staged Jcode is not the pinned SAIRN build with stdin support.');
-  }
-  const jcodeHash = ctx.hash(jcodeExe);
-  if (!/^[a-f0-9]{64}$/.test(jcodeHash)) throw new Error('The staged Jcode hash is invalid.');
   cargo(join(kit, 'native-daemon'), ['--features', 'native-worker', '--bin', 'agent-social-runtime', '--bin', 'agent-social-worker'],
-    { ...env, SAIRN_WINDOWS_JCODE_SHA256: jcodeHash });
+    { ...env, SAIRN_WINDOWS_JCODE_SHA256: jcodeAsset.binarySha256 });
   cargo(join(kit, 'native-cli'), ['--bin', 'sairn']);
   for (const name of ctx.binFiles) {
     if (name === 'jcode.exe') continue;
@@ -446,7 +428,7 @@ function buildSource(ctx) {
   stagedFile(ctx, join(desktopRust, 'licenses', 'OFL-KaTeX.txt'), join(desktop, 'licenses', 'OFL-KaTeX.txt'));
   const productVersion = ctx.ps(PRODUCT_VERSION, { SAIRN_BUILD_FILE: desktopExe });
   if (productVersion !== version && productVersion !== `${version}.0`) throw new Error('The Desktop product version does not match the pinned suite.');
-  return { version, sourceCommit: commit, bin, jcodeVersion, desktopExe };
+  return { version, sourceCommit: commit, bin, jcodeVersion, jcodeTag: jcodeAsset.tag, jcodeSha256: jcodeAsset.binarySha256, desktopExe };
 }
 
 module.exports = { ensureRuntimeTools, buildSource };

@@ -22,6 +22,7 @@ pub(crate) enum TurnError {
     #[cfg(not(target_os = "macos"))]
     Unsupported,
     InvalidProvider,
+    ModelSettings,
     InvalidPrompt,
     InvalidState,
     InvalidSession,
@@ -42,6 +43,9 @@ impl fmt::Display for TurnError {
             Self::Unsupported => "isolated Codex turns require macOS",
             Self::InvalidProvider => {
                 "Codex requires a private provider file outside the workspace and state"
+            }
+            Self::ModelSettings => {
+                "Check the local Jcode model in SAIRN Desktop: Devices → Local model"
             }
             Self::InvalidPrompt => "invalid bounded Codex prompt",
             Self::InvalidState => "invalid or mismatched private Codex turn state",
@@ -106,94 +110,14 @@ pub(crate) fn validate_setup(
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(windows, target_pointer_width = "64", feature = "native-worker")
-))]
-pub(super) fn model_endpoint(base: &str, operation: &str) -> Option<reqwest::Url> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    if base.len() > 512 || !base.is_ascii() {
-        return None;
-    }
-    let base = base.strip_prefix("https://")?;
-    let (authority, path) = base.split_once('/').unwrap_or((base, ""));
-    if path.starts_with('/') {
-        return None;
-    }
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-        let (host, rest) = ipv6.split_once(']')?;
-        host.parse::<Ipv6Addr>().ok()?;
-        (
-            host,
-            if rest.is_empty() {
-                None
-            } else {
-                Some(rest.strip_prefix(':')?)
-            },
-        )
-    } else {
-        let (host, port) = authority
-            .split_once(':')
-            .map_or((authority, None), |(host, port)| (host, Some(port)));
-        if host.parse::<Ipv4Addr>().is_err()
-            && !host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-        {
-            return None;
-        }
-        (host, port)
-    };
-    if let Some(port) = port {
-        let number: u16 = port.parse().ok()?;
-        if number == 0 || number.to_string() != port {
-            return None;
-        }
-    }
-    if !path.is_empty()
-        && (path.split('/').any(|segment| {
-            segment.is_empty()
-                || matches!(segment, "." | "..")
-                || !segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
-        }) || path == operation
-            || path
-                .strip_suffix(operation)
-                .is_some_and(|prefix| prefix.ends_with('/')))
-    {
-        return None;
-    }
-    let url = reqwest::Url::parse(&format!(
-        "https://{authority}/{}{operation}",
-        if path.is_empty() {
-            String::new()
-        } else {
-            format!("{path}/")
-        }
-    ))
-    .ok()?;
-    if !authority.starts_with('[') && !url.host_str()?.eq_ignore_ascii_case(host) {
-        return None;
-    }
-    Some(url)
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) mod darwin {
-    use super::{Turn, TurnError, TurnResult, model_endpoint};
+    use super::{Turn, TurnError, TurnResult};
     use crate::{
         jcode,
         worker_worktree::{CancelGitOnDrop, GitSnapshot},
     };
+    use agent_social_runtime::llm::{self, model_endpoint};
     use axum::{
         Router,
         body::to_bytes,
@@ -304,9 +228,9 @@ pub(crate) mod darwin {
     }
 
     impl ProviderFile {
-        fn parse(raw: &[u8], harness: Harness) -> Option<Self> {
+        fn parse(raw: &[u8]) -> Option<Self> {
             let text = std::str::from_utf8(raw).ok()?.trim();
-            if harness == Harness::Codex && text.starts_with('{') {
+            if text.starts_with('{') {
                 return serde_json::from_str(text).ok();
             }
             let (mut key, mut base, mut model) = (None, None, None);
@@ -322,9 +246,7 @@ pub(crate) mod darwin {
                 let output = match name.trim() {
                     "OPENAI_API_KEY" => &mut key,
                     "OPENAI_BASE_URL" => &mut base,
-                    "OPENAI_MODEL" if harness == Harness::Codex => &mut model,
-                    "OPENAI_TOKEN" if harness == Harness::Jcode => &mut key,
-                    "JCODE_MODEL" if harness == Harness::Jcode => &mut model,
+                    "OPENAI_MODEL" => &mut model,
                     _ => return None,
                 };
                 let mut value = value.trim();
@@ -342,18 +264,13 @@ pub(crate) mod darwin {
             Some(Self {
                 key: key?,
                 base: base?,
-                model: match harness {
-                    Harness::Codex => model?,
-                    Harness::Jcode => model.unwrap_or_else(|| jcode::DEFAULT_MODEL.to_owned()),
-                },
+                model: model?,
             })
         }
     }
 
     struct Provider {
-        key: String,
-        endpoint: Url,
-        model: String,
+        connection: llm::Provider,
         harness: Harness,
     }
 
@@ -449,13 +366,26 @@ pub(crate) mod darwin {
         harness: Harness,
         allow_loopback: bool,
     ) -> Result<Provider, TurnError> {
-        let invalid = TurnError::InvalidProvider;
+        let device = harness == Harness::Jcode && path.as_os_str().is_empty();
+        let invalid = || {
+            if device {
+                TurnError::ModelSettings
+            } else {
+                TurnError::InvalidProvider
+            }
+        };
+        let store = if device {
+            Some(llm::Store::current().ok_or(TurnError::ModelSettings)?)
+        } else {
+            None
+        };
+        let default_path = store.as_ref().map(llm::Store::env_file);
+        let path = default_path.as_deref().unwrap_or(path);
         if !checked_path(path) {
-            return Err(invalid);
+            return Err(invalid());
         }
-        let parent = directory(path.parent().ok_or(TurnError::InvalidProvider)?, false)
-            .map_err(|_| TurnError::InvalidProvider)?;
-        let resolved = parent.join(path.file_name().ok_or(TurnError::InvalidProvider)?);
+        let parent = directory(path.parent().ok_or_else(invalid)?, false).map_err(|_| invalid())?;
+        let resolved = parent.join(path.file_name().ok_or_else(invalid)?);
         if excluded
             .iter()
             .any(|root| contains(root, path) || contains(root, &resolved))
@@ -464,10 +394,27 @@ pub(crate) mod darwin {
                 .chain(JCODE_TOOL_READ.iter().filter(|_| harness == Harness::Jcode))
                 .any(|root| contains(Path::new(root), &resolved))
         {
-            return Err(invalid);
+            return Err(invalid());
+        }
+        if store.is_some() {
+            let connection = llm::Store::at(parent)
+                .resolve()
+                .map_err(|_| TurnError::ModelSettings)?;
+            return Ok(Provider {
+                connection,
+                harness,
+            });
         }
         let raw = read_private(&resolved, MAX_PROVIDER).map_err(|_| TurnError::InvalidProvider)?;
-        let config = ProviderFile::parse(&raw, harness).ok_or(TurnError::InvalidProvider)?;
+        if harness == Harness::Jcode {
+            let connection =
+                llm::Provider::explicit(&raw, allow_loopback).map_err(|_| invalid())?;
+            return Ok(Provider {
+                connection,
+                harness,
+            });
+        }
+        let config = ProviderFile::parse(&raw).ok_or(TurnError::InvalidProvider)?;
         let key_body = config.key.trim_end_matches('=');
         if config.key.len() > 4096
             || key_body.is_empty()
@@ -487,21 +434,12 @@ pub(crate) mod darwin {
             || config.base.contains(&config.key)
             || config.model.contains(&config.key)
         {
-            return Err(invalid);
+            return Err(invalid());
         }
-        let endpoint = match harness {
-            Harness::Codex => model_endpoint(&config.base, "responses"),
-            Harness::Jcode => model_endpoint(&config.base, "chat/completions").or_else(|| {
-                allow_loopback
-                    .then(|| jcode::fixture_endpoint(&config.base))
-                    .flatten()
-            }),
-        }
-        .ok_or(TurnError::InvalidProvider)?;
+        let endpoint =
+            model_endpoint(&config.base, "responses").ok_or(TurnError::InvalidProvider)?;
         Ok(Provider {
-            key: config.key,
-            endpoint,
-            model: config.model,
+            connection: llm::Provider::codex(config.key, endpoint, config.model),
             harness,
         })
     }
@@ -524,8 +462,22 @@ pub(crate) mod darwin {
         repo: &Path,
     ) -> Result<(), TurnError> {
         let binary = executable(binary, state, Some(repo))?;
-        provider(file, &[state, repo], Harness::Jcode, false)?;
+        resolve_jcode_provider(file, state, repo, None, false)?;
         jcode::verify_stock(&binary).await
+    }
+
+    pub(crate) fn resolve_jcode_provider(
+        file: &Path,
+        runtime: &Path,
+        repo: &Path,
+        workspace: Option<&Path>,
+        allow_loopback: bool,
+    ) -> Result<llm::Provider, TurnError> {
+        let roots: Vec<_> = [Some(runtime), Some(repo), workspace]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(provider(file, &roots, Harness::Jcode, allow_loopback)?.connection)
     }
 
     fn executable(
@@ -714,8 +666,8 @@ pub(crate) mod darwin {
         let scope = Scope {
             workspace: paths.workspace.clone(),
             workspace_id,
-            endpoint: provider.endpoint.to_string(),
-            model: provider.model.clone(),
+            endpoint: provider.connection.endpoint.to_string(),
+            model: provider.connection.model.clone(),
             access,
         };
         let home = state.join(home_name);
@@ -1334,7 +1286,7 @@ pub(crate) mod darwin {
                 let result = if let Ok(request) = serde_json::from_value::<ReadRequest>(message["params"]["arguments"].clone()) {
                     let relay = Arc::clone(relay);
                     tokio::task::spawn_blocking(move || {
-                        relay.workspace.as_ref()?.read(&request.path, &[&relay.provider.key, &relay.token])
+                        relay.workspace.as_ref()?.read(&request.path, &[&relay.provider.connection.key, &relay.token])
                     }).await.ok().flatten()
                 } else {
                     None
@@ -1425,21 +1377,36 @@ pub(crate) mod darwin {
                 StatusCode::BAD_REQUEST
             }
         })?;
-        let secrets = [&*relay.provider.key, &*relay.token];
-        let body = match &relay.chat {
-            Some(chat) => chat.request(&data, &relay.provider.model, &secrets),
-            None => model_body(&data, &relay.provider.model, &secrets, access),
+        let provider = &relay.provider.connection;
+        let secrets = [&*provider.key, &*relay.token];
+        if let Some(chat) = &relay.chat {
+            let body = chat
+                .request(&data, &provider.model, &secrets)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let data = provider
+                .complete_chat(&relay.client, body, MAX_RESPONSE)
+                .await
+                .map_err(|status| {
+                    provider.record(status);
+                    StatusCode::BAD_GATEWAY
+                })?;
+            let stream = chat.response(&data, &secrets);
+            provider.record(if stream.is_some() {
+                llm::Status::Connected
+            } else {
+                llm::Status::Unavailable
+            });
+            return stream.ok_or(StatusCode::BAD_GATEWAY);
         }
-        .ok_or(StatusCode::BAD_REQUEST)?;
-        let upstream = relay
-            .client
-            .post(relay.provider.endpoint.clone())
-            .bearer_auth(&relay.provider.key)
+        let body =
+            model_body(&data, &provider.model, &secrets, access).ok_or(StatusCode::BAD_REQUEST)?;
+        let upstream = provider
+            .request(&relay.client)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
             .header(header::ACCEPT_ENCODING, "identity")
             .body(body);
-        let mut response = if lite && relay.chat.is_none() {
+        let mut response = if lite {
             upstream.header(LITE_HEADER, "true")
         } else {
             upstream
@@ -1467,11 +1434,7 @@ pub(crate) mod darwin {
             }
             data.extend_from_slice(&chunk);
         }
-        let stream = match &relay.chat {
-            Some(chat) => chat.response(&data, &secrets),
-            None => model_stream(&data, &secrets, access),
-        };
-        stream.ok_or(StatusCode::BAD_GATEWAY)
+        model_stream(&data, &secrets, access).ok_or(StatusCode::BAD_GATEWAY)
     }
 
     async fn jcode_connection(pid: u32, peer: SocketAddr, authority: &str) -> bool {
@@ -1879,7 +1842,7 @@ pub(crate) mod darwin {
         };
         let args = args(
             cwd,
-            &relay.provider.model,
+            &relay.provider.connection.model,
             &relay.authority,
             turn.previous,
             access,
@@ -1895,7 +1858,7 @@ pub(crate) mod darwin {
         if [binary, cwd, home, &policy]
             .into_iter()
             .chain(args.iter().map(String::as_str))
-            .any(|arg| arg.contains(&relay.provider.key))
+            .any(|arg| arg.contains(&relay.provider.connection.key))
         {
             return Err(TurnError::Isolation);
         }
@@ -1928,7 +1891,7 @@ pub(crate) mod darwin {
         if !status.success() {
             return Err(TurnError::Execution);
         }
-        let secrets = [&*relay.provider.key, &*relay.token];
+        let secrets = [&*relay.provider.connection.key, &*relay.token];
         turn_result(&data, turn.previous, &secrets, access)
     }
 
@@ -2082,8 +2045,8 @@ pub(crate) mod darwin {
         let cwd = cwd.to_str().ok_or(TurnError::Isolation)?;
         let scratch = relay.scratch.path();
         let socket = jcode::bridge::Socket::new()?;
-        let secrets = [&*relay.provider.key, &*relay.token];
-        if private_text(&relay.provider.model, &secrets) {
+        let secrets = [&*relay.provider.connection.key, &*relay.token];
+        if private_text(&relay.provider.connection.model, &secrets) {
             return Err(TurnError::Isolation);
         }
         let mut serve = isolated_jcode_command(
@@ -2097,7 +2060,7 @@ pub(crate) mod darwin {
             &secrets,
         )?;
         inherit_guard(&mut serve, guard);
-        jcode::configure(home, &relay.authority, &relay.provider.model)?;
+        jcode::configure(home, &relay.authority, &relay.provider.connection.model)?;
         let result = jcode::bridge::launch(
             &socket,
             serve,
@@ -2124,7 +2087,7 @@ pub(crate) mod darwin {
         if turn.prompt.trim().is_empty()
             || turn.prompt.len() > MAX_PROMPT
             || turn.prompt.contains('\0')
-            || private_text(turn.prompt, &[&provider.key])
+            || private_text(turn.prompt, &[&provider.connection.key])
         {
             return Err(TurnError::InvalidPrompt);
         }
@@ -2161,7 +2124,7 @@ pub(crate) mod darwin {
         } else {
             None
         };
-        let client = client(&provider.endpoint).await?;
+        let client = client(&provider.connection.endpoint).await?;
         let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| TurnError::Relay)?;
@@ -2238,7 +2201,7 @@ pub(crate) mod darwin {
         native_access: jcode::WorkspaceAccess,
         runtime: &Path,
         repo: &Path,
-        allow_loopback: bool,
+        connection: llm::Provider,
     ) -> Result<TurnResult, TurnError> {
         if native_access != jcode::WorkspaceAccess::None && turn.workspace.is_none() {
             return Err(TurnError::WorkspaceRequired);
@@ -2248,6 +2211,9 @@ pub(crate) mod darwin {
         }
         executable(turn.executable, runtime, Some(repo))?;
         let paths = paths(&turn, Harness::Jcode)?;
+        if !contains(runtime, &paths.state) {
+            return Err(TurnError::InvalidState);
+        }
         let access = match native_access {
             jcode::WorkspaceAccess::None => Access::TextOnly,
             jcode::WorkspaceAccess::Read => Access::WorkspaceRead,
@@ -2255,17 +2221,16 @@ pub(crate) mod darwin {
         };
         timeout(TURN_TIMEOUT, async {
             jcode::verify_stock(&paths.executable).await?;
-            let roots: Vec<_> = [
-                Some(runtime),
-                Some(repo),
-                Some(paths.state.as_path()),
-                paths.workspace.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            let provider = provider(turn.provider_file, &roots, Harness::Jcode, allow_loopback)?;
-            execute(turn, paths, provider, access).await
+            execute(
+                turn,
+                paths,
+                Provider {
+                    connection,
+                    harness: Harness::Jcode,
+                },
+                access,
+            )
+            .await
         })
         .await
         .map_err(|_| TurnError::TimedOut)?

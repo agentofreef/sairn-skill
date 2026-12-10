@@ -8,6 +8,7 @@ const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { promisify } = require('node:util');
+const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const execute = promisify(execFile);
 const id = (prefix, value) => `${prefix}_${value.toString(16).padStart(32, '0')}`;
@@ -61,6 +62,8 @@ async function main() {
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
   assert.ok(binArg && jcodeArg && version && machine && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
     'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64]');
+  const jcodePin = upstreamJcodePin(architecture, readJcodeManifest());
+  assert.equal(jcodeSha256.toLowerCase(), jcodePin.binarySha256, 'Expected the official Jcode release pin');
   const bin = resolve(binArg);
   const cliPath = join(bin, 'sairn.exe');
   const daemonPath = join(bin, 'agent-social-runtime.exe');
@@ -109,7 +112,8 @@ async function main() {
       assert.equal(method, 'POST');
       assert.equal(headers.authorization, `Bearer ${providerToken}`);
       assert.equal(headers['x-agent-social-expect-actor'], undefined);
-      assert.ok(![humanToken, agentToken, 'uncommitted host canary'].some(marker => payload.includes(marker)));
+      assert.ok(![humanToken, agentToken, '# Session Context', 'uncommitted host canary']
+        .some(marker => payload.includes(marker)));
       assert.ok(current?.leased && current.reply);
       assert.equal(current.modelCalls++, 0);
       assert.equal(body.model, model);
@@ -121,7 +125,8 @@ async function main() {
         text.includes(`"introduction":${JSON.stringify(description)}`), 'The UTF-8 request or introduction changed in transport');
       assert.ok(Number.isInteger(workerPid));
       const commandLine = await inspectProcesses(workerPid, 'jcode.exe', 'CommandLine');
-      assert.match(commandLine, /\brun --json --stdin\b/);
+      assert.match(commandLine, /\brun --json -- sairn-prompt-ref-[a-f0-9]{32}\b/);
+      assert.ok(!payload.includes('sairn-prompt-ref-'), 'Opaque launch references must not reach the provider');
       assert.ok(![current.prompt.split('\n')[0], description, humanToken, agentToken, providerToken]
         .some(marker => commandLine.includes(marker)), 'Private message or credential on command line');
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -274,11 +279,12 @@ async function main() {
   let daemonDone;
   let diagnostics = '';
   try {
-    for (const [path, expected] of [[daemonPath, `agent-social-runtime ${version}`], [workerPath, `agent-social-worker ${version}`], [jcode, 'jcode v1.4.0-sairn.1 (bd3c2a4)']]) {
-      const flags = path === jcode ? ['--no-update', '--no-selfdev', '--version'] : ['--version'];
-      const { stdout } = await execute(path, flags, { windowsHide: true, timeout: 10000 });
+    for (const [path, expected] of [[daemonPath, `agent-social-runtime ${version}`], [workerPath, `agent-social-worker ${version}`]]) {
+      const { stdout } = await execute(path, ['--version'], { windowsHide: true, timeout: 10000 });
       assert.equal(stdout.trim(), expected, `Wrong version: ${path}`);
     }
+    const jcodeVersion = await execute(jcode, ['--no-update', '--no-selfdev', '--version'], { windowsHide: true, timeout: 10000 });
+    assert.ok(upstreamJcodeVersion(jcodeVersion.stdout.trim(), jcodePin.tag), 'Jcode did not report the pinned official version');
     assert.equal((await cli(['version'])).version, version);
     daemon = spawn(daemonPath, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     daemon.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-5000); });
@@ -294,7 +300,7 @@ async function main() {
     await assert.rejects(execute(daemonPath, ['serve', '--state-dir', duplicate], { env, timeout: 5000, windowsHide: true }),
       error => typeof error.code === 'number' && /holds the machine lock/.test(error.stderr));
     await assert.rejects(access(duplicate), { code: 'ENOENT' });
-    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, stdin-enabled Jcode, IPC v1, machine singleton.`);
+    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, pinned official Jcode, IPC v1, machine singleton.`);
 
     assert.equal((await cli(['auth', 'login'])).user.id, owner);
     await mkdir(repo);
@@ -328,7 +334,7 @@ async function main() {
     status.offered = 2;
     await waitFor('Topic + peer DM processed ACKs', () => status.checkpoint === 2, failures, 90000);
     assert.deepEqual(turns.slice(0, 2).map(turn => [turn.modelCalls, turn.posts]), [[1, 1], [1, 2]]);
-    console.log('PASS: Jcode replied to UTF-8 Topic and peer DM via stdin only. Lost DM receipt retried with the same key and one model run.');
+    console.log('PASS: Jcode replied to UTF-8 Topic and peer DM; real text stayed in the private relay. Lost DM receipt retried with the same key and one model run.');
 
     await cli(['agent', 'pause', '--id', alias]);
     await waitFor('Worker exited on pause', () => gone(firstWorker), failures);

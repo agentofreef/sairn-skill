@@ -14,6 +14,8 @@ use std::time::Duration;
 const MAX_RESPONSE: usize = 16 << 20;
 const MIN_RUNTIME: (u32, u32, u32) = (0, 1, 37);
 const MIN_UNREAD_RUNTIME: (u32, u32, u32) = (0, 1, 40);
+pub(crate) const MODEL_ROUTE: &str = "/local/v1/model";
+pub(crate) const MODEL_CHECK_ROUTE: &str = "/local/v1/model/check";
 pub(crate) const UNREAD_ROUTE: &str = "/local/v1/unread";
 pub(crate) const UNREAD_RUNTIME_UNSUPPORTED: &str = "unread_runtime_unsupported";
 
@@ -257,7 +259,12 @@ impl Client {
             return Err(ClientError::new(400, "invalid_request"));
         }
         let base = self.base()?;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let timeout = if method == Method::POST && route == MODEL_CHECK_ROUTE {
+            16
+        } else {
+            5
+        };
+        tokio::time::timeout(Duration::from_secs(timeout), async {
             let (mut transport, _connection) = connect(directory, route).await?;
             let mut request = Request::builder()
                 .method(method.clone())
