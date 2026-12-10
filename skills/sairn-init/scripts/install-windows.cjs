@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
-const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, rejected } = require('./windows-release.cjs');
+const { readJcodeManifest, upstreamJcodeVersion, rejected } = require('./windows-release.cjs');
 const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -254,11 +254,10 @@ function sourceReceipt(ctx, candidate, files) {
   };
 }
 
-function verifyReceipt(ctx, receipt, files, previous = false) {
+function verifyReceipt(ctx, receipt, files) {
   if (receipt?.schema !== 2 || receipt.arch !== ctx.arch || !/^[0-9a-f]{40}$/.test(receipt.sourceCommit) ||
-      !versionPattern.test(receipt.version) || !recordedJcodeVersion(receipt) ||
-      (!previous && (receipt.sourceCommit !== ctx.plan.source?.commit || `source-v${receipt.version}` !== ctx.plan.source?.tag))) {
-    throw new Error('Existing source install does not match this Skill pin or a verified previous build; nothing was replaced.');
+      !versionPattern.test(receipt.version) || !recordedJcodeVersion(receipt)) {
+    throw new Error('Existing source install is not a verified previous build; nothing was replaced.');
   }
   verifyDigests(ctx, receipt.sha256, files);
 }
@@ -303,7 +302,7 @@ function moveDirectory(ctx, from, to) {
 
 function releaseOnlyError(ctx, ready, reason = ready.rejected) {
   const target = `Windows ${ctx.arch}${ready.plan ? ` (${ready.plan.tag})` : ''}`;
-  return new Error(`No usable pinned release for ${target}. --release-only precludes a source build. Reason: ${reason || 'no complete suite'}`);
+  return new Error(`No usable pinned release for ${target}. Reason: ${reason || 'no complete suite'}`);
 }
 
 function releaseFiles(ctx) {
@@ -352,8 +351,8 @@ function checkDesktopFiles(ctx, dir, fromRelease, partial = false) {
   }
 }
 
-function stageVerifiedRelease(ctx, release, plan) {
-  const candidate = release.stageRelease(ctx, plan);
+function stageVerifiedRelease(ctx, release, plan, options) {
+  const candidate = release.stageRelease(ctx, plan, options);
   candidate.runtimeDigests = fileDigests(ctx, runtimeFiles(candidate.bin));
   verifyVersions(ctx, candidate);
   return candidate;
@@ -381,7 +380,7 @@ function installedSuite(ctx, release) {
   } else {
     assertNoDesktopReceipt(ctx);
     ctx.checkPath(ctx.desktopDir, { ownerOnly: true });
-    verifyReceipt(ctx, receipt, receiptFiles(ctx.binDir, ctx.desktopDir), true);
+    verifyReceipt(ctx, receipt, receiptFiles(ctx.binDir, ctx.desktopDir));
   }
   verifyVersions(ctx, { ...receipt, bin: ctx.binDir });
   verifyDesktopVersion(ctx, ctx.desktopExe, receipt.version);
@@ -412,28 +411,6 @@ function checkReleaseInstallPath(ctx, userPath, version) {
     throw new Error('An unrelated jcode command is already on PATH; setup did not shadow it.');
   }
   return !sairnReady || !jcodeReady;
-}
-
-function approvedSource(ctx, selectedVersion, previous) {
-  const { enabled, tag, commit } = ctx.plan.source ?? {};
-  const version = typeof tag === 'string' && tag.startsWith('source-v') && tag.slice(8);
-  if (enabled !== true || !versionPattern.test(version) || !/^[0-9a-f]{40}$/.test(commit)) {
-    throw new Error('No exact public source version is enabled for Windows setup.');
-  }
-  if (selectedVersion !== undefined && selectedVersion !== version) {
-    throw new Error(`Source ${version} does not match the selected pinned suite ${selectedVersion}.`);
-  }
-  if (previous && compareVersions(version, previous.version) < 0) throw new Error(`Refusing to downgrade Windows ${previous.version} to source ${version}.`);
-  return { version, commit, jcode: upstreamJcodePin(ctx.arch, ctx.plan.jcode) };
-}
-
-function verifySourceCandidate(ctx, candidate, { version, commit, jcode }) {
-  if (candidate.version !== version || candidate.sourceCommit !== commit ||
-      candidate.jcodeTag !== jcode.tag || candidate.jcodeSha256 !== jcode.binarySha256) {
-    throw new Error('The Windows build does not match the approved source and official Jcode executable.');
-  }
-  verifyVersions(ctx, candidate);
-  verifyDesktopVersion(ctx, candidate.desktopExe, candidate.version);
 }
 
 function runningDaemon(ctx, version) {
@@ -517,14 +494,14 @@ async function activateDesktop(ctx, remember) {
   return desktop;
 }
 
-function updateResult(ctx, previous, current, rejectedRelease, { daemon, desktop = null, selected, updateCheck }) {
+function updateResult(ctx, previous, current, { daemon, desktop = null, selected, updateCheck, freshness }) {
   const noOp = updateCheck !== 'updated' && updateCheck !== 'installed-from-release';
   return {
     Status: 'verified', NoOp: noOp, Origin: current.releaseTag ? 'pinned-release' : 'local-source', Platform: ctx.arch,
     PreviousVersion: previous?.version ?? null, PreviousJcode: previous?.jcodeVersion ?? null, PreviousReleaseTag: previous?.releaseTag || null,
     PreviousSourceCommit: previous?.sourceCommit || null, PreviousJcodeSha256: previous?.sha256['jcode.exe'] ?? null,
     Version: current.version, Jcode: current.jcodeVersion, JcodeSha256: current.sha256['jcode.exe'],
-    ReleaseTag: current.releaseTag || null, SourceCommit: current.sourceCommit || null, ReleaseRejected: rejectedRelease || null,
+    ReleaseTag: current.releaseTag || null, SkillRefresh: freshness,
     UpdateCheck: updateCheck, LatestReleaseTag: selected?.tag ?? null, ReleaseNotes: noOp ? null : selected.notes,
     Bin: ctx.binDir, Daemon: daemon, Desktop: desktop, ManagedWorker: Boolean(daemon), UserPathPreserved: true,
   };
@@ -733,11 +710,12 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
   }
 }
 
-async function update(ctx, release, build, initial, userPath) {
+// `freshness` says whether the Skill refresh before this run was confirmed against main;
+// only a confirmed refresh may report "already-current".
+async function update(ctx, release, build, initial, userPath, { freshness = 'unconfirmed' } = {}) {
   const previous = initial.runtime ? installedSuite(ctx, release) : null;
-  const selected = release.latestRelease(ctx);
+  const selected = release.pinnedRelease(ctx);
   if (!previous) {
-    if (!selected) throw new Error('No stable SAIRN release is published; nothing was installed.');
     checkReleaseInstallPath(ctx, userPath, selected.version);
     if (!initial.runtime) {
       const baseline = legacyPreflight(ctx, selected.version);
@@ -748,91 +726,47 @@ async function update(ctx, release, build, initial, userPath) {
       const result = await replaceSuite(ctx, release, null, candidate, userPath, baseline);
       try { completePath(ctx, userPath); }
       catch (error) { throw new Error(`SAIRN ${result.current.version} was installed, but the user PATH could not be set: ${error.message}`, { cause: error }); }
-      return { ...updateResult(ctx, null, result.current, null, { ...result, selected, updateCheck: 'installed-from-release' }),
+      return { ...updateResult(ctx, null, result.current, { ...result, selected, updateCheck: 'installed-from-release', freshness }),
         UserPathPreserved: false, UserPathPersisted: true };
     }
-    const result = await install(ctx, release, build, initial, userPath, { plan: selected.plan(), latest: true }, true);
+    const result = await install(ctx, release, build, initial, userPath, { plan: selected.plan(), latest: true });
     return { ...result, NoOp: false, PreviousVersion: null, PreviousJcode: null, UpdateCheck: 'installed-from-release',
-      LatestReleaseTag: selected.tag, ReleaseNotes: selected.notes };
+      LatestReleaseTag: selected.tag, ReleaseNotes: selected.notes, SkillRefresh: freshness };
   }
-  const order = selected && compareVersions(selected.version, previous.version);
-  if (!selected || order <= 0) {
+  const order = compareVersions(selected.version, previous.version);
+  if (order <= 0) {
     const repairPath = order === 0 && checkReleaseInstallPath(ctx, userPath, previous.version);
     if (!repairPath) assertUpdatePath(ctx, userPath);
     verifyRegistry(ctx, registry(ctx), previous.version, { fromRelease: Boolean(previous.releaseTag) });
     const daemon = runningDaemon(ctx, previous.version);
     if (repairPath) completePath(ctx, userPath);
-    const updateCheck = !selected ? 'no-release' : order === 0 ? 'already-current' : 'installed-newer';
-    return { ...updateResult(ctx, previous, previous, null, { daemon, selected, updateCheck }), UserPathPreserved: !repairPath };
+    const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
+    return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), UserPathPreserved: !repairPath };
   }
-  let candidate;
-  let rejectedRelease;
-  try {
-    candidate = stageVerifiedRelease(ctx, release, selected.plan());
-    if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
-  } catch (error) {
-    if (!error.candidateRejected || error.processError || error.policyBlocked || error.signerRejected || error.releaseLookupFailed) throw error;
-    candidate = null;
-    rejectedRelease = error.message;
-  }
-  if (candidate) {
-    const baseline = updatePreflight(ctx, release, previous, userPath);
-    build.ensureRuntimeTools(ctx, { update: true });
-    try {
-      const result = await replaceSuite(ctx, release, previous, candidate, userPath, baseline);
-      return updateResult(ctx, previous, result.current, null, { ...result, selected, updateCheck: 'updated' });
-    } catch (error) {
-      if (!error.canFallback) throw error;
-      rejectedRelease = error.message;
-    }
-  }
-
-  try {
-    const approved = approvedSource(ctx, selected.version, previous);
-    const baseline = updatePreflight(ctx, release, previous, userPath);
-    candidate = build.buildSource(ctx, { update: true });
-    verifySourceCandidate(ctx, candidate, approved);
-    const result = await replaceSuite(ctx, release, previous, candidate, userPath, baseline);
-    return updateResult(ctx, previous, result.current, rejectedRelease, { ...result, selected, updateCheck: 'updated' });
-  } catch (error) {
-    throw new Error(`Latest release ${selected.tag} is unusable (${rejectedRelease}). Approved source update stopped: ${error.message}`, { cause: error });
-  }
+  // Jcode is a dependency: keep the official copy the previous install recorded instead of downloading it again.
+  const jcode = previous.jcodeTag ? {
+    file: join(ctx.binDir, 'jcode.exe'), sha256: previous.sha256['jcode.exe'], tag: previous.jcodeTag, versionOutput: previous.jcodeVersion,
+  } : undefined;
+  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode });
+  if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
+  const baseline = updatePreflight(ctx, release, previous, userPath);
+  build.ensureRuntimeTools(ctx, { update: true });
+  const result = await replaceSuite(ctx, release, previous, candidate, userPath, baseline);
+  return updateResult(ctx, previous, result.current, { ...result, selected, updateCheck: 'updated', freshness });
 }
 
-async function install(ctx, release, build, initial, userPath, ready, releaseOnly) {
-  const receiptFile = join(ctx.runtimeDir, receiptName);
-  const existingReceipt = ctx.checkPath(receiptFile, { missing: true });
-  if (releaseOnly && existingReceipt) {
-    throw new Error('Existing local-source installation left unchanged; --release-only does not reuse or replace it.');
+async function install(ctx, release, build, initial, userPath, ready) {
+  if (ctx.checkPath(join(ctx.runtimeDir, receiptName), { missing: true })) {
+    throw new Error('Existing local-source installation left unchanged; setup installs release packages only.');
   }
+  if (!ready.plan) throw releaseOnlyError(ctx, ready);
   let candidate;
-  let releaseRejected = ready.rejected;
-  if (existingReceipt) {
-    assertNoDesktopReceipt(ctx);
-    ctx.checkPath(ctx.desktopDir, { ownerOnly: true });
-    const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8').replace(/^\uFEFF/, ''));
-    verifyReceipt(ctx, receipt, receiptFiles(ctx.binDir, ctx.desktopDir));
-    candidate = { ...receipt, bin: ctx.binDir, desktopExe: ctx.desktopExe, reusedSource: true };
-  } else if (ready.plan) {
-    try {
-      candidate = stageVerifiedRelease(ctx, release, ready.plan);
-    } catch (error) {
-      if (error.processError || error.policyBlocked) throw error;
-      candidate = null;
-      releaseRejected = error.message;
-    }
+  try { candidate = stageVerifiedRelease(ctx, release, ready.plan); }
+  catch (error) {
+    if (error.processError) throw error;
+    throw releaseOnlyError(ctx, ready, error.message);
   }
-  const fromRelease = Boolean(candidate?.releaseTag);
-  if (releaseOnly && !fromRelease) throw releaseOnlyError(ctx, ready, releaseRejected);
-  let approved;
-  if (!candidate) {
-    if (initial.runtime || initial.desktop) throw new Error('Source fallback will not replace an existing Runtime or Desktop.');
-    approved = approvedSource(ctx, ready.plan?.version ?? ready.version);
-    assertNoDesktopReceipt(ctx);
-    console.error(`Pinned release not usable: ${releaseRejected || 'no complete suite'}. Building reviewed source.`);
-  }
-  let releaseDesktop = false;
-  if (fromRelease) releaseDesktop = release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version);
+  const releaseDesktop = release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version);
   if (ready.latest) {
     if (initial.runtime) {
       checkInventory(ctx, ctx.runtimeDir, ['bin']);
@@ -841,12 +775,8 @@ async function install(ctx, release, build, initial, userPath, ready, releaseOnl
     }
     if (releaseDesktop) checkDesktopFiles(ctx, ctx.desktopDir, true);
   }
-  desktopProcesses(ctx, releaseDesktop || Boolean(candidate?.reusedSource));
-  if (candidate) build.ensureRuntimeTools(ctx);
-  else {
-    candidate = build.buildSource(ctx);
-    verifySourceCandidate(ctx, candidate, approved);
-  }
+  desktopProcesses(ctx, releaseDesktop);
+  build.ensureRuntimeTools(ctx);
   const now = installState(ctx);
   if (now.runtime !== initial.runtime || now.desktop !== initial.desktop) throw new Error('Installation changed during setup; nothing was overwritten.');
   const currentPath = registryPath(ctx);
@@ -854,28 +784,12 @@ async function install(ctx, release, build, initial, userPath, ready, releaseOnl
   else checkCommandPaths(ctx, [currentPath.machine, currentPath.expanded].filter(Boolean).join(';'));
   if (!sameRegistryPath(currentPath, userPath)) userPath = currentPath;
 
-  if (candidate.reusedSource) {
-    verifyVersions(ctx, candidate);
-  } else if (fromRelease && initial.runtime) {
+  if (initial.runtime) {
     verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(ctx.binDir));
     verifyVersions(ctx, { ...candidate, bin: ctx.binDir });
-  } else if (fromRelease) {
+  } else {
     verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(candidate.bin));
     placeRuntime(ctx, candidate);
-  } else {
-    const desktopStage = join(ctx.stage, 'desktop-install');
-    ctx.newPrivate(desktopStage);
-    fs.mkdirSync(join(desktopStage, 'licenses'));
-    const stockNotice = join(dirname(candidate.desktopExe), notice);
-    ctx.checkPath(stockNotice);
-    fs.renameSync(stockNotice, join(desktopStage, notice));
-    fs.renameSync(candidate.desktopExe, join(desktopStage, desktopName));
-    const receipt = sourceReceipt(ctx, candidate, receiptFiles(candidate.bin, desktopStage));
-    if (receipt.sha256['jcode.exe'] !== candidate.jcodeSha256) throw new Error('The downloaded Jcode changed before installation.');
-    const runtimeStage = placeRuntime(ctx, candidate, receipt);
-    try { moveDirectory(ctx, desktopStage, ctx.desktopDir); }
-    catch (error) { moveDirectory(ctx, ctx.runtimeDir, runtimeStage); throw error; }
-    verifyReceipt(ctx, receipt, receiptFiles(ctx.binDir, ctx.desktopDir));
   }
 
   let daemon = readDaemon(ctx, candidate.version);
@@ -885,7 +799,7 @@ async function install(ctx, release, build, initial, userPath, ready, releaseOnl
     daemon = await waitFor(() => readDaemon(ctx, candidate.version));
     if (!daemon || daemon.pid !== pid) throw new Error('The started Daemon did not pass IPC verification.');
   }
-  if (fromRelease && !releaseDesktop) {
+  if (!releaseDesktop) {
     try { release.installDesktop(ctx, candidate); }
     finally { unchanged(ctx, daemon); }
   }
@@ -908,20 +822,16 @@ async function install(ctx, release, build, initial, userPath, ready, releaseOnl
   unchanged(ctx, daemon);
   completePath(ctx, userPath);
   unchanged(ctx, daemon);
-  if (fromRelease) {
-    const receipt = releaseReceipt(ctx, candidate);
-    verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
-    const path = join(ctx.runtimeDir, releaseReceiptName);
-    if (!ctx.checkPath(path, { missing: true, privateFile: true })) {
-      fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
-      ctx.checkPath(path, { privateFile: true });
-    }
+  const receipt = releaseReceipt(ctx, candidate);
+  verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
+  const path = join(ctx.runtimeDir, releaseReceiptName);
+  if (!ctx.checkPath(path, { missing: true, privateFile: true })) {
+    fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
+    ctx.checkPath(path, { privateFile: true });
   }
   return {
-    Status: 'verified', Origin: fromRelease ? 'pinned-release' : 'local-source', Platform: ctx.arch,
-    SourceCommit: candidate.sourceCommit || null, Version: candidate.version, ReleaseTag: candidate.releaseTag || null,
-    ReleaseRejected: releaseRejected || null, ReusedLocalBuild: Boolean(candidate.reusedSource), Bin: ctx.binDir,
-    Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, UserPathPersisted: true,
+    Status: 'verified', Origin: 'pinned-release', Platform: ctx.arch, Version: candidate.version, ReleaseTag: candidate.releaseTag,
+    Bin: ctx.binDir, Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, UserPathPersisted: true,
   };
 }
 
@@ -937,9 +847,8 @@ async function main(args) {
   const build = require('./windows-build.cjs');
   const ctx = host();
   const { localAppData } = ctx.windows;
-  const source = require('./macos-release.json').source;
   Object.assign(ctx, {
-    plan: { source, jcode: readJcodeManifest() }, binFiles, programs: join(localAppData, 'Programs'),
+    plan: { jcode: readJcodeManifest() }, binFiles, programs: join(localAppData, 'Programs'),
     runtimeDir: join(localAppData, 'Programs', 'SAIRN'), binDir: join(localAppData, 'Programs', 'SAIRN', 'bin'),
     desktopDir: join(localAppData, 'SAIRN'), desktopExe: join(localAppData, 'SAIRN', desktopName),
     runtimeExe: join(localAppData, 'Programs', 'SAIRN', 'bin', 'agent-social-runtime.exe'),
@@ -956,13 +865,12 @@ async function main(args) {
   if (!updating) {
     try { ready.plan = release.releasePlan(ctx); }
     catch (error) {
-      if (error.processError || error.policyBlocked) throw error;
+      if (error.processError) throw error;
       ready.rejected = error.message;
-      ready.version = error.releaseVersion;
     }
   }
-  if (!args.length) return { Status: 'preview', Platform: ctx.arch, Release: ready.plan?.tag || null, ReleaseRejected: ready.rejected, Source: source?.tag, SourceCommit: source?.commit };
-  if (releaseOnly && !ready.plan) throw releaseOnlyError(ctx, ready);
+  if (!args.length) return { Status: 'preview', Platform: ctx.arch, Release: ready.plan?.tag || null, ReleaseRejected: ready.rejected || null };
+  if (!updating && !ready.plan) throw releaseOnlyError(ctx, ready);
 
   const lock = join(localAppData, 'sairn-install.lock');
   if (ctx.checkPath(lock, { missing: true })) throw new Error('A setup lock already exists. No existing state was changed.');
@@ -971,7 +879,7 @@ async function main(args) {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     ctx.newPrivate(ctx.stage);
     try {
-      return await (updating ? update(ctx, release, build, initial, userPath) : install(ctx, release, build, initial, userPath, ready, releaseOnly));
+      return await (updating ? update(ctx, release, build, initial, userPath) : install(ctx, release, build, initial, userPath, ready));
     }
     finally {
       if (!ctx.recoveryDirectory) {
