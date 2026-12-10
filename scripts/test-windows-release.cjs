@@ -125,36 +125,17 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
         if (file.signer.toLowerCase() !== env.SAIRN_RELEASE_SIGNER) return 'mismatch';
         events.push(['signer', path]);
         return 'valid';
-      } else if (command.includes('Set-Content')) {
-        assert.match(command, /-Stream Zone\.Identifier/);
-        assert.match(command, /ZoneId=3/);
-        file.zone = 3;
       } else if (command.includes('::ExtractToFile')) {
         events.push(['extract']);
         assert.match(command, /\$zip\.Entries\.Count -ne \$names\.Count/);
         assert.match(command, /Equals\(\$_\.FullName, \$name, \[StringComparison\]::Ordinal\)/);
         assert.match(command, /ExtractToFile\(\$entry, \$destination, \$false\)/);
         assert.equal(file.hash, runtimeHash);
-        assert.equal(file.zone, 3);
         if (faults.badZip) return 'Unexpected entries in the Runtime ZIP.';
         for (const name of runtimeFiles) files.set(win32.join(env.SAIRN_RELEASE_BIN, name), { arch, hash: runtimeHash, signer: runtimeSigner });
       } else if (command.includes('GetFileSystemEntries')) {
         const entries = [...files.keys()].filter(file => win32.dirname(file) === env.SAIRN_RELEASE_BIN).map(file => win32.basename(file));
         return JSON.stringify(faults.badInventory ? [...entries.slice(1), 'unexpected.exe'] : entries);
-      } else if (command.includes('CheckPolicy()')) {
-        assert.match(command, /attachment\.Save\(\)/);
-        assert.match(command, /-Stream Zone\.Identifier/);
-        assert.equal(file.zone, 3);
-        if (win32.basename(path) === 'jcode.exe') assert.equal(env.SAIRN_RELEASE_URL, jcodeUrl);
-        else {
-          if (!hashOnly) assert(events.some(([kind, signed]) => kind === 'signer' && signed === path));
-          assert([primaryBase, githubBase].some(base => env.SAIRN_RELEASE_URL.startsWith(base)));
-        }
-        events.push(['attachment', path]);
-        if (faults.blockAttachment) throw new Error('Windows blocked this attachment.');
-        if (faults.removeZone) throw new Error('Windows did not preserve the Internet download zone.');
-        if (faults.changeAttachment) file.hash = 'f'.repeat(64);
-        file.attached = true;
       } else if (command.includes('GetVersionInfo')) {
         assert.equal(path, desktopApp);
         return JSON.stringify(faults.productVersion);
@@ -171,8 +152,7 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
         assert.match(command, /catch \{\s*ConvertTo-Json -Compress -InputObject @\{notStarted=\$_\.Exception\.Message\}\s*return\s*\}/);
         assert.match(command, /-ArgumentList \(\$flags \+ \$desktop\) -Wait -PassThru\n\[string\]\$setup\.ExitCode/);
         assert.doesNotMatch(command, /[' ]\/P\b/);
-        assert.match(command, /-Stream Zone\.Identifier/);
-        assert.equal(file.attached, true);
+        assert.doesNotMatch(command, /Zone\.Identifier/);
         assert.equal(env.SAIRN_RELEASE_DESKTOP, desktopDir);
         assert.equal(env.SAIRN_RELEASE_USER, windows.userSid);
         assert.equal(env.SAIRN_RELEASE_SESSION, String(windows.sessionId));
@@ -265,7 +245,7 @@ test('upstream Jcode pins fail closed on wrong arch, unsafe names, digests, and 
 
 test('stages upstream Jcode separately from the signed Runtime and NSIS stub', () => {
   for (const arch of ['arm64', 'x64']) {
-    const { ctx, pin, files, events, jcodeUrl, runtimeName, desktopName } = fixture(arch);
+    const { ctx, pin, events, jcodeUrl, runtimeName, desktopName } = fixture(arch);
     const plan = releasePlan(ctx, pin);
     assert.equal(plan.tag, tag);
     assert.throws(() => stageRelease(ctx, { ...plan }), /validated release plan/);
@@ -282,18 +262,24 @@ test('stages upstream Jcode separately from the signed Runtime and NSIS stub', (
     assert.equal(candidate.desktopPins.NoticeSha256, noticeHash);
     const executablePaths = binFiles.map(name => win32.join(candidate.bin, name));
     assert.deepEqual(events.filter(([kind]) => kind === 'native').map(([, file]) => file).sort(), executablePaths.sort());
-    for (const file of [...executablePaths, candidate.desktopInstaller]) assert.equal(files.get(file).attached, true);
     assert.throws(() => stageRelease(ctx, plan), /already exists/);
   }
 });
 
-test('hash-only pins still require attachment checks and every installed Desktop hash', () => {
+test('hash-only staging runs no attachment check or zone write and still verifies every hash', () => {
   for (const arch of ['arm64', 'x64']) {
-    const { ctx, pin, desktopApp, files, events } = fixture(arch, { hashOnly: true });
+    const { ctx, pin, desktopApp, files, runtimeName, desktopName } = fixture(arch, { hashOnly: true });
+    const commands = [];
+    const hashed = [];
+    const { ps, hash } = ctx;
+    ctx.ps = (command, ...rest) => { commands.push(command); return ps(command, ...rest); };
+    ctx.hash = file => { hashed.push(file); return hash(file); };
     const candidate = stageRelease(ctx, releasePlan(ctx, pin));
-    const executables = [...binFiles.map(name => win32.join(candidate.bin, name)), candidate.desktopInstaller];
-    assert.deepEqual(events.filter(([kind]) => kind === 'attachment').map(([, path]) => path).sort(), executables.sort());
     assert.equal(installDesktop(ctx, candidate), desktopApp);
+    assert(!commands.some(command => /Zone\.Identifier|IAttachmentExecute|CheckPolicy/.test(command)));
+    for (const file of [win32.join(ctx.stage, 'release', runtimeName), win32.join(ctx.stage, 'release', desktopName), win32.join(candidate.bin, 'jcode.exe')]) {
+      assert(hashed.includes(file), `${file} was not hash-checked`);
+    }
     const receipt = JSON.parse(JSON.stringify(candidate.desktopPins));
     assert.deepEqual(receipt, { UninstallKey: 'SAIRN', AppSha256: appHash, UninstallerSha256: uninstallerHash, NoticeSha256: noticeHash });
     assert(verifyInstalledDesktop(ctx, receipt, version));
@@ -316,9 +302,6 @@ test('reject tampering, unsafe archive or staged inventory, and post-policy tran
     [{ badJcodeArch: true }, /Wrong PE machine/, false],
     [{ badZip: true }, /Unexpected entries in the Runtime ZIP/, false],
     [{ badInventory: true }, /Unexpected contents in the staged bin/, false],
-    [{ blockAttachment: true }, /Windows blocked this attachment/, true, true],
-    [{ removeZone: true }, /did not preserve the Internet download zone/, true, true],
-    [{ changeAttachment: true }, /SHA-256 mismatch/, true],
   ]) {
     const { ctx, pin, faults, events } = fixture('arm64', { hashOnly });
     Object.assign(faults, assigned);
@@ -404,8 +387,8 @@ test('signed update still requires an empty Desktop path and runs the scoped sil
 });
 
 for (const [label, outcome, flag, message] of [
-  ['attachment preflight refusal', JSON.stringify({ notStarted: 'Windows did not preserve the Internet download zone.' }),
-    'installerNotStarted', /download zone/],
+  ['preflight refusal', JSON.stringify({ notStarted: 'Desktop requires the installing user in their interactive Windows session without elevation.' }),
+    'installerNotStarted', /interactive Windows session/],
   ['shell cancellation', Object.assign(new Error('The operation was canceled by the user.'), { nativeErrorCode: 1223 }),
     'installerUnconfirmed', /canceled by the user/],
   ['installer exit with the same numeric code', '1223', 'installerExited', /exited 1223/],

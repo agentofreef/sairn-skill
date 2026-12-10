@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, sep, win32 } = require('node:path');
 const { test } = require('node:test');
-const { buildSource, ensureRuntimeTools } = require('../skills/sairn-init/scripts/windows-build.cjs');
+const { ensureRuntimeTools } = require('../skills/sairn-init/scripts/windows-build.cjs');
 
 const version = '0.2.43';
 const sourceCommit = 'a'.repeat(40);
@@ -252,89 +252,6 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongManife
     },
   };
   return { ctx, runs, native, git, approvals };
-}
-
-for (const arch of ['x64', 'arm64']) {
-  test(`stages a pinned native ${arch} suite without loading PowerShell scripts`, t => {
-    const { ctx, runs, native, git, approvals } = fixture(t, { arch, clean: arch === 'arm64' });
-    const candidate = buildSource(ctx);
-    assert.deepEqual([candidate.version, candidate.sourceCommit, candidate.jcodeVersion], [version, sourceCommit, jcodeVersion]);
-    assert.deepEqual(fs.readdirSync(candidate.bin).sort(), [...binFiles].sort());
-    assert.equal(fs.readFileSync(join(dirname(candidate.desktopExe), 'licenses', 'OFL-KaTeX.txt'), 'utf8'), 'fixture license');
-    for (const name of [...binFiles, 'sairn-desktop.exe', 'node.exe']) assert.ok(native.includes(name));
-    assert.equal(candidate.jcodeSha256, pinnedJcodeHash);
-    assert.deepEqual(fs.readFileSync(join(candidate.bin, 'jcode.exe')), Buffer.from(pinnedJcode));
-    assert.deepEqual(runs.filter(({ args }) => args[0] === 'install').map(({ args }) => args[2]), arch === 'arm64' ?
-      ['Git.Git', 'Microsoft.EdgeWebView2Runtime', 'Rustlang.Rustup', 'Microsoft.VisualStudio.2022.BuildTools'] : []);
-    assert.deepEqual(approvals, arch === 'arm64' ? ['jcode.exe', `${llvmFolder}.tar.xz`, ...llvmDrivers] : ['jcode.exe']);
-    assert.equal(runs.filter(({ args }) => args.includes('--no-same-permissions')).length, arch === 'arm64' ? 1 : 0);
-    assert.ok(runs.some(({ exe, args }) => exe === git && args[0] === '--version'));
-  });
-  test(`updates from the exact ${arch} Kit tag with the same executable and digest as fresh setup`, t => {
-    const { ctx, runs, approvals } = fixture(t, { arch });
-    const candidate = buildSource(ctx, { update: true });
-    assert.deepEqual([candidate.version, candidate.sourceCommit, candidate.jcodeVersion, candidate.jcodeSha256],
-      [version, sourceCommit, jcodeVersion, pinnedJcodeHash]);
-    assert.deepEqual(fs.readFileSync(join(candidate.bin, 'jcode.exe')), Buffer.from(pinnedJcode));
-    assert(approvals.includes('jcode.exe'));
-    assert.deepEqual(runs.filter(({ args }) => args.includes('fetch')).map(({ args }) => args.at(-1)), [`refs/tags/source-v${version}`]);
-    assert(!runs.some(({ args }) => args.includes('apply') || (args.includes('cargo') && args.includes('jcode'))));
-  });
-}
-
-for (const update of [false, true]) {
-  test(`${update ? 'update' : 'fresh'} source build requires a valid current-architecture Jcode pin before invoking tools`, t => {
-    const { ctx, runs } = fixture(t);
-    ctx.plan.jcode.targets['windows-x64'].binary_sha256 = null;
-    assert.throws(() => buildSource(ctx, { update }), /executable SHA-256/);
-    delete ctx.plan.jcode.targets['windows-x64'];
-    assert.throws(() => buildSource(ctx, { update }), /No pinned official/);
-    assert.deepEqual(runs, []);
-  });
-}
-
-for (const [badJcode, expected] of [['digest', /SHA-256 mismatch/], ['machine', /PE machine/],
-  ['policy', /attachment approval failed/], ['version', /pinned upstream version/]]) {
-  test(`the official Jcode must pass the ${badJcode} check before Runtime Cargo`, t => {
-    const { ctx, runs } = fixture(t, { badJcode });
-    assert.throws(() => buildSource(ctx, { update: true }), expected);
-    assert(!runs.some(({ args }) => args.includes('cargo')));
-  });
-}
-
-test('stages both ARM64 drivers if installed LLVM has only clang-cl', t => {
-  const { ctx, approvals } = fixture(t, { arch: 'arm64', partialLlvm: true });
-  buildSource(ctx);
-  assert.deepEqual(approvals, ['jcode.exe', `${llvmFolder}.tar.xz`, ...llvmDrivers]);
-});
-
-test('rejects a mismatched LLVM archive before extraction or Cargo', t => {
-  const { ctx, runs } = fixture(t, { arch: 'arm64', clean: true, wrongArchive: true });
-  assert.throws(() => buildSource(ctx), /clang\+llvm.*SHA-256 mismatch/);
-  assert.ok(!runs.some(({ args }) => args.includes('--no-same-permissions') || args.includes('cargo')));
-});
-
-test('rejects unsafe pins and names before running a tool', t => {
-  const { ctx, runs } = fixture(t);
-  const pin = ctx.plan.source;
-  assert.throws(() => buildSource({ ...ctx, plan: { source: { ...pin, tag: '--upload-pack=unexpected' } } }), /source pin/i);
-  assert.throws(() => buildSource({ ...ctx, binFiles: ['..\\sairn.exe', ...binFiles.slice(1)] }), /artifact names/i);
-  assert.equal(runs.length, 0);
-});
-
-test('does not mistake misdecoded MSVC output for missing prerequisites', t => {
-  const { ctx, runs } = fixture(t, { badEncoding: true });
-  assert.throws(() => buildSource(ctx), /did not decode MSVC setup output as UTF-16LE/);
-  assert.ok(!runs.some(({ args }) => args[0] === 'install'));
-});
-
-for (const [option, error] of [['wrongTag', /does not match its approved commit/],
-  ['wrongManifest', /approved source checkout does not pin/], ['missingManifest', /approved source checkout does not pin/]]) {
-  test(`fails closed on ${option} before downloading Jcode or invoking Cargo`, t => {
-    const { ctx, runs } = fixture(t, { [option]: true });
-    assert.throws(() => buildSource(ctx), error);
-    assert.ok(!runs.some(({ args }) => args.at(-1).includes('1jehuang/jcode') || args.includes('cargo')));
-  });
 }
 
 test('does not recover from an unsigned Git binary or a substituted WinGet source', async t => {
