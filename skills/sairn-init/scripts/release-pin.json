@@ -8,7 +8,7 @@
   "macosTeamId": null,
   "targets": {
     "windows-arm64": {
-      "fresh": false,
+      "fresh": true,
       "runtime": {
         "name": "sairn-runtime-windows-arm64.zip",
         "size": 6730115,
