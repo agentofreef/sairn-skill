@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { win32 } = require('node:path');
 const { test } = require('node:test');
 const { releasePlan, pinnedRelease, stageRelease, verifyInstalledDesktop, installDesktop } = require('../skills/sairn-init/scripts/windows-release.cjs');
@@ -292,6 +293,47 @@ test('hash-only staging runs no attachment check or zone write and still verifie
       file.hash = original;
     }
   }
+});
+
+const previousJcode = {
+  file: 'C:\\Users\\Fixture User\\AppData\\Local\\Programs\\SAIRN\\bin\\jcode.exe',
+  sha256: '4'.repeat(64), tag: jcodeTag, versionOutput: `jcode ${jcodeTag} (1234567)`,
+};
+
+function copyInto(t, files) {
+  t.mock.method(fs, 'copyFileSync', (from, to) => {
+    assert(!files.has(to), 'copy must not overwrite');
+    files.set(to, { ...files.get(from) });
+  });
+}
+
+test('reuses the previous official Jcode without downloading it', t => {
+  const { ctx, pin, files, events } = fixture();
+  files.set(previousJcode.file, { hash: previousJcode.sha256, arch: 'arm64' });
+  copyInto(t, files);
+  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: previousJcode });
+  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
+  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, previousJcode.sha256);
+  assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256],
+    [previousJcode.versionOutput, jcodeTag, previousJcode.sha256]);
+});
+
+test('refuses a previous Jcode whose bytes changed', t => {
+  const { ctx, pin, files } = fixture();
+  files.set(previousJcode.file, { hash: 'c'.repeat(64), arch: 'arm64' });
+  copyInto(t, files);
+  assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin), { jcode: previousJcode }), /Jcode does not match/);
+});
+
+test('downloads the pinned Jcode once when none is available', () => {
+  const { ctx, pin, events } = fixture();
+  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url),
+    ['https://github.com/1jehuang/jcode/releases/download/v1.5.0/jcode-windows-aarch64.exe']);
+  assert.equal(candidate.jcodeVersion, jcodeVersionOutput);
+  const legacy = fixture();
+  legacy.faults.jcodeVersion = 'jcode v1.4.0-sairn.1';
+  assert.throws(() => stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report the pinned official v1\.5\.0/);
 });
 
 test('reject tampering, unsafe archive or staged inventory, and post-policy transformations', () => {

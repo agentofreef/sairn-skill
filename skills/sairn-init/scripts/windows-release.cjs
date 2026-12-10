@@ -300,13 +300,32 @@ function stageJcode(ctx, asset, file) {
   ctx.assertNative(file, ctx.arch);
 }
 
+function downloadJcode(ctx, asset, file) {
+  stageJcode(ctx, asset, file);
+  return { jcodeVersion: jcodeVersionOutput(ctx, file, asset.tag), jcodeTag: asset.tag, jcodeSha256: asset.binarySha256 };
+}
+
+function keepJcode(ctx, { file, sha256: expected, tag, versionOutput }, staged) {
+  if (typeof expected !== 'string' || !sha256.test(expected) || !upstreamJcodeVersion(versionOutput, tag)) {
+    throw rejected('The installed Jcode record is not an official Jcode.');
+  }
+  requirePath(ctx, file);
+  fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
+  requirePath(ctx, staged);
+  if (ctx.hash(staged) !== expected.toLowerCase()) throw rejected('The installed Jcode does not match its recorded SHA-256.');
+  ctx.assertNative(staged, ctx.arch);
+  return { jcodeVersion: versionOutput, jcodeTag: tag, jcodeSha256: expected.toLowerCase() };
+}
+
 function jcodeVersionOutput(ctx, file, tag) {
   const { status, stdout } = ctx.run(file, ['--no-update', '--no-selfdev', '--version'], { allowFailure: true });
   if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw rejected(`Jcode did not report the pinned official ${tag}.`);
   return stdout;
 }
 
-function stageRelease(ctx, plan) {
+// `jcode` is the official Jcode recorded by the previous verified install. It is copied as-is,
+// so an update never downloads or replaces it; without one, the pinned build is downloaded once.
+function stageRelease(ctx, plan, { jcode } = {}) {
   if (!releasePlans.has(plan) || plan.arch !== ctx.arch) throw new Error('Expected the validated release plan for this Windows architecture.');
   if (!Array.isArray(ctx.binFiles) || ctx.binFiles.length !== binFiles.length || !binFiles.every(name => ctx.binFiles.includes(name))) {
     throw new Error('Unexpected Runtime binary inventory.');
@@ -337,8 +356,7 @@ function stageRelease(ctx, plan) {
     ctx.assertNative(file, ctx.arch);
     assertSigner(ctx, file, runtime.signerSha256);
   }
-  stageJcode(ctx, plan.jcode, stagedJcode);
-  const jcodeVersion = jcodeVersionOutput(ctx, stagedJcode, plan.jcode.tag);
+  const staged = jcode ? keepJcode(ctx, jcode, stagedJcode) : downloadJcode(ctx, plan.jcode, stagedJcode);
   const entries = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject @([IO.Directory]::GetFileSystemEntries($env:SAIRN_RELEASE_BIN) | ForEach-Object { [IO.Path]::GetFileName($_) })', {
     SAIRN_RELEASE_BIN: bin,
   }));
@@ -347,7 +365,7 @@ function stageRelease(ctx, plan) {
   }
   const { desktopPins, tag: releaseTag, version } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, asset: desktop, desktopInstaller, version, releaseTag });
-  return { version, releaseTag, bin, jcodeVersion, jcodeTag: plan.jcode.tag, jcodeSha256: plan.jcode.binarySha256, desktopInstaller, desktopPins };
+  return { version, releaseTag, bin, ...staged, desktopInstaller, desktopPins };
 }
 
 function verifyInstalledDesktop(ctx, pins, version) {
