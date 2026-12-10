@@ -518,7 +518,7 @@ async function activateDesktop(ctx, remember) {
 }
 
 function updateResult(ctx, previous, current, rejectedRelease, { daemon, desktop = null, selected, updateCheck }) {
-  const noOp = updateCheck !== 'updated';
+  const noOp = updateCheck !== 'updated' && updateCheck !== 'installed-from-release';
   return {
     Status: 'verified', NoOp: noOp, Origin: current.releaseTag ? 'pinned-release' : 'local-source', Platform: ctx.arch,
     PreviousVersion: previous?.version ?? null, PreviousJcode: previous?.jcodeVersion ?? null, PreviousReleaseTag: previous?.releaseTag || null,

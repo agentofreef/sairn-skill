@@ -472,6 +472,8 @@ test('upgrades a separately registered 0.2.39 Desktop and installs the new Runti
   const oldPath = config.userPath.raw;
   const result = await run();
   assert.equal(result.UpdateCheck, 'installed-from-release');
+  assert.equal(result.NoOp, false);
+  assert.equal(result.ReleaseNotes, `${notesBase}/runtime-v${nextVersion}`);
   assert.equal(result.Version, nextVersion);
   assert.equal(result.Daemon.version, nextVersion);
   assert.equal(result.Desktop.window, true);
