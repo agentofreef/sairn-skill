@@ -13,11 +13,13 @@
     },
     "windows-arm64": {
       "name": "jcode-windows-aarch64.exe",
+      "size": 124368384,
       "sha256": "ffa9a7f48389842ec6a3b6f8fa35ff638b7ca34207deef0c6a99ef012b245b0d",
       "binary_sha256": "ffa9a7f48389842ec6a3b6f8fa35ff638b7ca34207deef0c6a99ef012b245b0d"
     },
     "windows-x64": {
       "name": "jcode-windows-x86_64.exe",
+      "size": 160230912,
       "sha256": "05935d02a00282775f21f1132211bd034acea3d2740e7af43313ba456624f4d5",
       "binary_sha256": "05935d02a00282775f21f1132211bd034acea3d2740e7af43313ba456624f4d5"
     }

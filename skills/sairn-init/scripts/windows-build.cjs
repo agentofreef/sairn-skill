@@ -253,7 +253,7 @@ function portableClang(ctx, opts) {
   const tar = join(ctx.windows.systemDir, 'tar.exe');
   checked(ctx, tar);
   console.error('Preparing the pinned LLVM ARM64 compiler in the private build directory.');
-  download(ctx, LLVM_ASSET, archive, 1200);
+  download(ctx, { ...LLVM_ASSET, urls: [LLVM_ASSET.url] }, archive, 1200);
   confirmDownloadedFile(ctx, archive, LLVM_ASSET.url, LLVM_ASSET.sha256);
   command(ctx, tar, ['-xf', archive, '-C', folder, '--no-same-owner', '--no-same-permissions', '--',
     ...LLVM_DRIVERS.map(name => `${LLVM}/bin/${name}`), `${LLVM}/lib/clang/23`],
