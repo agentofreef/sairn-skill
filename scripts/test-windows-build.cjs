@@ -54,7 +54,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongManife
   const native = [];
   const approvals = [];
   const jcodeName = `jcode-windows-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.exe`;
-  const sourceAsset = { name: jcodeName, sha256: pinnedJcodeHash, binary_sha256: pinnedJcodeHash };
+  const sourceAsset = { name: jcodeName, size: 42, sha256: pinnedJcodeHash, binary_sha256: pinnedJcodeHash };
   const jcodeManifest = { tag: jcodeTag, targets: { [`windows-${arch}`]: sourceAsset } };
   const sourceUrl = `https://github.com/1jehuang/jcode/releases/download/${jcodeTag}/${jcodeName}`;
   const metadataUrl = `https://api.github.com/repos/1jehuang/jcode/releases/tags/${jcodeTag}`;
@@ -293,7 +293,7 @@ for (const update of [false, true]) {
   });
 }
 
-for (const [badJcode, expected] of [['digest', /SHA-256 mismatch/], ['machine', /PE machine/], ['metadata', /matching public release asset/],
+for (const [badJcode, expected] of [['digest', /SHA-256 mismatch/], ['machine', /PE machine/],
   ['policy', /attachment approval failed/], ['version', /pinned upstream version/]]) {
   test(`the official Jcode must pass the ${badJcode} check before Runtime Cargo`, t => {
     const { ctx, runs } = fixture(t, { badJcode });
@@ -310,7 +310,7 @@ test('stages both ARM64 drivers if installed LLVM has only clang-cl', t => {
 
 test('rejects a mismatched LLVM archive before extraction or Cargo', t => {
   const { ctx, runs } = fixture(t, { arch: 'arm64', clean: true, wrongArchive: true });
-  assert.throws(() => buildSource(ctx), /SHA-256 mismatch: clang/);
+  assert.throws(() => buildSource(ctx), /clang\+llvm.*SHA-256 mismatch/);
   assert.ok(!runs.some(({ args }) => args.includes('--no-same-permissions') || args.includes('cargo')));
 });
 

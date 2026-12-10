@@ -46,7 +46,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   const ctx = {
     arch: 'x64', windows: { localAppData, userSid: 'fixture-sid', sessionId: 1 },
     plan: { source: { enabled: true, tag: `source-v${nextVersion}`, commit: nextCommit }, jcode: {
-      tag: jcodeTag, targets: { 'windows-x64': { name: 'jcode-windows-x86_64.exe', sha256: officialJcodeSha256, binary_sha256: officialJcodeSha256 } },
+      tag: jcodeTag, targets: { 'windows-x64': { name: 'jcode-windows-x86_64.exe', size: 160230912, sha256: officialJcodeSha256, binary_sha256: officialJcodeSha256 } },
     } },
     stage: path('update-stage'), programs: path('Programs'), runtimeDir: path('Programs', 'SAIRN'),
     desktopDir: path('SAIRN'), desktopExe: path('SAIRN', `${desktop}.exe`), stateDir: path('agent-social', 'runtime'),
