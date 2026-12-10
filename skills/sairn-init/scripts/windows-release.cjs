@@ -37,16 +37,6 @@ if ([IO.File]::GetAttributes($env:SAIRN_RELEASE_FILE) -band [IO.FileAttributes]'
     throw 'Expected a plain release file.'
 }`;
 
-const markZone = plainFile + String.raw`
-Set-Content -LiteralPath $env:SAIRN_RELEASE_FILE -Stream Zone.Identifier -Encoding Ascii -Value "[ZoneTransfer]$([char]13)$([char]10)ZoneId=3"
-`;
-
-const requireZone = String.raw`
-$zone = Get-Content -LiteralPath $env:SAIRN_RELEASE_FILE -Stream Zone.Identifier -Raw
-if ($zone -notmatch '(?m)^[ \t]*ZoneId[ \t]*=[ \t]*[34][ \t]*\r?$') {
-    throw 'Windows did not preserve the Internet download zone.'
-}`;
-
 const verifySigner = plainFile + String.raw`
 $signature = Get-AuthenticodeSignature -LiteralPath $env:SAIRN_RELEASE_FILE
 if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
@@ -59,65 +49,6 @@ try {
     if ($actual -ine $env:SAIRN_RELEASE_SIGNER) { 'mismatch' } else { 'valid' }
 } finally { $hash.Dispose() }
 `;
-
-const confirmAttachment = plainFile + String.raw`
-Add-Type -Language CSharp -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-namespace SairnSetup {
-    public static class ReleaseAttachment {
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetShellWindow();
-
-        [ComImport, Guid("4125dd96-e03a-4103-8f70-e0597d803b9c")]
-        private class AttachmentServices { }
-
-        [ComImport, Guid("73db1241-1e85-4581-8e4f-a81e1d0f8c57"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IAttachmentExecute {
-            void SetClientTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
-            void SetClientGuid(ref Guid guid);
-            void SetLocalPath([MarshalAs(UnmanagedType.LPWStr)] string path);
-            void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
-            void SetSource([MarshalAs(UnmanagedType.LPWStr)] string source);
-            void SetReferrer([MarshalAs(UnmanagedType.LPWStr)] string referrer);
-            [PreserveSig] int CheckPolicy();
-            void Prompt(IntPtr parent, int prompt, out int action);
-            void Save();
-        }
-
-        public static void Confirm(string path, string source, bool archive) {
-            var attachment = (IAttachmentExecute)new AttachmentServices();
-            var step = "SetClientTitle";
-            try {
-                attachment.SetClientTitle("SAIRN Setup");
-                step = "SetLocalPath";
-                attachment.SetLocalPath(path);
-                step = "SetSource";
-                attachment.SetSource(source);
-                var policy = attachment.CheckPolicy();
-                if (policy == 1) {
-                    int action;
-                    step = "Prompt";
-                    var parent = GetShellWindow();
-                    if (parent == IntPtr.Zero) throw new InvalidOperationException("Windows attachment approval requires the signed-in Desktop.");
-                    var approvedAction = archive ? 1 : 2;
-                    attachment.Prompt(parent, approvedAction, out action);
-                    if (action != approvedAction) throw new InvalidOperationException("Windows attachment prompt was not accepted.");
-                } else if (policy != 0) {
-                    throw new InvalidOperationException("Windows blocked this attachment (CheckPolicy: 0x" + policy.ToString("X8") + ").");
-                }
-                step = "Save";
-                attachment.Save();
-            } catch (ArgumentException failure) {
-                throw new InvalidOperationException("Windows attachment " + step + " rejected its input.", failure);
-            } finally { Marshal.FinalReleaseComObject(attachment); }
-        }
-    }
-}
-'@
-[SairnSetup.ReleaseAttachment]::Confirm($env:SAIRN_RELEASE_FILE, $env:SAIRN_RELEASE_URL, $env:SAIRN_RELEASE_FILE -match '\.(tar\.xz|zip)$')
-` + requireZone;
 
 const extractRuntime = plainFile + String.raw`
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -182,7 +113,7 @@ foreach ($hive in 'LocalMachine', 'CurrentUser') {
 if ($found) { 'present' } else { 'absent' }
 `;
 
-const installNsis = 'try {' + plainFile + requireZone + verifyDesktopDir + String.raw`
+const installNsis = 'try {' + plainFile + verifyDesktopDir + String.raw`
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($identity.User.Value -cne $env:SAIRN_RELEASE_USER -or !$session -or
@@ -344,18 +275,6 @@ function assertSigner(ctx, file, signer) {
   if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
 
-function checkAttachment(ctx, command, file, url, expectedHash) {
-  try {
-    requirePath(ctx, file);
-    ps(ctx, command, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_URL: url }, { timeout: 300_000 });
-    if (expectedHash !== undefined) assertHash(ctx, file, expectedHash);
-  } catch (error) {
-    throw Object.assign(new Error(`Windows attachment approval failed for ${win32.basename(file)}: ${error.message}`, { cause: error }), {
-      policyBlocked: true,
-    });
-  }
-}
-
 // Try each release location in order. curl overwrites the destination, so a partial
 // file from a failed location never survives a later successful one.
 function download(ctx, asset, destination, seconds = 300) {
@@ -371,32 +290,20 @@ function download(ctx, asset, destination, seconds = 300) {
       failures.push(`${url} (SHA-256 mismatch)`);
       continue;
     }
-    checkAttachment(ctx, markZone, destination, url);
-    assertHash(ctx, destination, asset.sha256);
     return url;
   }
   throw rejected(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
 }
 
-function confirmDownloadedFile(ctx, file, url, expected = ctx.hash(file)) {
-  if (!/\.(?:tar\.xz|zip)$/i.test(file)) checkAttachment(ctx, markZone, file, url, expected);
-  checkAttachment(ctx, confirmAttachment, file, url, expected);
-}
-
 function stageJcode(ctx, asset, file) {
-  const url = download(ctx, asset, file);
+  download(ctx, asset, file);
   ctx.assertNative(file, ctx.arch);
-  checkAttachment(ctx, confirmAttachment, file, url, asset.binarySha256);
 }
 
 function jcodeVersionOutput(ctx, file, tag) {
   const { status, stdout } = ctx.run(file, ['--no-update', '--no-selfdev', '--version'], { allowFailure: true });
   if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw rejected(`Jcode did not report the pinned official ${tag}.`);
   return stdout;
-}
-
-function stageSourceJcode(ctx, file) {
-  stageJcode(ctx, upstreamJcodePin(ctx.arch, ctx.plan?.jcode), file);
 }
 
 function stageRelease(ctx, plan) {
@@ -418,23 +325,17 @@ function stageRelease(ctx, plan) {
   const archive = win32.join(root, runtime.name);
   const desktopInstaller = win32.join(root, desktop.name);
   const stagedJcode = win32.join(bin, 'jcode.exe');
-  const runtimeUrl = download(ctx, runtime, archive);
-  const desktopUrl = download(ctx, desktop, desktopInstaller);
+  download(ctx, runtime, archive);
+  download(ctx, desktop, desktopInstaller);
   assertSigner(ctx, desktopInstaller, desktop.signerSha256);
   assertHash(ctx, archive, runtime.sha256);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
   if (zipError) throw rejected(zipError);
-  const attachments = [
-    [desktopInstaller, desktopUrl, desktop.sha256],
-  ];
   for (const name of runtimeFiles) {
     const file = win32.join(bin, name);
     requirePath(ctx, file);
-    const hash = ctx.hash(file);
     ctx.assertNative(file, ctx.arch);
     assertSigner(ctx, file, runtime.signerSha256);
-    checkAttachment(ctx, markZone, file, runtimeUrl, hash);
-    attachments.push([file, runtimeUrl, hash]);
   }
   stageJcode(ctx, plan.jcode, stagedJcode);
   const jcodeVersion = jcodeVersionOutput(ctx, stagedJcode, plan.jcode.tag);
@@ -444,7 +345,6 @@ function stageRelease(ctx, plan) {
   if (!Array.isArray(entries) || entries.length !== binFiles.length || !binFiles.every(name => entries.includes(name))) {
     throw rejected('Unexpected contents in the staged bin directory.');
   }
-  for (const [file, url, hash] of attachments) checkAttachment(ctx, confirmAttachment, file, url, hash);
   const { desktopPins, tag: releaseTag, version } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, asset: desktop, desktopInstaller, version, releaseTag });
   return { version, releaseTag, bin, jcodeVersion, jcodeTag: plan.jcode.tag, jcodeSha256: plan.jcode.binarySha256, desktopInstaller, desktopPins };
@@ -520,5 +420,5 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
   return win32.join(ctx.desktopDir, 'sairn-desktop.exe');
 }
 
-module.exports = { releasePlan, pinnedRelease, curl, stageRelease, verifyInstalledDesktop, installDesktop, download, confirmDownloadedFile,
-  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, stageSourceJcode, assertSigner, rejected };
+module.exports = { releasePlan, pinnedRelease, curl, stageRelease, verifyInstalledDesktop, installDesktop,
+  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, rejected };
