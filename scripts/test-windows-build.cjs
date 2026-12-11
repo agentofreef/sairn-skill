@@ -7,7 +7,7 @@ const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const { ensureRuntimeTools } = require('../skills/sairn-init/scripts/windows-build.cjs');
 
-function fixture(t, { arch = 'x64', clean = false, untrustedSource = false, unsignedGit = false } = {}) {
+function fixture(t, { arch = 'x64', clean = false, nonStandardGit = false, gitVersion = 'git version 2.56.1.windows.2' } = {}) {
   const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'sairn build 漢 '));
   const install = join(root, 'Program Files');
   const system = join(root, 'Windows', 'System32');
@@ -24,7 +24,7 @@ function fixture(t, { arch = 'x64', clean = false, untrustedSource = false, unsi
     fs.writeFileSync(path, data);
   };
   const addTools = {
-    'Git.Git': () => file(git),
+    'Git.Git': () => file(nonStandardGit ? join(root, 'Tools', 'Git', 'bin', 'git.exe') : git),
     'Microsoft.EdgeWebView2Runtime': () => { hasWebview.value = true; },
   };
   for (const dir of [roaming, programData]) fs.mkdirSync(dir, { recursive: true });
@@ -41,16 +41,11 @@ function fixture(t, { arch = 'x64', clean = false, untrustedSource = false, unsi
       assert.ok(info && !info.isSymbolicLink(), `unsafe fixture path: ${path}`);
       return true;
     },
-    ps(inline, env = {}) {
-      assert.doesNotMatch(inline, /\.ps1|ExecutionPolicy|Unblock-File/i);
+    ps(inline) {
+      assert.doesNotMatch(inline, /\.ps1|ExecutionPolicy|Unblock-File|Get-AuthenticodeSignature/i);
       assert.ok(!inline.includes(root));
       if (inline.includes('GetFolderPath')) return JSON.stringify({ profile, roaming, programData });
       if (inline.includes('DesktopAppInstaller')) return winget;
-      if (inline.includes('Get-AuthenticodeSignature')) {
-        assert.match(inline, /GetNameInfo\('SimpleName',\$false\) -ceq 'Johannes Schindelin'/);
-        assert.equal(env.SAIRN_BUILD_FILE, git);
-        return unsignedGit ? '' : 'yes';
-      }
       if (inline.includes('Registry32')) return hasWebview.value ? 'yes' : '';
       assert.fail('unexpected inline PowerShell query');
     },
@@ -61,28 +56,42 @@ function fixture(t, { arch = 'x64', clean = false, untrustedSource = false, unsi
       runs.push({ exe, args });
       const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
       if (exe === winget) {
-        if (args[0] === 'source') return ok(JSON.stringify({ Name: 'winget', Type: 'Microsoft.PreIndexed.Package',
-          Arg: untrustedSource ? 'https://example.invalid/' : 'https://cdn.winget.microsoft.com/cache' }));
         assert.deepEqual(args.slice(0, 7), ['install', '--id', args[2], '--exact', '--source', 'winget', '--no-upgrade']);
         addTools[args[2]]();
         return ok();
       }
-      if (exe === git) return ok('git version 2.56.1.windows.2');
+      if (exe === git) return ok(gitVersion);
       assert.fail(`unexpected executable: ${exe}`);
     },
   };
   return { ctx, runs, git };
 }
 
-test('does not recover from an unsigned Git binary or a substituted WinGet source', async t => {
-  await t.test('unsigned Git is never run', t => {
-    const { ctx, runs } = fixture(t, { unsignedGit: true });
-    assert.throws(() => ensureRuntimeTools(ctx), /validly signed Git/);
-    assert.equal(runs.length, 0);
+test('uses Git for Windows from a standard location without a signature check', t => {
+  const { ctx, runs, git } = fixture(t);
+  assert.deepEqual(ensureRuntimeTools(ctx), { git });
+  assert.deepEqual(runs.map(({ exe, args }) => [exe, ...args]), [[git, '--version']]);
+});
+
+test('installs missing prerequisites with --source winget without inspecting that source, so a mirror works', t => {
+  const { ctx, runs, git } = fixture(t, { clean: true });
+  assert.deepEqual(ensureRuntimeTools(ctx), { git });
+  assert.deepEqual(runs.filter(({ args }) => args[0] === 'install').map(({ args }) => args[2]), ['Git.Git', 'Microsoft.EdgeWebView2Runtime']);
+  assert.ok(!runs.some(({ args }) => args[0] === 'source'));
+});
+
+test('Git for Windows must be in a standard location and report a Git for Windows version', async t => {
+  await t.test('a Git installed elsewhere is not used', t => {
+    const { ctx } = fixture(t, { clean: true, nonStandardGit: true });
+    assert.throws(() => ensureRuntimeTools(ctx), /not found in a standard install location/);
   });
-  await t.test('substituted WinGet source cannot install anything', t => {
-    const { ctx, runs } = fixture(t, { clean: true, untrustedSource: true });
-    assert.throws(() => ensureRuntimeTools(ctx), /not the official Microsoft community source/);
-    assert.ok(!runs.some(({ args }) => args[0] === 'install'));
+  await t.test('a Git that does not report a Git for Windows version is refused', t => {
+    const { ctx } = fixture(t, { gitVersion: 'git version 2.45.0' });
+    assert.throws(() => ensureRuntimeTools(ctx), /could not verify the Git for Windows version/);
+  });
+  await t.test('an update does not install a missing Git', t => {
+    const { ctx, runs } = fixture(t, { clean: true });
+    assert.throws(() => ensureRuntimeTools(ctx, { update: true }), /repair the standard Git for Windows/);
+    assert.equal(runs.length, 0);
   });
 });
