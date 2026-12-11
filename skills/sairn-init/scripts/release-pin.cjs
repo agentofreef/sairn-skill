@@ -46,15 +46,13 @@ function digest(value, label) {
   if (typeof value !== 'string' || !sha256.test(value)) fail(`${label} must be a lowercase SHA-256`);
 }
 
-function asset(value, name, label, { windows, receipt }) {
-  const signers = windows ? ['signerSha256', ...(receipt ? ['appSignerSha256', 'uninstallerSignerSha256'] : [])] : [];
+function asset(value, name, label, receipt) {
   const hashes = receipt ? ['appSha256', 'uninstallerSha256', 'noticeSha256'] : [];
-  only(value, label, ['name', 'size', 'sha256', ...(receipt ? ['uninstallKey'] : []), ...hashes, ...signers]);
+  only(value, label, ['name', 'size', 'sha256', ...(receipt ? ['uninstallKey'] : []), ...hashes]);
   if (value.name !== name) fail(`${label}.name must be ${name}`);
   if (!Number.isSafeInteger(value.size) || value.size < 1 || value.size > maxSize) fail(`${label}.size is out of range`);
   digest(value.sha256, `${label}.sha256`);
   for (const key of hashes) digest(value[key], `${label}.${key}`);
-  for (const key of signers) if (Object.hasOwn(value, key)) digest(value[key], `${label}.${key}`);
   if (receipt && value.uninstallKey !== 'SAIRN') fail(`${label}.uninstallKey must be SAIRN`);
 }
 
@@ -81,9 +79,8 @@ function parsePin(value) {
   for (const [target, entry] of Object.entries(pin.targets)) {
     only(entry, target, ['runtime', 'desktop']);
     const names = expectedAssetNames(target);
-    const windows = target.startsWith('windows-');
-    asset(entry.runtime, names.runtime, `${target}.runtime`, { windows, receipt: false });
-    asset(entry.desktop, names.desktop, `${target}.desktop`, { windows, receipt: windows });
+    asset(entry.runtime, names.runtime, `${target}.runtime`, false);
+    asset(entry.desktop, names.desktop, `${target}.desktop`, target.startsWith('windows-'));
   }
   return freeze(pin);
 }

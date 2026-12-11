@@ -22,20 +22,12 @@ function localAsset(dir, name) {
   return { name, size: bytes.length, sha256: sha256(bytes) };
 }
 
-function optional(target, key, value) {
-  if (value !== undefined && value !== null) target[key] = lower(value);
-}
-
-function addWindowsPins(runtime, desktop, entry = {}) {
+function addWindowsPins(desktop, entry = {}) {
   const pins = entry.Desktop ?? {};
   Object.assign(desktop, {
     uninstallKey: pins.UninstallKey, appSha256: lower(pins.AppSha256),
     uninstallerSha256: lower(pins.UninstallerSha256), noticeSha256: lower(pins.NoticeSha256),
   });
-  optional(desktop, 'signerSha256', pins.SignerSha256);
-  optional(desktop, 'appSignerSha256', pins.AppSignerSha256);
-  optional(desktop, 'uninstallerSignerSha256', pins.UninstallerSignerSha256);
-  optional(runtime, 'signerSha256', entry.Runtime?.SignerSha256);
 }
 
 export async function buildPin({ version, dir, fetchBytes }) {
@@ -46,7 +38,7 @@ export async function buildPin({ version, dir, fetchBytes }) {
     const names = expectedAssetNames(target);
     const runtime = localAsset(dir, names.runtime);
     const desktop = localAsset(dir, names.desktop);
-    if (target.startsWith('windows-')) addWindowsPins(runtime, desktop, manifest.windows?.[target.slice('windows-'.length)]);
+    if (target.startsWith('windows-')) addWindowsPins(desktop, manifest.windows?.[target.slice('windows-'.length)]);
     draft.targets[target] = { runtime, desktop };
   }
   const pin = parsePin(draft);
