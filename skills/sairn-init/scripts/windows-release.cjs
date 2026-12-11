@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const { join, win32 } = require('node:path');
-const { readPin, assetUrls } = require('./release-pin.cjs');
+const { readPin, assetUrls, cloudflareRelease } = require('./release-pin.cjs');
 
 const repository = 'agentofreef/sairn-skill';
 const releasePage = `https://github.com/${repository}/releases`;
@@ -161,8 +161,9 @@ function upstreamJcodePin(arch, manifest) {
   if (!Number.isSafeInteger(target.size) || target.size <= 0 || target.size > 256 * 1024 * 1024) {
     throw new Error(`No pinned official Jcode executable size for Windows ${arch}.`);
   }
-  const url = `https://github.com/${jcodeRepository}/releases/download/${tag}/${name}`;
-  return { tag, name, urls: [url], size: target.size, sha256: downloadHash, binarySha256 };
+  // The SAIRN release site keeps a copy of each pinned official Jcode; Jcode's own release is the fallback.
+  const urls = [`${cloudflareRelease}jcode/${tag}/${name}`, `https://github.com/${jcodeRepository}/releases/download/${tag}/${name}`];
+  return { tag, name, urls, size: target.size, sha256: downloadHash, binarySha256 };
 }
 
 function upstreamJcodeVersion(value, tag) {
