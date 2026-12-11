@@ -56,10 +56,9 @@ impl fmt::Display for TurnError {
                 "workspace-read requires a locally authorized committed worktree"
             }
             Self::ToolUnavailable => "the isolated Codex workspace-read tool is unavailable",
-            Self::JcodeStockRequired if cfg!(windows) => {
-                "Jcode must be the pinned SAIRN Windows executable installed by sairn-init"
+            Self::JcodeStockRequired => {
+                "the configured Jcode executable is missing, unreadable or not safe to run"
             }
-            Self::JcodeStockRequired => "Jcode must be the official macOS v1.4.0 executable",
             Self::Relay => "could not start the isolated Codex model relay",
             Self::Execution => "the configured agent harness did not return a successful turn",
             Self::TimedOut => "isolated Codex turn timed out",

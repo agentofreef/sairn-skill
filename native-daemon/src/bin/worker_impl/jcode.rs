@@ -176,22 +176,19 @@ pub(crate) mod bridge;
 #[cfg(target_os = "macos")]
 mod darwin {
     use super::{Path, TurnError, session_id};
-    use sha2::{Digest, Sha256};
     use std::{
         fs::{self, OpenOptions},
-        io::{Read as _, Write},
+        io::Write,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
     use tokio::process::Command;
 
     const PROFILE: &str = "sairn-runtime";
-    const STOCK_1_4_MACOS: [&str; 2] = [
-        "85b990e267e90a425b328444371be6c0c4501e45078562c2aa2149c7570d966d",
-        "46d7e4c0772d7d8c4dc0ff2151f3a6cdd127e525ab300af5a0f9e4001d1f1794",
-    ];
-    const BUILT_JCODE_SHA256: Option<&str> = option_env!("SAIRN_MACOS_JCODE_SHA256");
     const BINARY_CAP: u64 = 256 << 20;
 
+    /// Any Jcode build the person already has may run; SAIRN no longer pins one. The executable
+    /// must still be a regular file owned by the user or root, not group- or world-writable,
+    /// not set-id, with one link and within the size cap.
     pub(crate) async fn verify_stock(path: &Path) -> Result<(), TurnError> {
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -210,18 +207,7 @@ mod darwin {
             {
                 return Err(TurnError::JcodeStockRequired);
             }
-            let mut digest = Sha256::new();
-            let len =
-                std::io::copy(&mut file.take(BINARY_CAP + 1), &mut digest).map_err(invalid)?;
-            let hex = format!("{:x}", digest.finalize());
-            if len == info.len()
-                && (BUILT_JCODE_SHA256 == Some(hex.as_str())
-                    || STOCK_1_4_MACOS.contains(&hex.as_str()))
-            {
-                Ok(())
-            } else {
-                Err(TurnError::JcodeStockRequired)
-            }
+            Ok(())
         })
         .await
         .map_err(|_| TurnError::JcodeStockRequired)?

@@ -17,7 +17,6 @@ use agent_social_local_ipc::{
 use agent_social_runtime::llm::{Provider, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -39,7 +38,6 @@ use uuid::Uuid;
 mod relay;
 
 const PROFILE: &str = "sairn-runtime";
-const WINDOWS_JCODE_SHA256: Option<&str> = option_env!("SAIRN_WINDOWS_JCODE_SHA256");
 const BINARY_CAP: u64 = 256 << 20;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -268,12 +266,11 @@ fn open_binary(path: &Path) -> Result<File, TurnError> {
     Ok(file)
 }
 
+/// Any Jcode build the person already has may run; SAIRN no longer pins one. Only the size is bounded.
 fn verify_binary(file: &File) -> Result<(), TurnError> {
-    let expected = WINDOWS_JCODE_SHA256.ok_or(TurnError::JcodeStockRequired)?;
-    let mut digest = Sha256::new();
-    let count = io::copy(&mut file.take(BINARY_CAP + 1), &mut digest)
+    let count = io::copy(&mut file.take(BINARY_CAP + 1), &mut io::sink())
         .map_err(|_| TurnError::JcodeStockRequired)?;
-    if count > BINARY_CAP || format!("{:x}", digest.finalize()) != expected {
+    if count > BINARY_CAP {
         return Err(TurnError::JcodeStockRequired);
     }
     Ok(())

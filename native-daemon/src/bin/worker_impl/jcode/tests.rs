@@ -42,9 +42,10 @@ async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
     let binary = Path::new("/usr/bin/true");
     let https = format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n");
     put(&provider, &https);
+    // Any Jcode build may run: an ordinary system executable passes the executable check.
     assert_eq!(
         validate_setup(binary, &provider, &runtime, &repo, false).await,
-        Err(TurnError::JcodeStockRequired)
+        Ok(())
     );
     for root in [&runtime, &repo] {
         let inside = root.join("relay.env");
@@ -74,7 +75,28 @@ async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
 }
 
 #[tokio::test]
-async fn non_stock_executable_is_rejected_before_turn_state_exists() {
+async fn any_owned_regular_executable_is_accepted_but_unsafe_files_are_not() {
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let binary = root.path().join("jcode");
+    fs::copy("/usr/bin/true", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(verify_stock(&binary).await, Ok(()));
+    for mode in [0o775, 0o757, 0o4755] {
+        fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(verify_stock(&binary).await, Err(TurnError::JcodeStockRequired), "{mode:o}");
+    }
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = root.path().join("jcode-link");
+    symlink(&binary, &linked).unwrap();
+    assert_eq!(verify_stock(&linked).await, Err(TurnError::JcodeStockRequired));
+    let hard = root.path().join("jcode-hard");
+    fs::hard_link(&binary, &hard).unwrap();
+    assert_eq!(verify_stock(&binary).await, Err(TurnError::JcodeStockRequired));
+    assert_eq!(verify_stock(&root.path().join("missing")).await, Err(TurnError::JcodeStockRequired));
+}
+
+#[tokio::test]
+async fn unsafe_executable_is_rejected_before_turn_state_exists() {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let runtime = root.path().join("runtime");
     let repo = root.path().join("repo");
@@ -83,12 +105,15 @@ async fn non_stock_executable_is_rejected_before_turn_state_exists() {
     for directory in [&runtime, &repo] {
         fs::create_dir(directory).unwrap();
     }
+    let unsafe_binary = root.path().join("group-writable-jcode");
+    fs::copy("/usr/bin/true", &unsafe_binary).unwrap();
+    fs::set_permissions(&unsafe_binary, fs::Permissions::from_mode(0o775)).unwrap();
     put(
         &provider,
         format!("OPENAI_BASE_URL=https://provider.invalid/v1\nOPENAI_TOKEN={KEY}\n"),
     );
     let turn = Turn {
-        executable: Path::new("/usr/bin/true"),
+        executable: &unsafe_binary,
         workspace: None,
         snapshot: None,
         state: &route,
@@ -96,9 +121,10 @@ async fn non_stock_executable_is_rejected_before_turn_state_exists() {
         previous: None,
         prompt: FIRST_PROMPT,
     };
+    // The executable path check refuses a group-writable file before verify_stock runs.
     assert_eq!(
         run(turn, WorkspaceAccess::None, &runtime, &repo, false).await,
-        Err(TurnError::JcodeStockRequired)
+        Err(TurnError::Isolation)
     );
     assert!(fs::read_dir(&runtime).unwrap().next().is_none());
 }

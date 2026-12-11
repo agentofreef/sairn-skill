@@ -102,15 +102,16 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
     let layout = Layout::new();
     let raw = config("http://127.0.0.1:8088/v1", FIXTURE_KEY);
     write_private(&layout.provider, raw.as_bytes()).unwrap();
-    write_private(&layout.binary, b"not the pinned executable").unwrap();
+    write_private(&layout.binary, b"any Jcode build").unwrap();
     let boundary = Boundary::open(&layout.runtime, &layout.repo, Some(&layout.checkout)).unwrap();
     assert_eq!(
         boundary.provider(&layout.provider, true).unwrap().model,
         "fixture-model"
     );
+    // SAIRN no longer pins one Jcode build: any executable outside the blocked roots is accepted.
     assert_eq!(
         verify_binary(&boundary.executable(&layout.binary).unwrap().file),
-        Err(TurnError::JcodeStockRequired)
+        Ok(())
     );
     assert!(boundary.turn_state(&layout.state).is_ok());
     assert!(fs::rename(&layout.checkout, layout.runtime.join("renamed-checkout")).is_err());
@@ -138,14 +139,14 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
 }
 
 #[tokio::test]
-async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
+async fn accepts_any_jcode_build_but_refuses_unsafe_prompts_and_workspace_tools() {
     let layout = Layout::new();
     write_private(
         &layout.provider,
         config("https://models.example/v1", "fixture-key").as_bytes(),
     )
     .unwrap();
-    write_private(&layout.binary, b"wrong executable").unwrap();
+    write_private(&layout.binary, b"another Jcode build").unwrap();
     assert_eq!(
         validate_setup(
             &layout.binary,
@@ -155,18 +156,7 @@ async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
             false
         )
         .await,
-        Err(TurnError::JcodeStockRequired)
-    );
-    assert_eq!(
-        crate::jcode::run(
-            layout.turn("synthetic", None),
-            WorkspaceAccess::None,
-            &layout.runtime,
-            &layout.repo,
-            false
-        )
-        .await,
-        Err(TurnError::JcodeStockRequired)
+        Ok(())
     );
     for access in [WorkspaceAccess::Read, WorkspaceAccess::Full] {
         assert_eq!(
