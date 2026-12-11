@@ -102,6 +102,9 @@ impl IntoResponse for Failure {
             "invalid_jcode_env_file" => {
                 "Check --jcode-env-file: use an absolute path to a private provider file outside the workspace and runtime."
             }
+            "invalid_jcode_executable" => {
+                "Cannot use the selected Jcode executable. Check its path and permissions, or select another executable with --jcode."
+            }
             "agent_credential_unavailable" if self.connection_id.is_some() => {
                 "The Agent grant exists but its credential is unavailable. Check the grant before adopting an explicitly issued replacement."
             }

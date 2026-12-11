@@ -254,14 +254,14 @@ async fn start_serve(socket: &Socket, mut serve: Command) -> Result<Server, Turn
             Ok(())
         });
     }
-    let child = serve.spawn().map_err(|_| TurnError::Isolation)?;
+    let child = serve.spawn().map_err(|_| TurnError::JcodeExecutable)?;
     let pid = child.id().ok_or(TurnError::Isolation)?;
     let process = ServerProcess { child, pid };
     drop(signal);
     let ready = timeout(CONTROL_TIMEOUT, readiness.read_u8())
         .await
         .map_err(|_| TurnError::Isolation)?
-        .map_err(|_| TurnError::Isolation)?;
+        .map_err(|_| TurnError::Execution)?;
     if ready != b'R' {
         return Err(TurnError::Isolation);
     }
@@ -914,10 +914,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "opt-in official Jcode 1.4.0; private socket and synthetic relay only"]
+    #[ignore = "opt-in Jcode executable; private socket and synthetic relay only"]
     async fn official_private_serve_connection_requires_its_ready_socket_and_peer() {
         let binary = fs::canonicalize(crate::jcode::tests::stock()).unwrap();
-        super::super::verify_stock(&binary).await.unwrap();
         let binary = binary.to_str().unwrap();
         let home = tempfile::tempdir_in("/private/tmp").unwrap();
         let scratch = tempfile::tempdir_in("/private/tmp").unwrap();

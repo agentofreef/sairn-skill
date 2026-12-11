@@ -775,8 +775,12 @@ fn harness_executable(program: &str) -> Option<PathBuf> {
         if !path.extension()?.eq_ignore_ascii_case("exe") {
             return None;
         }
-        let resolved = path.canonicalize().ok()?;
-        resolved.is_file().then_some(resolved)
+        let selected = if path.is_absolute() {
+            path
+        } else {
+            std::path::absolute(path).ok()?
+        };
+        selected.is_file().then_some(selected)
     };
     let path = Path::new(program);
     if path.components().count() != 1 || program.contains(['\\', '/']) {
@@ -1193,6 +1197,26 @@ fn sync_report(value: Value, scope: &Scope, prompt: bool) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn harness_selection_preserves_the_path_for_worker_validation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let actual = scratch.path().join("installed");
+        std::fs::create_dir(&actual).unwrap();
+        std::fs::write(actual.join("jcode.exe"), b"fixture").unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(scratch.path())
+            .args(["/D", "/C", "mklink", "/J", "selected", "installed"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let selected = scratch.path().join("selected").join("jcode.exe");
+        assert_eq!(
+            harness_executable(selected.to_str().unwrap()),
+            Some(selected)
+        );
+    }
 
     #[test]
     fn inbox_list_uses_saved_human_scope_and_paging() {

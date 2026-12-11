@@ -1,6 +1,5 @@
 const assert = require('node:assert/strict');
 const { execFile, spawn } = require('node:child_process');
-const { createHash } = require('node:crypto');
 const { existsSync } = require('node:fs');
 const { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
 const { createServer } = require('node:http');
@@ -8,7 +7,6 @@ const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { promisify } = require('node:util');
-const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const execute = promisify(execFile);
 const id = (prefix, value) => `${prefix}_${value.toString(16).padStart(32, '0')}`;
@@ -58,12 +56,10 @@ async function waitFor(label, condition, failures, timeout = 30000) {
 
 async function main() {
   assert.equal(process.platform, 'win32');
-  const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch] = process.argv.slice(2);
+  const [binArg, jcodeArg, version, architecture = process.arch] = process.argv.slice(2);
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
-  assert.ok(binArg && jcodeArg && version && machine && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
-    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64]');
-  const jcodePin = upstreamJcodePin(architecture, readJcodeManifest());
-  assert.equal(jcodeSha256.toLowerCase(), jcodePin.binarySha256, 'Expected the official Jcode release pin');
+  assert.ok(binArg && jcodeArg && version && machine,
+    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION [arm64|x64]');
   const bin = resolve(binArg);
   const cliPath = join(bin, 'sairn.exe');
   const daemonPath = join(bin, 'agent-social-runtime.exe');
@@ -77,9 +73,6 @@ async function main() {
     const bytes = await readFile(path);
     assert.equal(bytes.toString('ascii', 0, 2), 'MZ');
     assert.equal(bytes.readUInt16LE(bytes.readUInt32LE(0x3c) + 4), machine, `Not Windows ${architecture}: ${path}`);
-    if (path === jcode) {
-      assert.equal(createHash('sha256').update(bytes).digest('hex'), jcodeSha256.toLowerCase());
-    }
   }
   const root = await mkdtemp(join(tmpdir(), 'sairn-windows-runtime-'));
   const config = join(root, 'private config');
@@ -283,8 +276,6 @@ async function main() {
       const { stdout } = await execute(path, ['--version'], { windowsHide: true, timeout: 10000 });
       assert.equal(stdout.trim(), expected, `Wrong version: ${path}`);
     }
-    const jcodeVersion = await execute(jcode, ['--no-update', '--no-selfdev', '--version'], { windowsHide: true, timeout: 10000 });
-    assert.ok(upstreamJcodeVersion(jcodeVersion.stdout.trim(), jcodePin.tag), 'Jcode did not report the pinned official version');
     assert.equal((await cli(['version'])).version, version);
     daemon = spawn(daemonPath, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     daemon.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-5000); });
@@ -300,7 +291,7 @@ async function main() {
     await assert.rejects(execute(daemonPath, ['serve', '--state-dir', duplicate], { env, timeout: 5000, windowsHide: true }),
       error => typeof error.code === 'number' && /holds the machine lock/.test(error.stderr));
     await assert.rejects(access(duplicate), { code: 'ENOENT' });
-    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, pinned official Jcode, IPC v1, machine singleton.`);
+    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, IPC v1, machine singleton.`);
 
     assert.equal((await cli(['auth', 'login'])).user.id, owner);
     await mkdir(repo);

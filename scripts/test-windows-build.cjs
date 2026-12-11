@@ -237,7 +237,7 @@ function fixture(t, { arch = 'x64', clean = false, wrongTag = false, wrongManife
         for (const name of apps) file(join(env.CARGO_TARGET_DIR, triple, 'release', `${name}.exe`), name);
         assert(!apps.includes('jcode'));
         if (apps.includes('agent-social-worker')) {
-          assert.equal(env.SAIRN_WINDOWS_JCODE_SHA256, hash(join(stage, 'source-build', 'bin', 'jcode.exe')));
+          assert.equal(env.SAIRN_WINDOWS_JCODE_SHA256, undefined);
           assert.equal(env.JCODE_BUILD_SEMVER, undefined);
         }
         return ok();

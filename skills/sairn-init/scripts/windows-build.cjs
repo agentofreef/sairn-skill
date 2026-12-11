@@ -378,7 +378,7 @@ function buildSource(ctx, { update = false } = {}) {
   stageSourceJcode(ctx, jcodeExe);
   const jcodeVersion = command(ctx, jcodeExe, ['--no-update', '--no-selfdev', '--version'], opts);
   if (!upstreamJcodeVersion(jcodeVersion, jcodeAsset.tag)) throw new Error('The staged Jcode does not report the pinned upstream version.');
-  if (ctx.hash(jcodeExe) !== jcodeAsset.binarySha256) throw new Error('The staged Jcode hash changed before the Worker build.');
+  if (ctx.hash(jcodeExe) !== jcodeAsset.binarySha256) throw new Error('The staged Jcode hash changed after its version check.');
 
   const { rustup, visualStudio, clang } = compiler(ctx, opts, known.profile);
   Object.assign(env, visualStudio.env);
@@ -396,15 +396,14 @@ function buildSource(ctx, { update = false } = {}) {
   if (!rustVersion.includes(`host: ${triple}`) || !rustVersion.includes(`release: ${RUST}`)) {
     throw new Error('Rustup did not provide the pinned native MSVC toolchain.');
   }
-  const cargo = (crate, args, buildVariables = env) => {
+  const cargo = (crate, args) => {
     const manifest = join(crate, 'Cargo.toml');
     checked(ctx, manifest);
     command(ctx, rustup, ['run', toolchain, 'cargo', 'build', '--locked', '--release', '--target', triple,
-      '--manifest-path', manifest, ...args], { ...long, cwd: cargoBase(ctx), env: buildVariables });
+      '--manifest-path', manifest, ...args], { ...long, cwd: cargoBase(ctx) });
   };
   const built = join(env.CARGO_TARGET_DIR, triple, 'release');
-  cargo(join(kit, 'native-daemon'), ['--features', 'native-worker', '--bin', 'agent-social-runtime', '--bin', 'agent-social-worker'],
-    { ...env, SAIRN_WINDOWS_JCODE_SHA256: jcodeAsset.binarySha256 });
+  cargo(join(kit, 'native-daemon'), ['--features', 'native-worker', '--bin', 'agent-social-runtime', '--bin', 'agent-social-worker']);
   cargo(join(kit, 'native-cli'), ['--bin', 'sairn']);
   for (const name of ctx.binFiles) {
     if (name === 'jcode.exe') continue;

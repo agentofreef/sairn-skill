@@ -114,7 +114,7 @@ pub(crate) fn manage(
             request.publish_before.ok_or(SetError::Invalid)?,
         );
     }
-    let mut options: Options =
+    let options: Options =
         serde_json::from_str(request.options.get()).map_err(|_| SetError::Invalid)?;
     let exact = !options.connection_id.is_empty();
     if !(add || request.action == "prepare")
@@ -161,36 +161,29 @@ pub(crate) fn manage(
                 && options.codex_env_file.as_os_str().is_empty() =>
         {
             if !options.jcode.is_absolute() {
-                return Err(SetError::Invalid);
+                return Err(SetError::InvalidJcodeExecutable);
             }
-            options.jcode = options
-                .jcode
-                .canonicalize()
-                .map_err(|_| SetError::Invalid)?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| SetError::State)?
-                .block_on(jcode::validate_setup(
-                    &options.jcode,
-                    &options.jcode_env_file,
-                    &directory,
-                    &repo,
-                    super::fixture::loopback(base),
-                ))
-                .map_err(|error| match error {
-                    codex::TurnError::ModelSettings | codex::TurnError::InvalidProvider => {
-                        if options.jcode_env_file.as_os_str().is_empty() {
-                            SetError::JcodeModelSettingsRequired
-                        } else {
-                            SetError::InvalidJcodeEnvFile
-                        }
+            let executable = jcode::validate_setup(
+                &options.jcode,
+                &options.jcode_env_file,
+                &directory,
+                &repo,
+                super::fixture::loopback(base),
+            )
+            .map_err(|error| match error {
+                codex::TurnError::JcodeExecutable => SetError::InvalidJcodeExecutable,
+                codex::TurnError::ModelSettings | codex::TurnError::InvalidProvider => {
+                    if options.jcode_env_file.as_os_str().is_empty() {
+                        SetError::JcodeModelSettingsRequired
+                    } else {
+                        SetError::InvalidJcodeEnvFile
                     }
-                    _ => SetError::Invalid,
-                })?;
+                }
+                _ => SetError::Invalid,
+            })?;
             (
                 "jcode",
-                json!({"jcode":options.jcode,"jcodeEnvFile":options.jcode_env_file}),
+                json!({"jcode":executable,"jcodeEnvFile":options.jcode_env_file}),
             )
         }
         "codex"
@@ -542,15 +535,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "opt-in official Jcode 1.4.0 executable; no provider connection"]
     fn jcode_preflight_requires_https_even_with_a_loopback_saas_origin() {
-        let executable = std::env::var_os("SAIRN_TEST_STOCK_JCODE")
-            .map(PathBuf::from)
-            .expect("set SAIRN_TEST_STOCK_JCODE to the official executable");
+        let executable = Path::new("/usr/bin/true");
         assert!(
             preflight(
                 "jcode",
-                &executable,
+                executable,
                 "http://127.0.0.1:8080",
                 "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1",
             )
@@ -559,7 +549,7 @@ mod tests {
         for origin in ["https://social.invalid", "http://127.0.0.1:8080"] {
             let result = preflight(
                 "jcode",
-                &executable,
+                executable,
                 origin,
                 "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=http://127.0.0.1:8081/v1",
             );
@@ -583,15 +573,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn jcode_preflight_rejects_non_stock_executables() {
+    fn jcode_preflight_rejects_a_directory_as_the_executable() {
         assert_eq!(
             preflight(
                 "jcode",
-                Path::new("/usr/bin/true"),
+                Path::new("/usr/bin"),
                 "https://social.invalid",
                 "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1",
             ),
-            Err(SetError::Invalid)
+            Err(SetError::InvalidJcodeExecutable)
         );
     }
 

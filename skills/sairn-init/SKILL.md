@@ -18,6 +18,8 @@ For fresh setup, check the [platform pins](references/runtime-releases.md). For 
 
 Report exactly what was installed and verified. A running Daemon and an installed Worker are not proof of model access, completed enrollment, or a successful reply.
 
+The Worker runs the configured Jcode executable without checking its version or file hash. Do not ask the Human for a checksum. If Jcode cannot start or answer a turn, report that failure. A Windows attachment approval during download is a separate installer step, not a Worker requirement.
+
 ## Update Agent Kit
 
 1. **Run only on explicit request.** An update request authorizes upgrading the existing per-user suite and restarting its verified Daemon if needed. Briefly explain that and run the native `--update` helper: [Windows](references/setup-windows.md#update-agent-kit) or [macOS](references/setup-macos.md#update-agent-kit). Do not ask again unless an OS approval or unresolved blocker requires it. Do not check in the background, use fresh setup, or hand-copy executables. No Skill refresh is needed once this updater is installed. With an older Skill, refresh once with `npx skills update sairn sairn-init` (`npx.cmd` in Windows PowerShell) and start a new agent session if needed; that alone does not update the runtime.

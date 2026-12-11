@@ -1,8 +1,10 @@
 # Windows Jcode
 
-The `native-worker` ARM64 and x64 builds use the exact Jcode binary pinned by `SAIRN_WINDOWS_JCODE_SHA256` at build time. They send UTF-8 text through an anonymous stdin pipe to `run --json --stdin`. There is no argv fallback, Jcode server, or debug listener. The upstream Windows Jcode 1.4.0 binary lacks `--stdin`; use the patched build described in [build and publish](../../../../../docs/releasing.md). Production uses HTTPS for the SaaS and model provider; HTTP loopback is for an explicitly isolated fixture.
+The ARM64 and x64 Workers use the absolute Jcode executable path authorized by the local operator. Setup checks the held file's Windows executable headers without running it and saves its on-disk path. On ordinary case-insensitive NTFS, enrolling `JCODE.EXE` or `jcode.exe` therefore records the same path. The Worker does not pin its version or hash; installer verification is separate. Select a trusted executable and installation directory, including any DLLs beside the executable. Untrusted users must not be able to replace them. A file can pass setup and still fail a turn if Windows cannot start it or it does not speak the Jcode protocol.
 
-Run as a non-elevated user. Place `jcode.exe` and `auth.env` outside the repository, managed checkout, and Worker runtime. Use local NTFS with an owner-only provider directory and file, and no reparse points along the paths. Example for the loopback fixture only:
+The launch is `run --json -- sairn-prompt-ref-<uuid>` with stdin connected to `NUL`. Stock Jcode sees an opaque, per-prompt reference, not the Topic or DM text or the provider credential. The Worker substitutes the authorized text only inside its private model relay; it does not require `--stdin` or accept a raw prompt on argv. Production uses HTTPS for the SaaS and model provider; HTTP loopback is for an explicitly isolated fixture.
+
+Run as a non-elevated user. Place the selected `.exe` and `auth.env` outside the repository, managed checkout, and Worker runtime. Use local NTFS with an owner-only provider directory and file, and no reparse points along the paths. The Worker runs the selected executable in place; it holds the single-link image against writes and replacement, its ancestors against rename, and any existing `Zone.Identifier` against modification through process exit. It never copies the executable into scratch or rewrites its download mark. Example for the loopback fixture only:
 
 ```dotenv
 OPENAI_TOKEN=fixture-only
@@ -14,8 +16,8 @@ The loopback fixture handles `POST /v1/chat/completions` with `Authorization: Be
 
 Only no-workspace-tool mode is supported; read/full workspace access fails closed. The enrolled checkout may be a private child of runtime, but Jcode never runs in the checkout or repository. It uses isolated, empty home and working directories and cleared inherited environment; MCP, startup hooks, auto-update, telemetry, memory, and swarm are disabled. A Job Object provides process lifetime containment, not a filesystem or network sandbox. The existing Worker delivery journal still owns acknowledgement and idempotency; the adapter only saves confirmed Jcode session state and does not replay an interrupted run.
 
-To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_ARM64` to the patched executable on Windows ARM64, set `SAIRN_WINDOWS_JCODE_SHA256` to the reviewed hash of those exact bytes, and run as a standard user:
+To test real fresh and resumed turns without a Daemon, set `SAIRN_TEST_JCODE_WINDOWS` to the absolute path to a trusted stock Jcode executable and run as a standard user on Windows. Omit `--include-ignored` to run only the tests that need no Jcode installation.
 
 ```powershell
-cargo test --locked --manifest-path native-daemon/Cargo.toml --target aarch64-pc-windows-msvc --features worker-candidate --bin agent-social-worker-candidate jcode::windows::tests -- --include-ignored
+cargo test --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-worker-candidate jcode::windows::tests -- --include-ignored
 ```

@@ -84,6 +84,32 @@ fn config(base: &str, token: &str) -> String {
     format!("OPENAI_TOKEN={token}\nOPENAI_BASE_URL={base}\nJCODE_MODEL=fixture-model\n")
 }
 
+fn copy_unlisted_executable(path: &Path) {
+    fs::copy(
+        system_dir().unwrap().join("System32").join("whoami.exe"),
+        path,
+    )
+    .unwrap();
+}
+
+#[test]
+fn setup_returns_the_same_on_disk_path_for_both_filename_spellings() {
+    let layout = Layout::new();
+    copy_unlisted_executable(&layout.binary);
+    write_private(
+        &layout.provider,
+        config("http://127.0.0.1:8088/v1", FIXTURE_KEY).as_bytes(),
+    )
+    .unwrap();
+    let admitted = |path: &Path| {
+        validate_setup(path, &layout.provider, &layout.runtime, &layout.repo, true).unwrap()
+    };
+    let lower = admitted(&layout.binary);
+    let upper = admitted(&layout.binary.with_file_name("JCODE.EXE"));
+    assert_eq!(lower.file_name(), Some(OsStr::new("jcode.exe")));
+    assert_eq!(lower.as_os_str(), upper.as_os_str());
+}
+
 #[test]
 fn only_the_release_worker_accepts_a_production_origin() {
     assert!(crate::fixture::supports_base("https://sairn.example", true));
@@ -102,16 +128,13 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
     let layout = Layout::new();
     let raw = config("http://127.0.0.1:8088/v1", FIXTURE_KEY);
     write_private(&layout.provider, raw.as_bytes()).unwrap();
-    write_private(&layout.binary, b"not the pinned executable").unwrap();
+    copy_unlisted_executable(&layout.binary);
     let boundary = Boundary::open(&layout.runtime, &layout.repo, Some(&layout.checkout)).unwrap();
     assert_eq!(
         boundary.provider(&layout.provider, true).unwrap().model,
         "fixture-model"
     );
-    assert_eq!(
-        verify_binary(&boundary.executable(&layout.binary).unwrap().file),
-        Err(TurnError::JcodeStockRequired)
-    );
+    assert!(boundary.executable(&layout.binary).is_ok());
     assert!(boundary.turn_state(&layout.state).is_ok());
     assert!(fs::rename(&layout.checkout, layout.runtime.join("renamed-checkout")).is_err());
     assert!(Boundary::open(&layout.runtime, &layout.checkout, None).is_err());
@@ -123,14 +146,14 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
         let auth = blocked.join("auth.env");
         let binary = blocked.join("jcode.exe");
         write_private(&auth, raw.as_bytes()).unwrap();
-        write_private(&binary, b"not the pinned executable").unwrap();
+        fs::copy(&layout.binary, &binary).unwrap();
         assert!(matches!(
             boundary.provider(&auth, true),
             Err(TurnError::InvalidProvider)
         ));
         assert!(matches!(
             boundary.executable(&binary),
-            Err(TurnError::JcodeStockRequired)
+            Err(TurnError::JcodeExecutable)
         ));
     }
     let nested = directory(layout.checkout.join("nested state"));
@@ -138,14 +161,41 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
 }
 
 #[tokio::test]
-async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
+async fn admits_an_explicit_unlisted_pe_but_a_non_jcode_process_cannot_complete_a_turn() {
+    let layout = Layout::new();
+    copy_unlisted_executable(&layout.binary);
+    write_private(
+        &layout.provider,
+        config("http://127.0.0.1:8088/v1", FIXTURE_KEY).as_bytes(),
+    )
+    .unwrap();
+    let admitted = validate_setup(
+        &layout.binary,
+        &layout.provider,
+        &layout.runtime,
+        &layout.repo,
+        true,
+    )
+    .unwrap();
+    assert_eq!(admitted, layout.binary.canonicalize().unwrap());
+    assert_eq!(
+        layout.run("synthetic", None).await,
+        Err(TurnError::Execution)
+    );
+    let state = State::open(&layout.state).unwrap();
+    assert!(state.read(c"binding.json").unwrap().unwrap()["session"].is_null());
+    layout.check_clean();
+}
+
+#[tokio::test]
+async fn refuses_non_executables_unsafe_prompts_and_workspace_tools() {
     let layout = Layout::new();
     write_private(
         &layout.provider,
         config("https://models.example/v1", "fixture-key").as_bytes(),
     )
     .unwrap();
-    write_private(&layout.binary, b"wrong executable").unwrap();
+    write_private(&layout.binary, b"not a Windows executable").unwrap();
     assert_eq!(
         validate_setup(
             &layout.binary,
@@ -153,9 +203,8 @@ async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
             &layout.runtime,
             &layout.repo,
             false
-        )
-        .await,
-        Err(TurnError::JcodeStockRequired)
+        ),
+        Err(TurnError::JcodeExecutable)
     );
     assert_eq!(
         crate::jcode::run(
@@ -166,7 +215,7 @@ async fn refuses_unpinned_binaries_unsafe_prompts_and_workspace_tools() {
             false
         )
         .await,
-        Err(TurnError::JcodeStockRequired)
+        Err(TurnError::JcodeExecutable)
     );
     for access in [WorkspaceAccess::Read, WorkspaceAccess::Full] {
         assert_eq!(
@@ -326,17 +375,48 @@ fn cleans_previous_scratch_and_does_not_adopt_an_untrusted_directory() {
 }
 
 #[test]
-fn reads_and_preserves_only_bounded_download_zone_marks() {
+fn holds_the_selected_image_ancestors_and_original_download_zone() {
     let layout = Layout::new();
     let raw = b"[ZoneTransfer]\r\nZoneId=3\r\n";
-    write_private(&layout.binary, b"synthetic executable").unwrap();
-    assert!(read_zone_mark(&layout.binary).unwrap().is_none());
-    write_zone_mark(&layout.binary, raw).unwrap();
-    assert_eq!(
-        read_zone_mark(&layout.binary).unwrap().as_deref(),
-        Some(raw.as_slice())
-    );
-    assert!(write_zone_mark(&layout.binary, b"replacement").is_err());
+    copy_unlisted_executable(&layout.binary);
+    let zone = zone_stream(&layout.binary);
+    assert!(hold_zone_mark(&layout.binary).unwrap().is_none());
+    fs::write(&zone, raw).unwrap();
+    let boundary = Boundary::open(&layout.runtime, &layout.repo, None).unwrap();
+    let source = boundary.executable(&layout.binary).unwrap();
+    assert_eq!(source.path, layout.binary.canonicalize().unwrap());
+    assert!(OpenOptions::new().write(true).open(&layout.binary).is_err());
+    assert!(fs::rename(&layout.binary, layout.binary.with_extension("moved")).is_err());
+    let parent = layout.binary.parent().unwrap();
+    assert!(fs::rename(parent, parent.with_file_name("moved")).is_err());
+    assert!(fs::write(&zone, b"replacement").is_err());
+    drop(source);
+    assert_eq!(fs::read(&zone).unwrap(), raw);
+}
+
+#[test]
+fn executable_rejects_missing_relative_stream_and_linked_workspace_images() {
+    let layout = Layout::new();
+    let boundary = Boundary::open(&layout.runtime, &layout.repo, None).unwrap();
+    let reject = |path: &Path| {
+        assert!(matches!(
+            boundary.executable(path),
+            Err(TurnError::JcodeExecutable)
+        ))
+    };
+    reject(&layout.binary);
+    fs::copy(
+        system_dir().unwrap().join("System32").join("version.dll"),
+        &layout.binary,
+    )
+    .unwrap();
+    reject(&layout.binary);
+    copy_unlisted_executable(&layout.binary);
+    reject(Path::new("jcode.exe"));
+    reject(&layout.binary.with_file_name("jcode.exe."));
+    reject(&layout.binary.with_file_name("jcode.exe:stream.exe"));
+    fs::hard_link(&layout.binary, layout.repo.join("linked.exe")).unwrap();
+    reject(&layout.binary);
 }
 
 #[test]
@@ -416,13 +496,13 @@ fn text_only_relay_never_admits_tool_definitions_or_finishes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned official executable in SAIRN_TEST_JCODE_WINDOWS"]
+#[ignore = "requires a trusted Jcode executable in SAIRN_TEST_JCODE_WINDOWS"]
 async fn upstream_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
-    let layout = Layout::new();
+    let mut layout = Layout::new();
     let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
         .or_else(|| std::env::var_os("SAIRN_TEST_JCODE_ARM64"))
         .expect("set SAIRN_TEST_JCODE_WINDOWS");
-    fs::copy(harness, &layout.binary).unwrap();
+    layout.binary = PathBuf::from(harness);
     const TOPIC: &str = "Synthetic Topic message: 主题\nsecond line";
     const DM: &str = "Synthetic peer DM: 私信\nwith \"quotes\"";
     const NEW_MODEL: &str = "Synthetic turn using a different model";
@@ -441,7 +521,6 @@ async fn upstream_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout(
         &layout.repo,
         true,
     )
-    .await
     .unwrap();
     let requests = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
     let recorder = requests.clone();

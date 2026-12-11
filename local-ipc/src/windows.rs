@@ -53,6 +53,7 @@ use windows_sys::Win32::{
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
+mod executable;
 mod process;
 
 pub use process::{
@@ -90,10 +91,14 @@ struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
     fn new(sid: &User, inheritance: &str, access: &str) -> io::Result<Self> {
-        let text = wide(format!(
+        Self::from_sddl(&format!(
             "O:{owner}D:P(A;{inheritance};{access};;;{owner})",
             owner = sid.text
-        ))?;
+        ))
+    }
+
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let text = wide(sddl)?;
         let mut descriptor = Self(null_mut());
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -107,6 +112,30 @@ impl Descriptor {
             return Err(io::Error::last_os_error());
         }
         Ok(descriptor)
+    }
+
+    fn owner_dacl(handle: HANDLE) -> io::Result<(Self, PSID, *mut ACL)> {
+        let (mut owner, mut acl): (PSID, *mut ACL) = (null_mut(), null_mut());
+        let mut descriptor = Self(null_mut());
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor.0,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        if owner.is_null() || acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
+            return Err(denied());
+        }
+        Ok((descriptor, owner, acl))
     }
 
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
@@ -163,16 +192,21 @@ impl User {
         {
             return Err(io::Error::last_os_error());
         }
+        user.text = Self::sid_text(user.sid())?;
+        Ok(user)
+    }
+
+    fn sid_text(sid: PSID) -> io::Result<String> {
         let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(user.sid(), &mut text) } == 0 {
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let length = (0..)
             .take_while(|offset| unsafe { *text.add(*offset) } != 0)
             .count();
-        user.text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
         unsafe { LocalFree(text.cast()) };
-        Ok(user)
+        Ok(value)
     }
 
     fn sid(&self) -> PSID {
@@ -180,26 +214,7 @@ impl User {
     }
 
     fn check_acl(&self, handle: HANDLE, kind: AclKind) -> io::Result<()> {
-        let (mut owner, mut acl): (PSID, *mut ACL) = (null_mut(), null_mut());
-        let mut descriptor = Descriptor(null_mut());
-        let status = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor.0,
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        if owner.is_null() || acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
-            return Err(denied());
-        }
+        let (descriptor, owner, acl) = Descriptor::owner_dacl(handle)?;
         let expected_owner = unsafe { EqualSid(owner, self.sid()) } != 0
             || (matches!(kind, AclKind::SqliteSidecar)
                 && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0);

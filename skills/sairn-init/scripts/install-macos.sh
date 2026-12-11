@@ -90,7 +90,7 @@ BINARIES = ('sairn', RUNTIME, WORKER, 'jcode')
 HELPER = 'activate-rust-runtime-macos.sh'
 APP, BUNDLE_ID = 'SAIRN.app', 'com.agentofreef.sairn'
 JCODE_COMMIT = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1'
-SOURCE_BUILDER_SHA256 = '872bf8d01824f3ac943affb643e25afd199e21d0c405d6a4ff359fde4216bb64'
+SOURCE_BUILDER_SHA256 = '249befa6daee807ca055eb2a871cf4c7cca59317c5d9787d853fc8e3a2ccda6f'
 PATCHES = {
     'jcode-v1.4.0-stdin.patch': '89c9e57b1ca327c2b203e7be1a93d63bf83d0d6feb72bcf2d0768b9c10b478a8',
     'jcode-v1.4.0-stdin-no-logs.patch': 'be298d95a6a8aa3ceaffa0786f34faa5cedcb9c25442ec51900a7b5cf18a8cc8',
@@ -573,7 +573,7 @@ def stage_source(pin, stage, machine, home, *, upstream, expected_version=None):
     jcode = stage_official_jcode(upstream, stage, machine)
     verify_official_jcode(jcode, dict(SYSTEM, HOME=str(stage)), official)
     env = build_tools(stage, machine, home)
-    print(f'Building SAIRN {version} against pinned upstream Jcode.', flush=True)
+    print(f'Building SAIRN {version}.', flush=True)
     run('/bin/bash', builder, artifacts, ARCHES[machine], jcode, cwd=checkout, env=env, timeout=None, capture=False)
     runtime = artifacts / 'runtime'
     entry(runtime, stat.S_ISDIR)

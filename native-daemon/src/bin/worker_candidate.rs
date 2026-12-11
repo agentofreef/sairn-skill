@@ -148,6 +148,7 @@ fn run(arguments: &[std::ffi::OsString]) -> u8 {
                 Err(SetError::SessionExpired) => 4,
                 Err(SetError::JcodeModelSettingsRequired) => 5,
                 Err(SetError::InvalidJcodeEnvFile) => 6,
+                Err(SetError::InvalidJcodeExecutable) => 7,
                 _ => 1,
             }
         }

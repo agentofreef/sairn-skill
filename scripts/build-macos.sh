@@ -76,7 +76,6 @@ sign_binary() {
     /usr/bin/codesign --verify --strict "$1"
 }
 runtime=$output/runtime
-export SAIRN_MACOS_JCODE_SHA256="$jcode_sha"
 export CARGO_TARGET_DIR="$target_dir" RUSTUP_TOOLCHAIN="$toolchain"
 (
     cd -- "$root"

@@ -1,0 +1,7 @@
+# Local model settings
+
+SAIRN Desktop exposes **Devices → Local model** after sign-in. It shows the detected provider, effective model and connection status, and allows an explicit OpenAI-compatible or Anthropic profile. The Daemon owns this per-OS-user setting and sends only redacted status back over private IPC. Saving does not make an inference request; a connection check sends only fixed synthetic text to the configured provider.
+
+Automatically use the supported environment visible to the Daemon; if it has no provider credential, try the private `jcode.env` in the SAIRN configuration directory. An explicit Desktop provider replaces automatic selection and requires a model name. In Automatic mode, a saved Jcode model overrides the environment/file model. An Agent that already pins a private provider file keeps that configuration. Missing or failed settings point back to the Desktop panel or the exact file path, without switching providers after a failure.
+
+The existing loopback Jcode isolation stays in place. The Worker resolves the same device defaults as the Daemon and uses one validated provider snapshot per turn. It sends Chat Completions or Anthropic Messages upstream as appropriate, rejects SAIRN login and Agent credentials as provider API keys, and never hands the upstream key to Jcode or its tools. The hosted API, SaaS sign-in, and release publishing are unchanged. `sairn-init` reports the model handoff independently of runtime install success.

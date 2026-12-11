@@ -657,7 +657,7 @@ class InstallerTest(unittest.TestCase):
                 execute.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('node'), 'requires macOS package tools and Node')
-    def test_builder_pins_worker_and_never_signs_or_packages_vendor_jcode(self):
+    def test_builder_keeps_vendor_jcode_out_of_worker_build_and_signed_packages(self):
         repo = self.root / 'source'
         scripts, tools = repo / 'scripts', self.root / 'tools'
         manifest = repo / 'skills/sairn-init/scripts/jcode-release.json'
@@ -692,7 +692,7 @@ class InstallerTest(unittest.TestCase):
             'codesign': 'printf "%s\\n" "$*" >> "$SIGN_LOG"',
             'xcrun': 'test "$*" = "--find clang"',
             'lipo': 'test "$1" = "-archs" && printf "arm64\\n"',
-            'cargo': 'test "$SAIRN_MACOS_JCODE_SHA256" = "$PIN_SHA" && printf "%s\\n" "$*" >> "$CARGO_LOG"',
+            'cargo': 'test -z "${SAIRN_MACOS_JCODE_SHA256+x}" && printf "%s\\n" "$*" >> "$CARGO_LOG"',
             'rustup': 'exit 0', 'npm': 'exit 0',
         }.items():
             (tools / name).write_text('#!/bin/bash\n' + script + '\n')
@@ -700,8 +700,7 @@ class InstallerTest(unittest.TestCase):
         (tools / 'node').symlink_to(shutil.which('node'))
         sign_log, cargo_log = self.root / 'sign.log', self.root / 'cargo.log'
         env = dict(installer.SYSTEM, PATH=f'{tools}:{installer.SYSTEM["PATH"]}', HOME=str(self.home),
-                   CARGO_TARGET_DIR=str(target_dir), SIGN_LOG=str(sign_log), CARGO_LOG=str(cargo_log),
-                   PIN_SHA=vendor['binary_sha256'])
+                   CARGO_TARGET_DIR=str(target_dir), SIGN_LOG=str(sign_log), CARGO_LOG=str(cargo_log))
         command = ('/bin/bash', build)
         wrong = self.root / 'unapproved-jcode'
         wrong.write_bytes(b'not the official asset')

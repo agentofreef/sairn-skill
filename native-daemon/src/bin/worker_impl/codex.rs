@@ -30,7 +30,7 @@ pub(crate) enum TurnError {
     Isolation,
     WorkspaceRequired,
     ToolUnavailable,
-    JcodeStockRequired,
+    JcodeExecutable,
     Relay,
     Execution,
     TimedOut,
@@ -56,10 +56,9 @@ impl fmt::Display for TurnError {
                 "workspace-read requires a locally authorized committed worktree"
             }
             Self::ToolUnavailable => "the isolated Codex workspace-read tool is unavailable",
-            Self::JcodeStockRequired if cfg!(windows) => {
-                "Jcode must be the pinned SAIRN Windows executable installed by sairn-init"
+            Self::JcodeExecutable => {
+                "could not open or start Jcode; check its path and permissions"
             }
-            Self::JcodeStockRequired => "Jcode must be the official macOS v1.4.0 executable",
             Self::Relay => "could not start the isolated Codex model relay",
             Self::Execution => "the configured agent harness did not return a successful turn",
             Self::TimedOut => "isolated Codex turn timed out",
@@ -455,15 +454,16 @@ pub(crate) mod darwin {
         Ok(())
     }
 
-    pub(crate) async fn validate_jcode(
+    pub(crate) fn validate_jcode(
         binary: &Path,
         file: &Path,
         state: &Path,
         repo: &Path,
-    ) -> Result<(), TurnError> {
-        let binary = executable(binary, state, Some(repo))?;
+    ) -> Result<PathBuf, TurnError> {
+        let binary =
+            executable(binary, state, Some(repo)).map_err(|_| TurnError::JcodeExecutable)?;
         resolve_jcode_provider(file, state, repo, None, false)?;
-        jcode::verify_stock(&binary).await
+        Ok(binary)
     }
 
     pub(crate) fn resolve_jcode_provider(
@@ -2209,7 +2209,12 @@ pub(crate) mod darwin {
         if turn.prompt.len() > 128 << 10 {
             return Err(TurnError::InvalidPrompt);
         }
-        executable(turn.executable, runtime, Some(repo))?;
+        let binary = executable(turn.executable, runtime, Some(repo))
+            .map_err(|_| TurnError::JcodeExecutable)?;
+        let turn = Turn {
+            executable: &binary,
+            ..turn
+        };
         let paths = paths(&turn, Harness::Jcode)?;
         if !contains(runtime, &paths.state) {
             return Err(TurnError::InvalidState);
@@ -2219,8 +2224,8 @@ pub(crate) mod darwin {
             jcode::WorkspaceAccess::Read => Access::WorkspaceRead,
             jcode::WorkspaceAccess::Full => Access::WorkspaceFull,
         };
-        timeout(TURN_TIMEOUT, async {
-            jcode::verify_stock(&paths.executable).await?;
+        timeout(
+            TURN_TIMEOUT,
             execute(
                 turn,
                 paths,
@@ -2229,9 +2234,8 @@ pub(crate) mod darwin {
                     harness: Harness::Jcode,
                 },
                 access,
-            )
-            .await
-        })
+            ),
+        )
         .await
         .map_err(|_| TurnError::TimedOut)?
     }

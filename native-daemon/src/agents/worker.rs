@@ -195,6 +195,10 @@ impl WorkerProgram {
                 StatusCode::BAD_REQUEST,
                 "invalid_jcode_env_file",
             )),
+            Some(7) => Err(Failure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_jcode_executable",
+            )),
             _ => Err(unconfirmed()),
         }
     }
@@ -465,7 +469,7 @@ mod management_group_tests {
     };
 
     #[tokio::test]
-    async fn management_reports_fixed_provider_failures() {
+    async fn management_reports_jcode_setup_failures() {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("worker-fixture");
         fs::write(
@@ -481,6 +485,7 @@ mod management_group_tests {
         for (exit_code, expected) in [
             ("5", "jcode_model_settings_required"),
             ("6", "invalid_jcode_env_file"),
+            ("7", "invalid_jcode_executable"),
         ] {
             let failure = worker
                 .manage("https://example.invalid", exit_code, b"{}".to_vec())

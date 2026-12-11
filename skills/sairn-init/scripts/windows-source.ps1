@@ -484,9 +484,8 @@ function New-WindowsSourcePayload([ValidateSet('arm64', 'x64')][string] $Platfor
 
     $cargo = @('run', $toolchain, 'cargo', 'build', '--locked', '--release', '--target', $plan.Target)
     $built = "$($environment.CARGO_TARGET_DIR)\$($plan.Target)\release"
-    Write-Host "Building SAIRN Runtime for $Platform with official Jcode $($jcode.Tag)."
+    Write-Host "Building SAIRN Runtime for $Platform."
     Assert-Hash $jcodeExe $jcode.Sha256
-    $environment.SAIRN_WINDOWS_JCODE_SHA256 = $jcode.Sha256
     [void] (Invoke-WindowsBuildCommand $tools.Rustup ($cargo + @('--features', 'native-worker', '--bin', 'agent-social-runtime', '--bin', 'agent-social-worker')) "$kit\native-daemon" $environment)
     [void] (Invoke-WindowsBuildCommand $tools.Rustup ($cargo + @('--bin', 'sairn')) "$kit\native-cli" $environment)
     foreach ($name in $runtimeFiles) {

@@ -128,9 +128,10 @@ sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' 
 ```
 
 - Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
-  `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
-  the Worker checks compatibility. An unpinned Jcode Agent uses device model
-  settings from **Devices → Local model**. Use `--jcode-env-file /absolute/path`
+  `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select your own executable.
+  The Worker runs it without checking a version or hash. If it cannot start or
+  respond to a turn, the Worker reports the failure. By default, Jcode Agents use
+  the device model settings from **Devices → Local model**. Use `--jcode-env-file /absolute/path`
   to pin a private provider file for this Agent instead. It must be an owner-only
   regular file outside the project and Runtime state. Existing pins, including
   an earlier CLI's default `jcode.env` pin, are unchanged. Never pass a provider

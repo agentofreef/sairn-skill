@@ -28,11 +28,11 @@ fn put(path: &Path, contents: impl AsRef<[u8]>) {
 pub(super) fn stock() -> PathBuf {
     std::env::var_os("SAIRN_TEST_STOCK_JCODE")
         .map(PathBuf::from)
-        .expect("set SAIRN_TEST_STOCK_JCODE to an absolute official Jcode 1.4.0 executable")
+        .expect("set SAIRN_TEST_STOCK_JCODE to an absolute Jcode executable")
 }
 
-#[tokio::test]
-async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
+#[test]
+fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let runtime = root.path().join("state");
     let repo = root.path().join("repo");
@@ -42,21 +42,23 @@ async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
     let binary = Path::new("/usr/bin/true");
     let https = format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n");
     put(&provider, &https);
+    let selected = root.path().join("selected-jcode");
+    symlink(binary, &selected).unwrap();
     assert_eq!(
-        validate_setup(binary, &provider, &runtime, &repo, false).await,
-        Err(TurnError::JcodeStockRequired)
+        validate_setup(&selected, &provider, &runtime, &repo, false),
+        Ok(binary.canonicalize().unwrap())
     );
     for root in [&runtime, &repo] {
         let inside = root.join("relay.env");
         put(&inside, &https);
         assert_eq!(
-            validate_setup(binary, &inside, &runtime, &repo, false).await,
+            validate_setup(binary, &inside, &runtime, &repo, false),
             Err(TurnError::InvalidProvider)
         );
     }
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
-        validate_setup(binary, &provider, &runtime, &repo, false).await,
+        validate_setup(binary, &provider, &runtime, &repo, false),
         Err(TurnError::InvalidProvider)
     );
     for bad in [
@@ -67,14 +69,14 @@ async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
     ] {
         put(&provider, bad);
         assert_eq!(
-            validate_setup(binary, &provider, &runtime, &repo, true).await,
+            validate_setup(binary, &provider, &runtime, &repo, true),
             Err(TurnError::InvalidProvider)
         );
     }
 }
 
 #[tokio::test]
-async fn non_stock_executable_is_rejected_before_turn_state_exists() {
+async fn native_executable_without_the_jcode_protocol_fails_at_startup() {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let runtime = root.path().join("runtime");
     let repo = root.path().join("repo");
@@ -98,9 +100,8 @@ async fn non_stock_executable_is_rejected_before_turn_state_exists() {
     };
     assert_eq!(
         run(turn, WorkspaceAccess::None, &runtime, &repo, false).await,
-        Err(TurnError::JcodeStockRequired)
+        Err(TurnError::Execution)
     );
-    assert!(fs::read_dir(&runtime).unwrap().next().is_none());
 }
 
 fn stream(delta: Value, finish: &str) -> String {
@@ -160,7 +161,7 @@ fn incomplete_event_streams_cannot_confirm_or_replay() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in official Jcode 1.4.0, synthetic Chat Completions only"]
+#[ignore = "opt-in Jcode executable, synthetic Chat Completions only"]
 async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
     let binary = stock();
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -429,7 +430,6 @@ async fn actual_jcode_https_relay_smoke() {
         fs::create_dir(path).unwrap();
     }
     validate_setup(&binary, &provider, &state, &repo, false)
-        .await
         .expect("Jcode HTTPS validation failed");
     let execute = |route: &str| {
         let route = state.join(route);

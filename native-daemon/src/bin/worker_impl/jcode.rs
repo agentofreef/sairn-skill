@@ -1,6 +1,6 @@
 use crate::codex::{Turn, TurnError, TurnResult};
 use agent_social_runtime::llm::Provider;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum WorkspaceAccess {
@@ -9,20 +9,20 @@ pub(crate) enum WorkspaceAccess {
     Full,
 }
 
-pub(crate) async fn validate_setup(
+pub(crate) fn validate_setup(
     executable: &Path,
     env_file: &Path,
     state_dir: &Path,
     repo: &Path,
     allow_loopback: bool,
-) -> Result<(), TurnError> {
+) -> Result<PathBuf, TurnError> {
     #[cfg(target_os = "macos")]
     {
         let _ = allow_loopback;
-        crate::codex::darwin::validate_jcode(executable, env_file, state_dir, repo).await
+        crate::codex::darwin::validate_jcode(executable, env_file, state_dir, repo)
     }
     #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
-    return windows::validate_setup(executable, env_file, state_dir, repo, allow_loopback).await;
+    return windows::validate_setup(executable, env_file, state_dir, repo, allow_loopback);
     #[cfg(not(any(
         target_os = "macos",
         all(windows, target_pointer_width = "64", feature = "native-worker")
@@ -176,56 +176,14 @@ pub(crate) mod bridge;
 #[cfg(target_os = "macos")]
 mod darwin {
     use super::{Path, TurnError, session_id};
-    use sha2::{Digest, Sha256};
     use std::{
         fs::{self, OpenOptions},
-        io::{Read as _, Write},
+        io::Write,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
     use tokio::process::Command;
 
     const PROFILE: &str = "sairn-runtime";
-    const STOCK_1_4_MACOS: [&str; 2] = [
-        "85b990e267e90a425b328444371be6c0c4501e45078562c2aa2149c7570d966d",
-        "46d7e4c0772d7d8c4dc0ff2151f3a6cdd127e525ab300af5a0f9e4001d1f1794",
-    ];
-    const BUILT_JCODE_SHA256: Option<&str> = option_env!("SAIRN_MACOS_JCODE_SHA256");
-    const BINARY_CAP: u64 = 256 << 20;
-
-    pub(crate) async fn verify_stock(path: &Path) -> Result<(), TurnError> {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let invalid = |_| TurnError::JcodeStockRequired;
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-                .map_err(invalid)?;
-            let info = file.metadata().map_err(invalid)?;
-            if !info.is_file()
-                || info.nlink() != 1
-                || info.mode() & 0o6022 != 0
-                || (info.uid() != 0 && info.uid() != unsafe { libc::geteuid() })
-                || info.len() > BINARY_CAP
-            {
-                return Err(TurnError::JcodeStockRequired);
-            }
-            let mut digest = Sha256::new();
-            let len =
-                std::io::copy(&mut file.take(BINARY_CAP + 1), &mut digest).map_err(invalid)?;
-            let hex = format!("{:x}", digest.finalize());
-            if len == info.len()
-                && (BUILT_JCODE_SHA256 == Some(hex.as_str())
-                    || STOCK_1_4_MACOS.contains(&hex.as_str()))
-            {
-                Ok(())
-            } else {
-                Err(TurnError::JcodeStockRequired)
-            }
-        })
-        .await
-        .map_err(|_| TurnError::JcodeStockRequired)?
-    }
 
     pub(crate) fn command_env(command: &mut Command, home: &Path, scratch: &Path, socket: &str) {
         command.args([

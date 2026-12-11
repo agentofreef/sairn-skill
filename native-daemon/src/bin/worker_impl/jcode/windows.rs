@@ -17,16 +17,12 @@ use agent_social_local_ipc::{
 use agent_social_runtime::llm::{Provider, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr},
-    os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -39,16 +35,14 @@ use uuid::Uuid;
 mod relay;
 
 const PROFILE: &str = "sairn-runtime";
-const WINDOWS_JCODE_SHA256: Option<&str> = option_env!("SAIRN_WINDOWS_JCODE_SHA256");
-const BINARY_CAP: u64 = 256 << 20;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_DIR_NOT_EMPTY: i32 = 145;
+const ERROR_BAD_EXE_FORMAT: i32 = 193;
+const ERROR_EXE_MACHINE_TYPE_MISMATCH: i32 = 216;
 const MAX_PROVIDER: u64 = 32 << 10;
-const MAX_ZONE_MARK: u64 = 16 << 10;
 const MAX_BINDING: usize = 1 << 20;
 const MAX_PROMPT: usize = 128 << 10;
 const MAX_TEXT: usize = 64 << 10;
@@ -181,14 +175,15 @@ impl Boundary {
     }
 
     fn executable(&self, path: &Path) -> Result<Binary, TurnError> {
-        let invalid = || TurnError::JcodeStockRequired;
-        let mut parts = path.components();
+        let invalid = || TurnError::JcodeExecutable;
+        let name = path.file_name().ok_or_else(invalid)?;
         if !path.is_absolute()
-            || !parts.next_back().is_some_and(|part| {
-                part.as_os_str()
-                    .to_str()
-                    .is_some_and(|name| !name.contains([':', '\0']) && !name.ends_with([' ', '.']))
-            })
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || !name
+                .to_str()
+                .is_some_and(|name| !name.contains([':', '\0', '/']) && !name.ends_with([' ', '.']))
         {
             return Err(invalid());
         }
@@ -197,15 +192,33 @@ impl Boundary {
         if self.excludes(&directory).map_err(|_| invalid())? {
             return Err(invalid());
         }
-        let file = open_binary(path)?;
-        let zone = read_zone_mark(path)?;
-        Ok(Binary { file, zone })
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| invalid())?;
+        let resolved = directory
+            .check_executable_access(&file)
+            .map_err(|_| invalid())?;
+        if !is_pe_executable(&file).map_err(|_| invalid())? {
+            return Err(invalid());
+        }
+        let zone = hold_zone_mark(&resolved)?;
+        Ok(Binary {
+            path: resolved,
+            _directory: directory,
+            _file: file,
+            _zone: zone,
+        })
     }
 }
 
 struct Binary {
-    file: File,
-    zone: Option<Vec<u8>>,
+    path: PathBuf,
+    _directory: HeldNtfsDir,
+    _file: File,
+    _zone: Option<File>,
 }
 
 fn zone_stream(path: &Path) -> OsString {
@@ -214,84 +227,53 @@ fn zone_stream(path: &Path) -> OsString {
     stream
 }
 
-fn read_zone_mark(path: &Path) -> Result<Option<Vec<u8>>, TurnError> {
-    let invalid = |_| TurnError::JcodeStockRequired;
+fn hold_zone_mark(path: &Path) -> Result<Option<File>, TurnError> {
+    let invalid = |_| TurnError::JcodeExecutable;
     let zone = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(zone_stream(path));
-    let zone = match zone {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(invalid(error)),
-    };
-    let mut bytes = Vec::new();
-    if zone
-        .take(MAX_ZONE_MARK + 1)
-        .read_to_end(&mut bytes)
-        .map_err(invalid)? as u64
-        > MAX_ZONE_MARK
-    {
-        return Err(TurnError::JcodeStockRequired);
+    match zone {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(invalid(error)),
     }
-    Ok(Some(bytes))
 }
 
-fn write_zone_mark(path: &Path, bytes: &[u8]) -> Result<(), TurnError> {
-    let invalid = |_| TurnError::Isolation;
-    let mut zone = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(zone_stream(path))
-        .map_err(invalid)?;
-    zone.write_all(bytes).map_err(invalid)?;
-    zone.sync_all().map_err(invalid)
-}
-
-fn open_binary(path: &Path) -> Result<File, TurnError> {
-    let invalid = |_| TurnError::JcodeStockRequired;
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(invalid)?;
-    let meta = file.metadata().map_err(invalid)?;
-    if !meta.is_file()
-        || meta.len() > BINARY_CAP
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err(TurnError::JcodeStockRequired);
+fn is_pe_executable(mut file: &File) -> io::Result<bool> {
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    let mut dos_magic = [0; 2];
+    file.read_exact(&mut dos_magic)?;
+    if &dos_magic != b"MZ" {
+        return Ok(false);
     }
-    Ok(file)
+    let mut offset = [0; 4];
+    file.seek(SeekFrom::Start(0x3c))?;
+    file.read_exact(&mut offset)?;
+    file.seek(SeekFrom::Start(u32::from_le_bytes(offset).into()))?;
+    let mut header = [0; 26];
+    file.read_exact(&mut header)?;
+    let optional_size = u16::from_le_bytes([header[20], header[21]]);
+    let flags = u16::from_le_bytes([header[22], header[23]]);
+    let magic = u16::from_le_bytes([header[24], header[25]]);
+    Ok(&header[..4] == b"PE\0\0"
+        && optional_size >= 2
+        && flags & (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL) == IMAGE_FILE_EXECUTABLE_IMAGE
+        && matches!(magic, 0x10b | 0x20b))
 }
 
-fn verify_binary(file: &File) -> Result<(), TurnError> {
-    let expected = WINDOWS_JCODE_SHA256.ok_or(TurnError::JcodeStockRequired)?;
-    let mut digest = Sha256::new();
-    let count = io::copy(&mut file.take(BINARY_CAP + 1), &mut digest)
-        .map_err(|_| TurnError::JcodeStockRequired)?;
-    if count > BINARY_CAP || format!("{:x}", digest.finalize()) != expected {
-        return Err(TurnError::JcodeStockRequired);
-    }
-    Ok(())
-}
-
-pub(super) async fn validate_setup(
+pub(super) fn validate_setup(
     executable: &Path,
     provider: &Path,
     runtime: &Path,
     repo: &Path,
     allow_loopback: bool,
-) -> Result<(), TurnError> {
+) -> Result<PathBuf, TurnError> {
     let boundary = Boundary::open(runtime, repo, None)?;
     boundary.provider(provider, allow_loopback)?;
-    let Binary { file, .. } = boundary.executable(executable)?;
-    tokio::task::spawn_blocking(move || verify_binary(&file))
-        .await
-        .map_err(|_| TurnError::JcodeStockRequired)?
+    boundary.executable(executable).map(|binary| binary.path)
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -669,13 +651,12 @@ struct Report {
 
 async fn execute(
     turn: &Turn<'_>,
-    source: Binary,
+    executable: Binary,
     provider: &Provider,
     mut previous: Option<SavedSession>,
     scratch: &Scratch,
     before_launch: impl FnOnce() -> Result<(), TurnError>,
 ) -> Result<(TurnResult, SavedSession), TurnError> {
-    let binary = scratch.path.join("jcode.exe");
     let home = scratch.path.join("home");
     let cwd = scratch.path.join("cwd");
     let runtime = scratch.path.join("runtime");
@@ -687,23 +668,6 @@ async fn execute(
         Scratch::guarded(&runtime)?,
         Scratch::guarded(&sessions)?,
     ];
-    {
-        let mut image = create_private_file(&binary).map_err(|_| TurnError::Isolation)?;
-        let count = io::copy(&mut source.file.take(BINARY_CAP + 1), &mut image)
-            .map_err(|_| TurnError::Isolation)?;
-        if count > BINARY_CAP {
-            return Err(TurnError::JcodeStockRequired);
-        }
-        image.sync_all().map_err(|_| TurnError::Isolation)?;
-    }
-    if let Some(zone) = source.zone {
-        write_zone_mark(&binary, &zone)?;
-        if read_zone_mark(&binary)?.as_deref() != Some(zone.as_slice()) {
-            return Err(TurnError::Isolation);
-        }
-    }
-    let executable = open_binary(&binary)?;
-    verify_binary(&executable)?;
     let mut prompts = previous
         .as_mut()
         .map(|saved| std::mem::take(&mut saved.prompts))
@@ -735,7 +699,7 @@ async fn execute(
     )?;
 
     let mut command = command(
-        &binary,
+        &executable.path,
         &home,
         &runtime,
         &cwd,
@@ -746,7 +710,10 @@ async fn execute(
     let chat = Arc::new(Chat::text_only());
     chat.arm()?;
     before_launch()?;
-    let mut child = spawn_job(&mut command).map_err(|_| TurnError::Isolation)?;
+    let mut child = spawn_job(&mut command).map_err(|error| match error.raw_os_error() {
+        Some(ERROR_BAD_EXE_FORMAT | ERROR_EXE_MACHINE_TYPE_MISMATCH) => TurnError::JcodeExecutable,
+        _ => TurnError::Isolation,
+    })?;
     drop(command);
     let pid = child.id().ok_or(TurnError::Isolation)?;
     let stdout = child.stdout.take().ok_or(TurnError::Execution)?;
