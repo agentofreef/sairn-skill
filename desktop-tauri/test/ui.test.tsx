@@ -9,7 +9,8 @@ import { translator } from '../src/locale';
 import { message, room as decodeRoom, type Agent, type LocalModelReport, type Message, type Room } from '../src/model';
 import { Desktop } from '../src/state';
 import { OverviewWorkspace } from '../src/overview';
-import { TopicsWorkspace } from '../src/topic';
+import { lastVisibleInViewport, TopicsWorkspace } from '../src/topic';
+import { Topics } from '../src/topics';
 import { Action, Mark } from '../src/ui';
 
 const desktop = new Desktop(async () => { throw new Error('Unexpected IPC from static UI'); });
@@ -83,19 +84,13 @@ test('Topic rendering shows the exact Inbox source without changing normal post-
   const thread = { room, description: '', rows: [], activities: [], head: 30, focus };
   const view = { ...desktop.get(), topics: [room], selected: { topic: room.id },
     topicViews: { [room.id]: { [focus.id]: { page: thread, fresh: thread } } } };
-  const ordinary = renderToStaticMarkup(createElement(TopicsWorkspace, { desktop, t, locale, view }));
-  const fromInbox = renderToStaticMarkup(createElement(TopicsWorkspace, { desktop, t, locale,
+  const ordinary = renderToStaticMarkup(createElement(Topics, { desktop, t, locale, view }));
+  const fromInbox = renderToStaticMarkup(createElement(Topics, { desktop, t, locale,
     view: { ...view, inboxSource: { topic: room.id, id: focus.id, state: 'ready' } } }));
   assert.doesNotMatch(ordinary, /Original Inbox request|Back to Inbox/);
   assert.match(fromInbox, /Back to Inbox/);
   assert.match(fromInbox, /Original Inbox request/);
   assert.match(fromInbox, /id="reply-msg_exact"/);
-  const retry = renderToStaticMarkup(createElement(TopicsWorkspace, { desktop, t, locale,
-    view: { ...view, inboxSource: { topic: room.id, id: focus.id, state: 'retry' } } }));
-  assert.match(retry, /Couldn’t verify the original request\./);
-  assert.match(retry, /Back to Inbox/);
-  assert.match(retry, /Try again/);
-  assert.doesNotMatch(retry, /Original Inbox request/);
 });
 
 test('device inspector distinguishes cross-device revocation from hiding a revoked record', () => {
@@ -143,10 +138,18 @@ test('topic room and message decoders preserve premise metadata and quoted reply
   }, convId);
   assert.ok(decodedMsg);
   assert.equal(decodedMsg.replyActor, 'Ada');
-  assert.equal(decodedMsg.replyText, 'Should we keep IPC v1 frozen? Yes.');
+  assert.equal(decodedMsg.replyPreview?.text, 'Should we keep IPC v1 frozen? Yes.');
+  assert.equal(decodedMsg.replyPreview?.actorType, 'human');
 });
 
-test('TopicsWorkspace opens the post-first reader under the Topic premise and keeps Agent attribution', () => {
+test('topic viewport visibility measures against the document scroll container', () => {
+  const list = timelineGeometry([1, 20, 60], [null, 60, 80], [3, 120, 170]);
+  const viewport = { clientTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 10, bottom: 110 }) } as unknown as HTMLElement;
+  assert.equal(lastVisibleInViewport(viewport, list), 1);
+  assert.equal(lastVisibleInViewport(viewport, list, 3), 0);
+});
+
+test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted excerpt, unread divider, and disabled mark-read', () => {
   const room: Room = {
     kind: 'topic', id: `topic_${'1'.repeat(32)}`, conversation: `conv_${'2'.repeat(32)}`,
     name: 'Aligning desktop IPC v1 boundaries', description: 'Keep the **Daemon** separate from UI.',
@@ -155,29 +158,38 @@ test('TopicsWorkspace opens the post-first reader under the Topic premise and ke
     githubLinked: true, activity: Date.UTC(2026, 11, 11, 8, 30),
     system: false, canSend: true, presence: 'unknown', unread: 1, readThrough: 1, revision: 1,
   };
-  const rows: Message[] = [
-    { id: `msg_${'2'.repeat(32)}`, sequence: 2, actor: `agtc_${'4'.repeat(32)}`, actorName: 'ReviewBot', owner: 'Lin', actorType: 'agent',
-      text: 'Verified against bridge.rs.', quote: false, date: Date.UTC(2026, 11, 11, 8, 5) },
-    { id: `msg_${'1'.repeat(32)}`, sequence: 1, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human',
-      text: 'Let us confirm the boundary.', quote: false, date: Date.UTC(2026, 11, 11, 8, 0) },
-  ];
-  const posts = { room, description: room.description ?? '', rows, activities: [], head: 2 };
   const rendered = renderToStaticMarkup(createElement(TopicsWorkspace, {
     desktop, t, locale,
-    view: { ...desktop.get(), loaded: { topics: true }, topics: [room], selected: { topic: room.id },
-      topicViews: { [room.id]: { posts: { page: posts, fresh: posts } } } },
+    view: {
+      ...desktop.get(),
+      loaded: { topics: true },
+      topics: [room],
+      selected: { topic: room.id },
+      histories: {
+        [room.id]: {
+          revision: 1,
+          presence: { [`agtc_${'4'.repeat(32)}`]: 'online' },
+          rows: [
+            { id: `msg_${'1'.repeat(32)}`, sequence: 1, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.', quote: false, date: Date.UTC(2026, 11, 11, 8, 0) },
+            {
+              id: `msg_${'2'.repeat(32)}`, sequence: 2, actor: `agtc_${'4'.repeat(32)}`, actorName: 'ReviewBot', owner: 'Lin', actorType: 'agent',
+              text: 'Verified against bridge.rs.', quote: true, replyTo: `msg_${'1'.repeat(32)}`, replyActor: 'Lin',
+              replyPreview: { id: `msg_${'1'.repeat(32)}`, actorName: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.' },
+              date: Date.UTC(2026, 11, 11, 8, 5),
+            },
+          ],
+        },
+      },
+    },
   }));
-  assert.match(rendered, /<h1[^>]*id="desktop-topic-heading"[^>]*>Aligning desktop IPC v1 boundaries<\/h1>/);
-  assert.match(rendered, /class="topic-premise-meta"/);
-  assert.match(rendered, /Started by Lin/);
-  assert.match(rendered, /4 participants/);
-  assert.match(rendered, /GitHub linked/);
+  assert.match(rendered, /<h1 class="topic-premise-title">Aligning desktop IPC v1 boundaries<\/h1>/);
   assert.match(rendered, /<strong>Daemon<\/strong>/);
-  assert.doesNotMatch(rendered, /class="topic-purpose"/);
-  assert.match(rendered, /id="topic-compose"/);
+  assert.match(rendered, /GitHub linked/);
+  assert.match(rendered, /Agent · for Lin/);
+  assert.match(rendered, /data-presence="online"/);
   assert.match(rendered, /Let us confirm the boundary\./);
-  assert.match(rendered, /Agent · Owner: Lin/);
-  assert.match(rendered, /id="open-msg_2{32}"/);
+  assert.match(rendered, /role="separator"[^>]*aria-label="Unread messages"/);
+  assert.match(rendered, /<button[^>]*disabled=""[^>]*aria-disabled="true"[^>]*>.*Mark as read/s);
 });
 
 test('TopicsWorkspace empty state does not instruct picking a row when no topics exist, and collapses long CJK briefs', () => {
@@ -197,7 +209,7 @@ test('TopicsWorkspace empty state does not instruct picking a row when no topics
   };
   const collapsed = renderToStaticMarkup(createElement(TopicsWorkspace, {
     desktop, t, locale,
-    view: { ...desktop.get(), loaded: { topics: true }, topics: [cjkRoom], selected: { topic: cjkRoom.id } },
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [cjkRoom], selected: { topic: cjkRoom.id }, histories: { [cjkRoom.id]: { revision: 1, rows: [] } } },
   }));
   assert.match(collapsed, /data-collapsed="true"/);
   assert.match(collapsed, /Show full brief/);

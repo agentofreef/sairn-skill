@@ -786,6 +786,26 @@ test('topic posting sends the chosen mention and reply, and a known refusal keep
   assert.equal(desktop.get().drafts[topicId].text, '@Agent peer Please review.');
 });
 
+test('every way into a Topic loads its timeline, and none of them marks it read', async () => {
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const loads = (calls: Request[]) => calls.filter(request => request.op === 'history' && request.kind === 'topic' && request.id === topicId).length;
+  const { desktop, calls } = fixture();
+  await desktop.refresh();
+  let seen = loads(calls);
+  for (const [entry, open] of [
+    ['select', async () => { desktop.select('topic', topicId); await tick(); }],
+    ['navigate back', async () => { desktop.navigate('home'); desktop.navigate('topics'); await tick(); }],
+    ['refresh', () => desktop.refresh()],
+    ['Inbox item', async () => { await desktop.openInboxSource({ topic: topicId, id: promptId }); await tick(); }],
+  ] as const) {
+    await open();
+    assert.ok(loads(calls) > seen, `${entry} did not load the Topic timeline`);
+    seen = loads(calls);
+    assert.deepEqual(desktop.get().histories[topicId]?.rows.map(row => row.id), [promptId], entry);
+  }
+  assert.equal(calls.some(request => request.op === 'read'), false);
+});
+
 test('opening, paging and reading one original post never mark the whole topic read', async () => {
   const olderId = `msg_${'a'.repeat(32)}`;
   const root = { ...prompt(topicConversation), message_id: olderId };
@@ -794,7 +814,7 @@ test('opening, paging and reading one original post never mark the whole topic r
   await desktop.refresh();
   const room = desktop.get().topics[0];
   desktop.select('topic', room.id);
-  assert.equal(calls.some(request => request.op === 'history' || request.op === 'read'), false);
+  assert.equal(calls.some(request => request.op === 'read'), false);
   const pending = deferred();
   overrides.topic_discussion = () => pending.promise;
   const opening = desktop.loadDiscussion(room, topicPosts);

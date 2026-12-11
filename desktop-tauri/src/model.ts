@@ -31,9 +31,10 @@ export type LocalModelReport = {
   status: typeof modelStatuses[number];
 };
 export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
+export type ReplyPreview = { id: string; actorName: string; actorType?: 'human' | 'agent'; owner?: string; text?: string };
 export type Message = {
   id: string; sequence: number; actor?: string; actorName: string; owner: string; avatar?: string;
-  actorType: string; text?: string; replyTo?: string; replyActor?: string; quote: boolean;
+  actorType: string; text?: string; replyTo?: string; replyActor?: string; replyPreview?: ReplyPreview; quote: boolean;
   replyRequest?: Mention; answered?: boolean; title?: string; replyText?: string; files?: string[]; date: number;
 };
 export type Preparation = {
@@ -211,11 +212,18 @@ export function message(value: unknown, conversation: string): Message | undefin
   const replyTo = reply !== messageId ? reply : undefined;
   const preview = record(row.reply_preview);
   const payload = record(row.payload);
-  const quoted = replyTo && replyTo === preview.message_id;
+  const replyActor = replyTo && replyTo === preview.message_id ? label(preview.actor_name) || undefined : undefined;
+  const replyPreview: ReplyPreview | undefined = replyTo && replyTo === preview.message_id && replyActor ? {
+    id: replyTo,
+    actorName: replyActor,
+    actorType: preview.actor_type === 'agent' || preview.actor_type === 'human' ? preview.actor_type : undefined,
+    owner: label(preview.sender_display_name) || undefined,
+    text: excerpt(preview.text),
+  } : undefined;
   return { id: messageId, sequence, actorName, actorType, owner: label(row.sender_display_name) || actorName, text, avatar: avatar(row.sender_avatar_url),
     actor: id(row.actor_id, actorType === 'agent' ? 'agtc' : 'usr'), quote: row.is_quote === true, replyTo,
-    replyActor: quoted ? label(preview.actor_name) || undefined : undefined,
-    replyText: quoted ? excerpt(preview.text) : undefined,
+    replyActor, replyPreview,
+    replyText: replyTo && replyTo === preview.message_id ? label(preview.text) : undefined,
     replyRequest: mention(row.reply_request), answered: Boolean(id(record(row.reply_request).answered_by, 'msg')),
     title: label(payload.title) || undefined,
     files: Array.isArray(row.attachments) ? row.attachments.slice(0, 10).map(file => label(record(file).name)).filter(Boolean) : undefined,

@@ -249,7 +249,7 @@ export class Desktop {
     ]);
     if (this.scope !== scope) return;
     const selected = this.activeRoom();
-    if (selected?.kind === 'dm') await this.loadHistory(selected, 'background');
+    if (selected) await this.loadHistory(selected, 'background');
   }
 
   private async loadPart(scope: Scope, op: 'contacts' | 'unread', decode: (value: unknown) => Partial<View>, denied: Partial<View>) {
@@ -363,7 +363,7 @@ export class Desktop {
     }
     if (page === 'inbox') void this.refreshInbox();
     const selected = this.activeRoom();
-    if (selected?.kind === 'dm') void this.loadHistory(selected, 'open');
+    if (selected) void this.loadHistory(selected, 'open');
   }
 
   select(kind: Kind, id?: string) {
@@ -373,7 +373,7 @@ export class Desktop {
       this.set({ page: directory(kind), selected: { ...this.view.selected, [kind]: id }, preparations: [], inboxSource: undefined });
     }
     const selected = this.getRoom(kind, id);
-    if (selected?.kind === 'dm') void this.loadHistory(selected, 'open');
+    if (selected) void this.loadHistory(selected, 'open');
   }
 
   async openInboxSource({ topic, id }: Pick<InboxItem, 'topic' | 'id'>) {
@@ -402,6 +402,8 @@ export class Desktop {
         }
       }
       this.set({ inboxSource: { ...source, state: 'ready' } });
+      // The Topic page reads the timeline; the thread page stays for the Inbox source.
+      void this.loadHistory(target, 'open');
       await this.loadDiscussion(target, { view: 'thread', message_id: id });
     } catch (error) {
       if (!current()) return;

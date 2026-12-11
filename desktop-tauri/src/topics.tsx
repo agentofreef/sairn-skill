@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Icon } from '@astryxdesign/core/Icon';
+import { Layout, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { ArrowLeftIcon, ChatBubbleLeftIcon, PlusIcon } from '@heroicons/react/24/outline';
 import type { TopicTarget } from './ipc';
 import type { Locale, Translate } from './locale';
@@ -13,9 +15,68 @@ import { activePreparations, type Message, type Room } from './model';
 import type { Desktop, View } from './state';
 import { TopicEditor } from './topic-editor';
 import { topicKey, topicPosts } from './topic-model';
-import { Action, Identity, Notice, Unread } from './ui';
+import { Action, Empty, Identity, Notice, RowButton, Unread, Visibility } from './ui';
 
+type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
 type ReturnPoint = { target: TopicTarget; offset: number; focus?: string };
+
+export function Topics({ desktop, view, t: translate, locale }: Props) {
+  const [query, setQuery] = useState('');
+  const search = useRef<HTMLInputElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const returnToList = useRef(false);
+  const unavailable = useRef<HTMLDivElement>(null);
+  const selected = view.selected.topic;
+  const room = view.topics.find(row => selected === row.id);
+  const source = view.inboxSource?.topic === selected ? view.inboxSource : undefined;
+  const results = view.topics.filter(row => row.name.toLocaleLowerCase(locale).includes(query.trim().toLocaleLowerCase(locale)));
+  const back = () => { returnToList.current = true; desktop.select('topic'); };
+  useLayoutEffect(() => {
+    if (selected && !room) unavailable.current?.focus();
+    if (!selected && returnToList.current) {
+      returnToList.current = false;
+      (opener.current?.isConnected ? opener.current : search.current)?.focus({ preventScroll: true });
+    }
+  }, [selected, Boolean(room)]);
+  return <Layout className="conversation-layout topic-layout" data-room={Boolean(selected)} padding={0}
+    start={<LayoutPanel width="var(--roster-width)" className="conversation-roster" padding={0} hasDivider label={translate('joinedTopics')}>
+      <VStack gap={0} className="roster-pane" as="section">
+        <VStack gap={3} padding={4} as="header" className="pane-heading">
+          <Heading level={2} accessibilityLevel={room ? 2 : 1}>{translate('joinedTopics')}</Heading>
+          <TextInput ref={search} type="search" size="sm" width="100%" startIcon="search" hasClear label={translate('searchTopics')}
+            isLabelHidden placeholder={translate('searchTopics')} value={query} onChange={setQuery} />
+        </VStack>
+        {results.length ? <ul className="record-list room-list" aria-label={translate('joinedTopics')}>
+          {results.map(row => <li key={row.id} data-selected={row.id === selected}>
+            <RowButton aria-current={row.id === selected ? 'true' : undefined} onClick={event => { opener.current = event.currentTarget; desktop.select('topic', row.id); }}>
+              <Visibility value={row.visibility} t={translate} />
+              <VStack as="span" className="room-name" gap={0}>
+                <Text weight={row.unread ? 'semibold' : 'medium'} maxLines={2}>{row.name}</Text>
+                <Text size="sm" color="secondary">{translate(row.visibility ?? 'unknown')}</Text>
+              </VStack>
+              <Unread count={row.unread} t={translate} />
+            </RowButton>
+          </li>)}
+        </ul> : <VStack align="start" padding={4} gap={2}>
+          <Text as="p" role="status" color="secondary">{translate(!view.loaded.topics ? 'checkingList' : query.trim() ? 'noMatchingTopics' : 'emptyTopics')}</Text>
+          {!!query.trim() && <Button size="sm" variant="ghost" label={translate('clearTopicSearch')} onClick={() => { setQuery(''); search.current?.focus(); }} />}
+        </VStack>}
+      </VStack>
+    </LayoutPanel>}
+    content={<LayoutContent className="conversation-detail" padding={0} isScrollable={false} label={room?.name ?? translate('topics')}
+      ref={unavailable} tabIndex={-1}>
+      {room && (!source || source.state === 'ready') ? <TopicReader key={`${room.id}/${room.membershipSince ?? ''}/${source?.id ?? ''}`} room={room}
+        desktop={desktop} view={view} translate={translate} locale={locale} back={back} sourceId={source?.id} /> : source ?
+        <Empty title={translate(source.state === 'loading' ? 'inboxSourceOpening' : source.state === 'retry' ? 'inboxSourceRetry' : 'inboxSourceMissing')}>
+          <Button label={translate('backToInbox')} onClick={() => desktop.navigate('inbox')} />
+          {source.state === 'retry' && <Button variant="ghost" label={translate('retry')} onClick={() => void desktop.openInboxSource(source)} />}
+        </Empty> :
+        <Empty title={translate(selected ? 'conversationUnavailable' : 'pickTopic')} description={translate(selected ? 'conversationUnavailableHelp' : 'pickConversationHelp')}>
+          {selected && <Button label={translate('backToTopics')} onClick={back} />}
+          {selected && <Button variant="ghost" label={translate('sync')} onClick={() => void desktop.refresh(true)} />}
+        </Empty>}
+    </LayoutContent>} />;
+}
 
 function Post({ post, locale, translate, preview = false, draft = false, preparations, open, reply, quote }: {
   post: Message; locale: Locale; translate: Translate; preview?: boolean; draft?: boolean; preparations?: string;
@@ -50,8 +111,8 @@ function Post({ post, locale, translate, preview = false, draft = false, prepara
   </VStack>;
 }
 
-export function TopicReader({ room, desktop, view, translate, locale, back, sourceId, premise }: {
-  room: Room; desktop: Desktop; view: View; translate: Translate; locale: Locale; back: () => void; sourceId?: string; premise: ReactNode;
+function TopicReader({ room, desktop, view, translate, locale, back, sourceId }: {
+  room: Room; desktop: Desktop; view: View; translate: Translate; locale: Locale; back: () => void; sourceId?: string;
 }) {
   const [target, setTarget] = useState<TopicTarget>(() => sourceId ? { view: 'thread', message_id: sourceId } : topicPosts);
   const [editor, showEditor] = useState<string>();
@@ -191,8 +252,9 @@ export function TopicReader({ room, desktop, view, translate, locale, back, sour
               icon={<Icon icon={PlusIcon} />} onClick={() => compose('post')} />}
           </HStack>
           {target.view === 'posts' && <>
-            {premise}
+            {purpose && !details && <Text as="p" className="topic-purpose" color="secondary"><strong>{translate('topicPurpose')}</strong> · {purpose}</Text>}
             <HStack align="center" wrap="wrap" gap={2} className="topic-tools">
+              <Text size="sm" color="secondary">{translate(topic.visibility ?? 'unknown')}</Text>
               {topic.unread > 0 && <>
                 <Button id="topic-unread-opener" size="sm" variant="ghost" label={translate('unreadActivity')} onClick={() => navigate({ view: 'unread' }, 'topic-unread-opener')} />
                 <Unread count={topic.unread} t={translate} />
