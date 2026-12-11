@@ -112,10 +112,7 @@ function Snapshot {
 function Decode([string]$text) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text)) }
 try {
     $current = Snapshot
-    if ($env:SAIRN_REGISTRY_BEFORE) {
-        if ((ConvertTo-Json -InputObject $current -Compress -Depth 5) -cne (Decode $env:SAIRN_REGISTRY_BEFORE)) {
-            throw 'The SAIRN Desktop registry changed during update; it was not overwritten.'
-        }
+    if ($env:SAIRN_REGISTRY_AFTER) {
         $restore = (Decode $env:SAIRN_REGISTRY_AFTER) | ConvertFrom-Json
         foreach ($name in $paths.Keys) {
             $entry = $restore.$name
@@ -135,11 +132,9 @@ try {
 } finally { $base.Dispose() }
 `;
 
-function registry(ctx, before, after) {
-  const encode = text => Buffer.from(text, 'utf8').toString('base64');
-  return ctx.ps(readRegistry, before === undefined ? {} : {
-    SAIRN_REGISTRY_BEFORE: encode(before), SAIRN_REGISTRY_AFTER: encode(after),
-  });
+// Reads the SAIRN Desktop registry snapshot; with `after`, first makes the registry match it.
+function registry(ctx, after) {
+  return ctx.ps(readRegistry, after === undefined ? {} : { SAIRN_REGISTRY_AFTER: Buffer.from(after, 'utf8').toString('base64') });
 }
 
 function verifyRegistry(ctx, snapshot, version, { partial = false } = {}) {
