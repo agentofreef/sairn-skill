@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Kind, ProviderFormat, Settings } from './model';
+import type { Kind, ModelConnection, ProviderFormat, Settings } from './model';
 
 export type Session = { revision: string | null; signing_out?: boolean; version: string };
 export type Challenge = { code: string; interval: number; expires_in: number };
@@ -23,8 +23,9 @@ export type LocalModelRequest = { op: 'local_model' } | { op: 'check_local_model
     model: string | null; manual: { format: ProviderFormat; base_url: string; key?: string | null } | null;
   };
 };
+export type ListModelsRequest = { op: 'list_local_models'; connection: ModelConnection };
 export type ProtectedRequest = (ReadRequest & { snapshot?: boolean })
-  | SendRequest | TopicRead | TopicPublish | LocalModelRequest
+  | SendRequest | TopicRead | TopicPublish | LocalModelRequest | ListModelsRequest
   | { op: 'inbox'; cursor?: string }
   | { op: 'topics'; id: string }
   | { op: 'logout' | 'sync' | 'settings' }

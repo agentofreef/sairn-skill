@@ -78,7 +78,7 @@ pub(super) fn unchecked(error: Error) -> Error {
         error.exit,
         "model_status_unchecked",
         format!(
-            "Local model status could not be checked. Runtime installation is separate. {fallback}"
+            "Model configuration status could not be checked. Runtime installation is separate. {fallback}"
         ),
     )
     .redact(None)

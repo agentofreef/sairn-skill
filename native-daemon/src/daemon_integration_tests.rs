@@ -481,6 +481,116 @@ async fn local_model_validates_request_bodies() {
 }
 
 #[tokio::test]
+async fn local_model_catalog_is_authenticated_read_only_and_body_bounded() {
+    let Some(config) =
+        isolated_model_config("local_model_catalog_is_authenticated_read_only_and_body_bounded")
+            .await
+    else {
+        return;
+    };
+    let directory = directory();
+    let local = Local::start(directory.path());
+    let path = "/local/v1/model/catalog";
+    let draft = json!({"format":"openai","base_url":"https://model.invalid/v1"});
+    let post = || human_model_request(&local, MODEL_ORIGIN, Method::POST, path);
+    assert_error(
+        local
+            .request(Method::POST, path)
+            .json(&draft)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+    )
+    .await;
+    assert_error(
+        local
+            .api(Method::POST, path, MODEL_ORIGIN)
+            .bearer_auth(TOKEN)
+            .json(&draft)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "actor_mismatch",
+    )
+    .await;
+    assert_error(
+        post().json(&draft).send().await.unwrap(),
+        StatusCode::CONFLICT,
+        "session_changed",
+    )
+    .await;
+    let sessions = save_model_session(&config, MODEL_ORIGIN);
+    let saved = ok_json(
+        human_model_request(&local, MODEL_ORIGIN, Method::PUT, llm::ROUTE)
+            .json(&json!({"model":"kept-model","manual":null}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let settings = std::fs::read(config.join("llm-settings.json")).unwrap();
+    assert_error(
+        post().json(&draft).send().await.unwrap(),
+        StatusCode::BAD_REQUEST,
+        "model_catalog_key_required",
+    )
+    .await;
+    for (request, status, code) in [
+        (post().body("{}"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_content_type"),
+        (post().json(&json!({})), StatusCode::BAD_REQUEST, "invalid_json"),
+        (post().json(&json!({"format":"openai","base_url":"https://model.invalid/v1","model":"not-allowed","key":MODEL_KEY})), StatusCode::BAD_REQUEST, "invalid_json"),
+        (post().header(header::CONTENT_TYPE, "application/json").body(vec![b' '; llm::LIMIT as usize + 1]), StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+        (human_model_request(&local, MODEL_ORIGIN, Method::POST, "/local/v1/model/catalog?next=bad").json(&draft), StatusCode::BAD_REQUEST, "invalid_request"),
+    ] {
+        assert_error(request.send().await.unwrap(), status, code).await;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connection = json!({"format":"anthropic","base_url":format!("https://{}", listener.local_addr().unwrap()),"key":MODEL_KEY});
+    let (response, ()) = timeout(DEADLINE, async {
+        tokio::join!(post().json(&connection).send(), async {
+            let socket = listener.accept().await.unwrap();
+            // Catalog discovery must not keep the session lock or mutate inference health.
+            assert!(sessions.try_hold(MODEL_ORIGIN).is_ok());
+            assert!(!config.join("llm-health.json").exists());
+            drop(socket);
+        })
+    })
+    .await
+    .unwrap();
+    assert_error(
+        response.unwrap(),
+        StatusCode::BAD_GATEWAY,
+        "model_catalog_unavailable",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(config.join("llm-settings.json")).unwrap(),
+        settings
+    );
+    assert!(!config.join("llm-health.json").exists());
+    assert_eq!(
+        ok_json(local.request(Method::GET, llm::ROUTE).send().await.unwrap()).await,
+        saved
+    );
+
+    let (response, ()) = timeout(DEADLINE, async {
+        tokio::join!(post().json(&connection).send(), async {
+            let socket = listener.accept().await.unwrap();
+            sessions.forget(MODEL_ORIGIN, MODEL_HUMAN).unwrap();
+            drop(socket);
+        })
+    })
+    .await
+    .unwrap();
+    assert_error(response.unwrap(), StatusCode::CONFLICT, "session_changed").await;
+    assert!(local.state.scheduled.lock().unwrap().is_empty());
+    local.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_model_health_is_fingerprinted() {
     let Some(config) = isolated_model_config("local_model_health_is_fingerprinted").await else {
         return;

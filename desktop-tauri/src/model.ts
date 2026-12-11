@@ -22,6 +22,8 @@ export type Settings = {
 };
 export type SettingsRoster = { items: Record<string, Settings>; hidden: string[] };
 export type ProviderFormat = 'openai' | 'anthropic';
+export type ModelConnection = { format: ProviderFormat; base_url: string; key?: string };
+export type ModelOption = { id: string; name: string };
 type ProviderInfo = {
   source: 'environment' | 'file' | 'desktop' | 'agent'; format: ProviderFormat; base_url: string; model: string | null;
 };
@@ -60,6 +62,19 @@ function providerInfo(value: unknown): ProviderInfo | null {
       (format !== 'openai' && format !== 'anthropic') || typeof base_url !== 'string' ||
       (model !== null && typeof model !== 'string')) throw malformed;
   return { source, format, base_url, model };
+}
+
+export function modelCatalog(value: unknown): ModelOption[] {
+  const { models } = record(value);
+  if (!Array.isArray(models)) throw malformed;
+  const seen = new Set<string>();
+  return models.flatMap(value => {
+    const { id, name } = record(value);
+    if (typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !name.trim()) throw malformed;
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{ id, name }];
+  });
 }
 
 export function localModelReport(value: unknown): LocalModelReport {

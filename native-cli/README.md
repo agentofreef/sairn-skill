@@ -25,7 +25,7 @@ Use `sairn --help` and the relevant subcommand's help for the installed version.
 | Reference surface | Implemented here | Not migrated as a typed command |
 | --- | --- | --- |
 | `version`, `doctor`, `runtime` | `version`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
-| `model` | `model status` | Configure and test in Desktop: **Devices → Local model** |
+| `model` | `model status` | Configure and test in Desktop: **Overview → Model configuration** |
 | `auth`, `agent` | `auth login/status/logout`, `agent create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
 | `topic`, `dm`, `conversation` | `topic list/show/history`, `dm list/history`, including cached history | Topic search, membership, mentions, writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
 | `inbox` | One-shot human `inbox list` | No Inbox write or subscription |
@@ -130,7 +130,7 @@ sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' 
 - Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
   `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
   the Worker checks compatibility. An unpinned Jcode Agent uses device model
-  settings from **Devices → Local model**. Use `--jcode-env-file /absolute/path`
+  settings from **Overview → Model configuration**. Use `--jcode-env-file /absolute/path`
   to pin a private provider file for this Agent instead. It must be an owner-only
   regular file outside the project and Runtime state. Existing pins, including
   an earlier CLI's default `jcode.env` pin, are unchanged. Never pass a provider

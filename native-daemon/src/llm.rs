@@ -3,6 +3,7 @@ use reqwest::{Client, RequestBuilder, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     io::{self, Write},
     net::{Ipv4Addr, Ipv6Addr},
     path::{Component, Path, PathBuf},
@@ -28,6 +29,47 @@ const ENV_FILE: &str = "jcode.env";
 const HEALTH: &str = "llm-health.json";
 const LEGACY_MODEL: &str = "gpt-6.2-sol";
 const KEY_NAMES: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_TOKEN", "ANTHROPIC_API_KEY"];
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+const CATALOG_PAGE_COUNT: usize = 50;
+const CATALOG_MODEL_LIMIT: usize = 5_000;
+const CATALOG_PAGE_LIMIT: usize = 1024 * 1024;
+const CATALOG_BYTE_LIMIT: usize = 4 * CATALOG_PAGE_LIMIT;
+
+#[derive(Debug, Serialize)]
+pub struct Catalog {
+    models: Vec<CatalogModel>,
+}
+
+#[derive(Debug, Serialize)]
+struct CatalogModel {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogError {
+    KeyRequired,
+    InvalidConnection,
+    Rejected,
+    Unsupported,
+    Malformed,
+    Limit,
+    Timeout,
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+struct CatalogPage {
+    data: Vec<CatalogEntry>,
+    has_more: Option<bool>,
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogEntry {
+    id: String,
+    display_name: Option<String>,
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -209,29 +251,10 @@ impl Store {
         if model.as_deref().is_some_and(|model| !valid_model(model)) {
             return Err(Status::Invalid);
         }
-        let manual = if let Some(manual) = update.manual {
-            let base_url = manual.base_url.trim().trim_end_matches('/').to_owned();
-            let key = manual
-                .key
-                .filter(|key| !key.is_empty())
-                .or_else(|| {
-                    saved
-                        .manual
-                        .as_ref()
-                        .filter(|saved| saved.format == manual.format && saved.base_url == base_url)
-                        .map(|saved| saved.key.clone())
-                })
-                .ok_or(Status::Missing)?;
-            let credentials = Credentials {
-                format: manual.format,
-                base_url,
-                key,
-            };
-            credentials.endpoint(false)?;
-            Some(credentials)
-        } else {
-            None
-        };
+        let manual = update
+            .manual
+            .map(|manual| manual.credentials(saved.manual.as_ref()))
+            .transpose()?;
         let file = self
             .file_provider()
             .ok()
@@ -254,6 +277,32 @@ impl Store {
             return Err(Status::ModelMissing);
         }
         self.write(SETTINGS, &Settings { model, manual })
+    }
+
+    fn catalog_credentials(&self, connection: Manual) -> Result<Credentials, Status> {
+        let saved = self.settings()?;
+        let credentials = connection.credentials(saved.manual.as_ref())?;
+        if !safe_metadata(&credentials.base_url, &environment) {
+            return Err(Status::Invalid);
+        }
+        Ok(credentials)
+    }
+
+    pub async fn catalog(&self, connection: Manual) -> Result<Catalog, CatalogError> {
+        let credentials = self.catalog_credentials(connection).map_err(|status| {
+            if status == Status::Missing {
+                CatalogError::KeyRequired
+            } else {
+                CatalogError::InvalidConnection
+            }
+        })?;
+        let endpoint = credentials
+            .catalog_endpoint()
+            .map_err(|_| CatalogError::InvalidConnection)?;
+        let client = provider_client().map_err(|_| CatalogError::Unavailable)?;
+        credentials
+            .catalog_with(&client, endpoint, CATALOG_TIMEOUT)
+            .await
     }
 
     pub fn resolve(&self) -> Result<Provider, Status> {
@@ -498,6 +547,28 @@ fn safe_metadata(value: &str, get: &impl Fn(&str) -> Option<String>) -> bool {
         .any(|key| !key.is_empty() && value.contains(&key))
 }
 
+impl Manual {
+    fn credentials(self, saved: Option<&Credentials>) -> Result<Credentials, Status> {
+        let base_url = self.base_url.trim().trim_end_matches('/').to_owned();
+        let key = self
+            .key
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                saved
+                    .filter(|saved| saved.format == self.format && saved.base_url == base_url)
+                    .map(|saved| saved.key.clone())
+            })
+            .ok_or(Status::Missing)?;
+        let credentials = Credentials {
+            format: self.format,
+            base_url,
+            key,
+        };
+        credentials.endpoint(false)?;
+        Ok(credentials)
+    }
+}
+
 impl Credentials {
     fn endpoint(&self, allow_fixture: bool) -> Result<Url, Status> {
         let core = self.key.trim_end_matches('=');
@@ -535,6 +606,141 @@ impl Credentials {
             .ok_or(Status::Invalid)
     }
 
+    fn catalog_endpoint(&self) -> Result<Url, Status> {
+        self.endpoint(false)?;
+        let operation = match self.format {
+            Format::Anthropic if !self.base_url.ends_with("/v1") => "v1/models",
+            _ => "models",
+        };
+        model_endpoint(&self.base_url, operation).ok_or(Status::Invalid)
+    }
+
+    async fn catalog_with(
+        &self,
+        client: &Client,
+        endpoint: Url,
+        deadline: Duration,
+    ) -> Result<Catalog, CatalogError> {
+        tokio::time::timeout(deadline, async {
+            let mut models = Vec::new();
+            let mut ids = HashSet::new();
+            let mut cursors = HashSet::new();
+            let mut cursor = None;
+            let mut total_bytes = 0;
+            let mut total_models = 0;
+            for _ in 0..CATALOG_PAGE_COUNT {
+                let mut request =
+                    provider_auth(client.get(endpoint.clone()), self.format, &self.key)
+                        .header(header::ACCEPT, "application/json")
+                        .header(header::ACCEPT_ENCODING, "identity");
+                if let Some(cursor) = cursor.as_deref() {
+                    request = request.query(&[("after_id", cursor)]);
+                }
+                let mut response = request
+                    .send()
+                    .await
+                    .map_err(|_| CatalogError::Unavailable)?;
+                let status = response.status();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                ) {
+                    return Err(CatalogError::Rejected);
+                }
+                if status.is_redirection()
+                    || matches!(
+                        status,
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    )
+                {
+                    return Err(CatalogError::Unsupported);
+                }
+                if status != reqwest::StatusCode::OK {
+                    return Err(CatalogError::Unavailable);
+                }
+                if !response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+                    || response.headers().contains_key(header::CONTENT_ENCODING)
+                {
+                    return Err(CatalogError::Malformed);
+                }
+                let limit = CATALOG_PAGE_LIMIT.min(CATALOG_BYTE_LIMIT - total_bytes);
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > limit as u64)
+                {
+                    return Err(CatalogError::Limit);
+                }
+                let mut data = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| CatalogError::Unavailable)?
+                {
+                    if chunk.len() > limit - data.len() {
+                        return Err(CatalogError::Limit);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                total_bytes += data.len();
+                let page: CatalogPage =
+                    serde_json::from_slice(&data).map_err(|_| CatalogError::Malformed)?;
+                total_models += page.data.len();
+                if total_models > CATALOG_MODEL_LIMIT {
+                    return Err(CatalogError::Limit);
+                }
+                let has_more = match self.format {
+                    Format::Anthropic => page.has_more.ok_or(CatalogError::Malformed)?,
+                    Format::Openai if page.has_more == Some(true) => {
+                        return Err(CatalogError::Unsupported);
+                    }
+                    Format::Openai => false,
+                };
+                if has_more {
+                    let next = page
+                        .last_id
+                        .filter(|id| page.data.last().is_some_and(|entry| entry.id == *id))
+                        .filter(|id| valid_model(id) && catalog_metadata(id, &self.key))
+                        .ok_or(CatalogError::Malformed)?;
+                    if !cursors.insert(next.clone()) {
+                        return Err(CatalogError::Malformed);
+                    }
+                    cursor = Some(next);
+                }
+                for entry in page.data {
+                    let name = entry
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&entry.id);
+                    if !valid_model(&entry.id)
+                        || !catalog_metadata(&entry.id, &self.key)
+                        || name.len() > 256
+                        || name.chars().any(char::is_control)
+                        || !catalog_metadata(name, &self.key)
+                    {
+                        return Err(CatalogError::Malformed);
+                    }
+                    if ids.insert(entry.id.clone()) {
+                        let name = name.to_owned();
+                        models.push(CatalogModel { id: entry.id, name });
+                    }
+                }
+                if !has_more {
+                    return Ok(Catalog { models });
+                }
+            }
+            Err(CatalogError::Limit)
+        })
+        .await
+        .unwrap_or(Err(CatalogError::Timeout))
+    }
+
     fn provider(self, model: Option<String>, allow_fixture: bool) -> Result<Provider, Status> {
         let endpoint = self.endpoint(allow_fixture)?;
         let model = model.ok_or(Status::ModelMissing)?;
@@ -570,18 +776,7 @@ impl Provider {
     }
 
     pub fn request(&self, client: &Client) -> RequestBuilder {
-        let request = client.post(self.endpoint.clone());
-        match self.format {
-            Format::Openai => request.bearer_auth(&self.key),
-            Format::Anthropic => {
-                let mut key =
-                    header::HeaderValue::from_str(&self.key).expect("validated provider key");
-                key.set_sensitive(true);
-                request
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01")
-            }
-        }
+        provider_auth(client.post(self.endpoint.clone()), self.format, &self.key)
     }
 
     pub async fn complete_chat(
@@ -672,15 +867,7 @@ impl Provider {
     }
 
     async fn probe(&self) -> Status {
-        let Ok(client) = Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(10))
-            .build()
-        else {
+        let Ok(client) = provider_client() else {
             return Status::Unavailable;
         };
         let body =
@@ -694,6 +881,37 @@ impl Provider {
             Err(status) => status,
         }
     }
+}
+
+fn provider_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
+        .build()
+}
+
+fn provider_auth(request: RequestBuilder, format: Format, key: &str) -> RequestBuilder {
+    match format {
+        Format::Openai => request.bearer_auth(key),
+        Format::Anthropic => {
+            let mut key = header::HeaderValue::from_str(key).expect("validated provider key");
+            key.set_sensitive(true);
+            request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+        }
+    }
+}
+
+fn catalog_metadata(value: &str, key: &str) -> bool {
+    !value.contains(key)
+        && value
+            .split_whitespace()
+            .all(|part| safe_metadata(part, &environment))
 }
 
 fn complete_text_stream(raw: &[u8]) -> bool {

@@ -340,6 +340,89 @@ fn local_model_routes_require_the_human_session_and_return_redacted_reports() {
 
 #[cfg(unix)]
 #[test]
+fn local_model_catalog_forwards_only_the_draft_and_projects_secret_free_models() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let runtime = runtime();
+    let connection =
+        json!({"format":"anthropic","base_url":"https://provider.invalid","key":"synthetic-key"});
+    for revision in [Value::Null, json!("stale")] {
+        let error = runtime
+            .block_on(desktop.handle(request(
+                json!({"op":"list_local_models","revision":revision,"connection":connection}),
+            )))
+            .unwrap_err();
+        assert_eq!(error.code, "session_changed");
+    }
+    assert!(serde_json::from_value::<Request>(json!({"op":"list_local_models","connection":{"format":"openai","base_url":"https://provider.invalid/v1","model":"not-allowed"}})).is_err());
+    let expected = connection.clone();
+    let fixture_server = serve_once(fixture.path(), move |headers, body| {
+        assert!(headers.starts_with("POST /local/v1/model/catalog HTTP/1.1\r\n"));
+        assert!(headers.contains("authorization: Bearer as_h_fixture\r\n"));
+        assert!(headers.contains(&format!("{}: human\r\n", ipc::EXPECT_ACTOR)));
+        assert!(!headers.contains(ipc::SNAPSHOT));
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        Some(
+            json!({"models":[{"id":"fixture-model","name":"Fixture model","key":"synthetic-key","provider_response":{"unused":true}}],"key":"synthetic-key","data":["not-rendered"]}),
+        )
+    });
+    let revision = desktop.session_revision().unwrap();
+    assert_eq!(runtime.block_on(desktop.handle(request(json!({"op":"list_local_models","revision":revision,"snapshot":true,"connection":connection})))).unwrap(), json!({"models":[{"id":"fixture-model","name":"Fixture model"}]}));
+    fixture_server.join().unwrap();
+}
+
+#[test]
+fn local_model_catalog_projection_rejects_invalid_or_secret_bearing_options() {
+    assert_eq!(
+        ModelCatalog::projection(json!({"models":[]}), None).unwrap(),
+        json!({"models":[]})
+    );
+    for value in [
+        json!({}),
+        json!({"models":null}),
+        json!({"models":[{"id":"model-a"}]}),
+        json!({"models":[{"id":"bad model","name":"Model"}]}),
+        json!({"models":[{"id":"model-a","name":"\nModel"}]}),
+        json!({"models":[{"id":"model-a","name":""}]}),
+        json!({"models":[{"id":"model-a","name":"synthetic-key"}]}),
+        json!({"models":[{"id":"model-a","name":"Model"},{"id":"model-a","name":"Duplicate"}]}),
+        json!({"models":[{"id":"x".repeat(193),"name":"Model"}]}),
+        json!({"models":[{"id":"model-a","name":"x".repeat(257)}]}),
+        json!({"models":vec![json!({"id":"model-a","name":"Model"});5001]}),
+    ] {
+        assert_eq!(
+            ModelCatalog::projection(value, Some("synthetic-key"))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_model_catalog_discards_a_response_after_session_change() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let path = fixture.path().to_owned();
+    let fixture_server = serve_once(fixture.path(), move |_, body| {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"format":"openai","base_url":"https://provider.invalid/v1"})
+        );
+        save_user(&path, "as_h_replacement");
+        Some(json!({"models":[]}))
+    });
+    let revision = desktop.session_revision().unwrap();
+    let error = runtime().block_on(desktop.handle(request(json!({"op":"list_local_models","revision":revision,"connection":{"format":"openai","base_url":"https://provider.invalid/v1"}})))).unwrap_err();
+    assert_eq!(error.code, "session_changed");
+    fixture_server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn lost_message_receipt_is_unknown_and_not_replayed() {
     let fixture = fixture();
     save_user(fixture.path(), "as_h_fixture");

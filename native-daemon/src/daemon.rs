@@ -33,6 +33,7 @@ use {
 
 const MAX_BODY: usize = 100_000_000;
 const MODEL_CHECK: &str = "/local/v1/model/check";
+const MODEL_CATALOG: &str = "/local/v1/model/catalog";
 const SYNC_PERIOD: Duration = Duration::from_secs(12);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(3);
@@ -97,7 +98,7 @@ impl IntoResponse for Failure {
                 "Local Agent management is not supported in the Windows Daemon preview."
             }
             "jcode_model_settings_required" => {
-                "Configure and test the Jcode provider and default model in SAIRN Desktop: Devices → Local model."
+                "Configure and test the Jcode provider and default model in SAIRN Desktop: Overview → Model configuration."
             }
             "invalid_jcode_env_file" => {
                 "Check --jcode-env-file: use an absolute path to a private provider file outside the workspace and runtime."
@@ -113,6 +114,30 @@ impl IntoResponse for Failure {
             }
             "model_settings_changed" => {
                 "The provider or model changed during the connection test. Refresh and test again."
+            }
+            "model_catalog_key_required" => {
+                "Enter an API key, or reuse a saved key for the same protocol and service URL."
+            }
+            "invalid_model_connection" => {
+                "Check the model protocol, HTTPS service URL and API key."
+            }
+            "model_catalog_rejected" => {
+                "The model service rejected the API key or its model-list permission."
+            }
+            "model_catalog_unsupported" => {
+                "The service does not expose a supported model catalog. Check its base URL and models endpoint."
+            }
+            "model_catalog_malformed" => {
+                "The service returned an invalid or incomplete model catalog. Check its models endpoint."
+            }
+            "model_catalog_limit" => {
+                "The complete model catalog exceeds the supported size or page limit. Use a smaller service catalog."
+            }
+            "model_catalog_timeout" => {
+                "The complete model catalog did not arrive in time. Check the service and retry."
+            }
+            "model_catalog_unavailable" => {
+                "Could not fetch the complete model catalog. Check the service URL and connection, then retry."
             }
             "model_config_unavailable" => "The local model configuration directory is unavailable.",
             _ => "The local Daemon could not complete this request.",
@@ -775,10 +800,13 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
     let agents = path == "/local/v1/agents" || path.starts_with("/local/v1/agents/");
     let managed = path.starts_with(MANAGED_PATH);
     let method = request.method().clone();
+    let catalog = path == MODEL_CATALOG && method == Method::POST;
     let model = path == llm::ROUTE && matches!(method, Method::GET | Method::PUT)
-        || path == MODEL_CHECK && method == Method::POST;
+        || path == MODEL_CHECK && method == Method::POST
+        || catalog;
     if (local_route || snapshot)
-        && !((agents || model) && method == Method::PUT || managed && method == Method::POST)
+        && !((agents || model) && method == Method::PUT
+            || (managed || catalog) && method == Method::POST)
         && request.body().size_hint().exact() != Some(0)
     {
         return Err(invalid());
@@ -923,9 +951,14 @@ async fn local_model(
     }
     let store = llm::Store::current()
         .ok_or_else(|| Failure::new(StatusCode::SERVICE_UNAVAILABLE, "model_config_unavailable"))?;
+    if request.uri().path() == MODEL_CATALOG {
+        let profile =
+            profile.ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+        return model_catalog(request, &store, profile).await;
+    }
     let method = request.method().clone();
     let update = if method == Method::PUT {
-        Some(read_model_update(request).await?)
+        Some(read_model_body(request).await?)
     } else {
         None
     };
@@ -983,7 +1016,49 @@ async fn local_model(
     })
 }
 
-async fn read_model_update(request: Request<Body>) -> Result<llm::Update, Failure> {
+async fn model_catalog(
+    request: Request<Body>,
+    store: &llm::Store,
+    profile: &Profile,
+) -> Result<Response, Failure> {
+    let sessions = ipc::Sessions::at(store.directory().to_owned());
+    let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
+    let current = || {
+        let (revision, session) = sessions.inspect(&profile.base).map_err(|_| changed())?;
+        session
+            .filter(|session| session.token == profile.token)
+            .map(|_| revision)
+            .ok_or_else(changed)
+    };
+    let revision = current()?;
+    let connection = read_model_body(request).await?;
+    if current()? != revision {
+        return Err(changed());
+    }
+    let result = store.catalog(connection).await;
+    if current()? != revision {
+        return Err(changed());
+    }
+    let catalog = result.map_err(|error| {
+        use llm::CatalogError::*;
+        let (status, code) = match error {
+            KeyRequired => (StatusCode::BAD_REQUEST, "model_catalog_key_required"),
+            InvalidConnection => (StatusCode::BAD_REQUEST, "invalid_model_connection"),
+            Rejected => (StatusCode::BAD_GATEWAY, "model_catalog_rejected"),
+            Unsupported => (StatusCode::BAD_GATEWAY, "model_catalog_unsupported"),
+            Malformed => (StatusCode::BAD_GATEWAY, "model_catalog_malformed"),
+            Limit => (StatusCode::BAD_GATEWAY, "model_catalog_limit"),
+            Timeout => (StatusCode::GATEWAY_TIMEOUT, "model_catalog_timeout"),
+            Unavailable => (StatusCode::BAD_GATEWAY, "model_catalog_unavailable"),
+        };
+        Failure::new(status, code)
+    })?;
+    Ok(response_actor(Json(catalog).into_response(), "human"))
+}
+
+async fn read_model_body<T: serde::de::DeserializeOwned>(
+    request: Request<Body>,
+) -> Result<T, Failure> {
     let json_type = single(request.headers(), header::CONTENT_TYPE.as_str())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));

@@ -16,6 +16,7 @@ const MIN_RUNTIME: (u32, u32, u32) = (0, 1, 37);
 const MIN_UNREAD_RUNTIME: (u32, u32, u32) = (0, 1, 40);
 pub(crate) const MODEL_ROUTE: &str = "/local/v1/model";
 pub(crate) const MODEL_CHECK_ROUTE: &str = "/local/v1/model/check";
+pub(crate) const MODEL_CATALOG_ROUTE: &str = "/local/v1/model/catalog";
 pub(crate) const UNREAD_ROUTE: &str = "/local/v1/unread";
 pub(crate) const UNREAD_RUNTIME_UNSUPPORTED: &str = "unread_runtime_unsupported";
 
@@ -259,12 +260,7 @@ impl Client {
             return Err(ClientError::new(400, "invalid_request"));
         }
         let base = self.base()?;
-        let timeout = if method == Method::POST && route == MODEL_CHECK_ROUTE {
-            16
-        } else {
-            5
-        };
-        tokio::time::timeout(Duration::from_secs(timeout), async {
+        tokio::time::timeout(request_timeout(&method, route), async {
             let (mut transport, _connection) = connect(directory, route).await?;
             let mut request = Request::builder()
                 .method(method.clone())
@@ -395,6 +391,15 @@ impl ScopedClient {
     }
 }
 
+fn request_timeout(method: &Method, route: &str) -> Duration {
+    Duration::from_secs(match (method, route) {
+        // Three seconds to read the draft, twenty for all provider pages, plus IPC overhead.
+        (&Method::POST, MODEL_CATALOG_ROUTE) => 26,
+        (&Method::POST, MODEL_CHECK_ROUTE) => 16,
+        _ => 5,
+    })
+}
+
 pub(crate) fn invalid_response() -> ClientError {
     ClientError::new(502, "invalid_response")
 }
@@ -480,6 +485,27 @@ fn io_error(method: &Method) -> ClientError {
 fn is_header(headers: &HeaderMap, name: &str, expected: &str) -> bool {
     let mut values = headers.get_all(name).iter();
     values.next().is_some_and(|value| value == expected) && values.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ipc_timeout_allows_body_read_and_the_complete_provider_deadline() {
+        assert_eq!(
+            request_timeout(&Method::POST, "/local/v1/model/catalog"),
+            Duration::from_secs(26)
+        );
+        assert_eq!(
+            request_timeout(&Method::POST, MODEL_CHECK_ROUTE),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            request_timeout(&Method::GET, MODEL_ROUTE),
+            Duration::from_secs(5)
+        );
+    }
 }
 
 async fn decode(body: Incoming) -> Result<Value> {

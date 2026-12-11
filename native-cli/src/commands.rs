@@ -288,7 +288,7 @@ fn help(group: &str) -> Reply {
                 "List local bindings for the configured API origin. No bearer is sent."
             }
             Action::OperatorRead(LOCAL_MODEL) => {
-                "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure and test in Desktop: Devices → Local model."
+                "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure in Desktop: Overview → Model configuration → Get model list; select a model and save. Testing is a separate action."
             }
             Action::OperatorRead(_) => "Read this Runtime's status. No bearer is sent.",
             Action::Get(AGENT_CONNECTIONS) => {

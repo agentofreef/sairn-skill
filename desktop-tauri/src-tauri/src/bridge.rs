@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use url::{Host, Url, form_urlencoded};
 
 use crate::client::{
-    Client, ClientError, MODEL_CHECK_ROUTE, MODEL_ROUTE, ScopedClient, UNREAD_ROUTE,
-    invalid_response,
+    Client, ClientError, MODEL_CATALOG_ROUTE, MODEL_CHECK_ROUTE, MODEL_ROUTE, ScopedClient,
+    UNREAD_ROUTE, invalid_response,
 };
 
 const SETTINGS: &str = "/local/v1/agents";
@@ -108,6 +108,9 @@ enum Operation {
         settings: ModelUpdate,
     },
     CheckLocalModel,
+    ListLocalModels {
+        connection: ManualProvider,
+    },
     Settings,
     SaveSettings {
         id: String,
@@ -193,6 +196,48 @@ impl ModelReport {
     fn projection(value: Value) -> Result {
         let report: Self = serde_json::from_value(value).map_err(|_| invalid_response())?;
         serde_json::to_value(report).map_err(|_| invalid_response())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModelCatalog {
+    models: Vec<ModelOption>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModelOption {
+    id: String,
+    name: String,
+}
+
+impl ModelCatalog {
+    fn projection(value: Value, key: Option<&str>) -> Result {
+        let catalog: Self = serde_json::from_value(value).map_err(|_| invalid_response())?;
+        let mut ids = HashSet::new();
+        if catalog.models.len() > 5_000
+            || catalog.models.iter().any(|model| {
+                model.id.len() > 192
+                    || !model
+                        .id
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    || !model
+                        .id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+                    || model.name.trim().is_empty()
+                    || model.name.len() > 256
+                    || model.name.chars().any(char::is_control)
+                    || key
+                        .filter(|key| !key.is_empty())
+                        .is_some_and(|key| model.id.contains(key) || model.name.contains(key))
+                    || !ids.insert(&model.id)
+            })
+        {
+            return Err(invalid_response());
+        }
+        serde_json::to_value(catalog).map_err(|_| invalid_response())
     }
 }
 
@@ -713,6 +758,12 @@ impl Desktop {
                 client
                     .request("POST", MODEL_CHECK_ROUTE, false, None)
                     .await?,
+            ),
+            ListLocalModels { connection } => ModelCatalog::projection(
+                client
+                    .request("POST", MODEL_CATALOG_ROUTE, false, Some(json!(&connection)))
+                    .await?,
+                connection.key.as_deref(),
             ),
             Settings => client.request("GET", SETTINGS, false, None).await,
             SaveSettings {

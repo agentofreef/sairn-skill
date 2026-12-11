@@ -14,6 +14,7 @@ import {
   RectangleStackIcon,
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
+import { LocalModel } from './local-model';
 import { agentPresence, authorization, type Agent, type Presence, type Room } from './model';
 import type { Desktop, View } from './state';
 import { displayRoom, Identity } from './ui';
@@ -212,6 +213,8 @@ export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: Ov
             )}
           </section>
         </header>
+
+        <LocalModel desktop={desktop} view={view} t={t} />
 
         <section className="overview-summary-strip" aria-label={t('home')}>
           <button

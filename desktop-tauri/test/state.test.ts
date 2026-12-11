@@ -90,6 +90,8 @@ test('local model settings keep credentials out of view state and discard a prob
   assert.equal(calls.length, 0);
   await desktop.refresh();
   desktop.navigate('devices');
+  assert.equal(await desktop.localModel({ op: 'local_model' }), false);
+  desktop.navigate('home');
   assert.ok(!calls.some(call => call.op === 'check_local_model'));
   assert.equal(await desktop.localModel({ op: 'local_model' }), true);
   assert.deepEqual(desktop.get().localModel.report, report);
@@ -111,6 +113,84 @@ test('local model settings keep credentials out of view state and discard a prob
   await desktop.refresh();
   check.resolve({ ...report, status: 'connected' });
   assert.equal(await probing, false);
+  assert.deepEqual(desktop.get().localModel, {});
+});
+
+test('model discovery lists an unsaved connection without a model, applying settings or retaining secrets', async () => {
+  const provider = { source: 'desktop', format: 'openai', base_url: 'https://saved.invalid/v1', model: 'working-model' };
+  const report = { env_file: '/private/jcode.env', default_model: 'working-model', manual: provider, provider, status: 'connected' };
+  const catalog = deferred();
+  const { desktop, calls, overrides } = fixture({ local_model: () => report, list_local_models: () => catalog.promise });
+  const connection = { format: 'anthropic', base_url: 'https://draft.invalid', key: 'synthetic-draft-key' } as const;
+  assert.equal(await desktop.listModels(connection), undefined);
+  await desktop.refresh();
+  await desktop.localModel({ op: 'local_model' });
+  const saved = desktop.get().localModel.report;
+  const listing = desktop.listModels(connection);
+  assert.equal(desktop.get().localModel.pending, 'list_local_models');
+  assert.deepEqual(calls.at(-1), { op: 'list_local_models', revision, connection });
+  assert.equal(await desktop.listModels(connection), undefined);
+  catalog.resolve({ models: [{ id: 'returned-model', name: 'Returned model', key: 'never-project-me' }], key: 'never-project-me' });
+  assert.deepEqual(await listing, [{ id: 'returned-model', name: 'Returned model' }]);
+  assert.equal(desktop.get().localModel.report, saved);
+  assert.equal(desktop.get().localModel.pending, undefined);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /synthetic-draft-key|never-project-me|returned-model/);
+  assert.ok(!calls.some(call => call.op === 'save_local_model' || call.op === 'check_local_model'));
+
+  overrides.list_local_models = () => ({ models: [] });
+  assert.deepEqual(await desktop.listModels({ format: 'openai', base_url: provider.base_url }), []);
+  assert.deepEqual(calls.at(-1), { op: 'list_local_models', revision, connection: { format: 'openai', base_url: provider.base_url } });
+  desktop.navigate('devices');
+  assert.equal(await desktop.listModels(connection), undefined);
+});
+
+test('model discovery rejects a malformed catalog as a whole and preserves the saved model on failure', async () => {
+  const provider = { source: 'desktop', format: 'openai', base_url: 'https://saved.invalid/v1', model: 'working-model' };
+  const report = { env_file: '/private/jcode.env', default_model: 'working-model', manual: provider, provider, status: 'connected' };
+  const { desktop, overrides } = fixture({ local_model: () => report });
+  const connection = { format: 'openai', base_url: provider.base_url } as const;
+  await desktop.refresh();
+  await desktop.localModel({ op: 'local_model' });
+  for (const malformed of [{}, { models: null }, { models: [{ id: 'ok', name: 'Okay' }, { id: 1, name: 'Wrong' }] }, { models: [{ id: '', name: 'Empty ID' }] }]) {
+    overrides.list_local_models = () => malformed;
+    assert.equal(await desktop.listModels(connection), undefined);
+    assert.equal(desktop.get().localModel.notice, 'localModelListInvalid');
+    assert.deepEqual(desktop.get().localModel.report, report);
+  }
+  overrides.list_local_models = () => { throw { status: 502, code: 'provider_catalog_failed', message: 'synthetic-key-must-not-leak' }; };
+  assert.equal(await desktop.listModels(connection), undefined);
+  assert.equal(desktop.get().localModel.notice, 'localModelListFailed');
+  assert.deepEqual(desktop.get().localModel.report, report);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /synthetic-key-must-not-leak/);
+});
+
+test('catalog failure codes become actionable localized notices without changing the active model', async () => {
+  const { desktop, overrides } = fixture();
+  await desktop.refresh();
+  const connection = { format: 'openai', base_url: 'https://provider.invalid/v1' } as const;
+  const notices = {
+    model_catalog_key_required: 'localModelListKeyRequired', invalid_model_connection: 'localModelListConnectionInvalid',
+    model_catalog_rejected: 'localModelListRejected', model_catalog_unsupported: 'localModelListUnsupported',
+    model_catalog_malformed: 'localModelListInvalid', model_catalog_limit: 'localModelListLimit',
+    model_catalog_timeout: 'localModelListTimeout', model_catalog_unavailable: 'localModelListFailed',
+  };
+  for (const [code, notice] of Object.entries(notices)) {
+    overrides.list_local_models = () => { throw { status: 502, code }; };
+    assert.equal(await desktop.listModels(connection), undefined);
+    assert.equal(desktop.get().localModel.notice, notice);
+    assert.equal(desktop.get().phase, 'workspace', 'provider rejection does not end the desktop session');
+  }
+});
+
+test('model discovery discards results and failures from a replaced session', async () => {
+  const catalog = deferred();
+  const { desktop, overrides } = fixture({ list_local_models: () => catalog.promise });
+  await desktop.refresh();
+  const listing = desktop.listModels({ format: 'openai', base_url: 'https://draft.invalid/v1', key: 'synthetic-key' });
+  overrides.session = () => ({ revision: 'replacement', version: '0.1.76' });
+  await desktop.refresh();
+  catalog.resolve({ models: [{ id: 'obsolete', name: 'Obsolete' }] });
+  assert.equal(await listing, undefined);
   assert.deepEqual(desktop.get().localModel, {});
 });
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createElement, createRef } from 'react';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Conversations, lastVisibleSequence } from '../src/conversation';
 import { Contacts, Devices } from '../src/directory';
@@ -17,23 +17,43 @@ const desktop = new Desktop(async () => { throw new Error('Unexpected IPC from s
 const locale = 'en';
 const t = translator(locale);
 
-test('Devices opens a localized local model panel with a blank credential field', () => {
-  const view = { ...desktop.get(), phase: 'workspace', page: 'devices' } as const;
-  assert.match(renderToStaticMarkup(createElement(Devices, { desktop, t, locale, view })), /Local model/);
+test('Overview places inline model configuration before summaries and Devices has no duplicate entry', () => {
+  const view = { ...desktop.get(), phase: 'workspace', page: 'home' } as const;
+  const rendered = renderToStaticMarkup(createElement(OverviewWorkspace, { desktop, t, locale, view, chooseLocale() {} }));
+  assert.ok(rendered.indexOf('Model configuration') > rendered.indexOf('overview-title'));
+  assert.ok(rendered.indexOf('Model configuration') < rendered.indexOf('overview-summary-strip'));
+  assert.doesNotMatch(renderToStaticMarkup(createElement(Devices, { desktop, t, locale, view })), /Local model|Model configuration/);
+});
+
+test('inline model configuration keeps the saved model visible, masks keys and requires catalog selection', () => {
   const provider = { source: 'desktop', format: 'anthropic', base_url: 'https://provider.invalid', model: 'fixture-model' } as const;
   const report: LocalModelReport = { env_file: '/private/jcode.env', default_model: null, manual: provider, provider, status: 'unverified' };
   const rendered = renderToStaticMarkup(createElement(LocalModel, {
-    desktop, view: { ...view, localModel: { report } }, t: translator('zh-CN'), heading: createRef<HTMLHeadingElement>(), onBack() {},
+    desktop, view: { ...desktop.get(), localModel: { report } }, t: translator('zh-CN'),
   }));
-  assert.match(rendered, /本地模型/);
+  assert.match(rendered, /模型配置/);
+  assert.doesNotMatch(rendered, /返回设备|<h1|请输入此服务商支持的模型名称/);
   assert.match(rendered, /手动（桌面端）/);
   assert.match(rendered, /<dd>https:\/\/provider\.invalid<\/dd>/);
   assert.match(rendered, /fixture-model/);
-  assert.match(rendered, /默认模型/);
-  assert.match(rendered, /请输入此服务商支持的模型名称/);
   assert.match(rendered, /尚未测试/);
-  assert.match(rendered, /测试连接/);
+  assert.match(rendered, /获取模型列表/);
+  assert.match(rendered, /测试当前模型/);
+  assert.match(rendered, /真实推理请求/);
   assert.match(rendered.match(/<input\b[^>]*type="password"[^>]*>/)?.[0] ?? '', /value=""/);
+  assert.equal((rendered.match(/<input\b/g) ?? []).length, 2, 'URL and password only; no free-text model ID');
+  assert.match(rendered, /<button\b[^>]*role="combobox"[^>]*disabled/);
+  assert.match(rendered.match(/<button\b[^>]*data-variant="primary"[^>]*>/)?.[0] ?? '', /aria-disabled="true"/);
+});
+
+test('automatic environment configuration is a secondary choice and is not changed when Overview opens', () => {
+  const provider = { source: 'environment', format: 'openai', base_url: 'https://environment.invalid/v1', model: 'environment-model' } as const;
+  const report: LocalModelReport = { env_file: '/private/jcode.env', default_model: null, manual: null, provider, status: 'connected' };
+  const rendered = renderToStaticMarkup(createElement(LocalModel, { desktop, t, view: { ...desktop.get(), localModel: { report } } }));
+  assert.match(rendered, /environment-model/);
+  assert.match(rendered, /Use automatic configuration/);
+  assert.match(rendered, /Get model list/);
+  assert.match(rendered.match(/<button\b[^>]*data-variant="primary"[^>]*>/)?.[0] ?? '', /aria-disabled="true"/);
 });
 
 test('the Dashboard action renders a sized SVG with its accessible button name', () => {

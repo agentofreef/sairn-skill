@@ -45,7 +45,7 @@ impl fmt::Display for TurnError {
                 "Codex requires a private provider file outside the workspace and state"
             }
             Self::ModelSettings => {
-                "Check the local Jcode model in SAIRN Desktop: Devices → Local model"
+                "Check the local Jcode model in SAIRN Desktop: Overview → Model configuration"
             }
             Self::InvalidPrompt => "invalid bounded Codex prompt",
             Self::InvalidState => "invalid or mismatched private Codex turn state",

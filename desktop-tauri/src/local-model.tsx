@@ -1,101 +1,166 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useId, useReducer, useRef } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Heading } from '@astryxdesign/core/Heading';
-import { Layout, LayoutContent } from '@astryxdesign/core/Layout';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Selector } from '@astryxdesign/core/Selector';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { ArrowLeftIcon } from '@heroicons/react/24/outline';
+import type { LocalModelRequest } from './ipc';
 import type { Translate } from './locale';
-import type { ProviderFormat } from './model';
+import type { LocalModelReport, ModelConnection, ModelOption, ProviderFormat } from './model';
 import type { Desktop, View } from './state';
-import { Action, Notice } from './ui';
+import { Notice } from './ui';
 
-const formats = ['automatic', 'openai', 'anthropic'] as const;
-type Draft = { format: ProviderFormat | 'automatic'; baseUrl: string; model: string };
+const formats = ['openai', 'anthropic'] as const;
+type ModelDraft = {
+  format: ProviderFormat | 'automatic'; baseUrl: string; key: string; model?: string;
+  catalog?: ModelOption[]; request?: number; hasListed?: boolean; failed?: boolean;
+};
+type DraftAction = { type: 'edit'; values: Partial<Pick<ModelDraft, 'format' | 'baseUrl' | 'key'>> }
+  | { type: 'list'; request: number }
+  | { type: 'listed'; request: number; models?: ModelOption[] }
+  | { type: 'select'; model: string | null }
+  | { type: 'reset'; report: LocalModelReport };
+const normalizeUrl = (url: string) => url.trim().replace(/\/+$/, '');
 
-export function LocalModel({ desktop, view, t, heading, onBack }: {
-  desktop: Desktop; view: View; t: Translate; heading: RefObject<HTMLHeadingElement | null>; onBack: () => void;
-}) {
+export function newModelDraft(report: LocalModelReport): ModelDraft {
+  return { format: report.manual?.format ?? 'openai', baseUrl: report.manual?.base_url ?? '', key: '' };
+}
+
+export function reduceModelDraft(draft: ModelDraft, action: DraftAction): ModelDraft {
+  switch (action.type) {
+    case 'edit': return { ...draft, ...action.values, catalog: undefined, model: undefined, request: undefined, hasListed: false, failed: false };
+    case 'list': return { ...draft, request: action.request, failed: false };
+    case 'listed':
+      if (draft.request !== action.request) return draft;
+      return { ...draft, request: undefined, catalog: action.models, hasListed: draft.hasListed || action.models !== undefined,
+        failed: action.models === undefined, model: action.models?.some(model => model.id === draft.model) ? draft.model : undefined };
+    case 'select': return draft.request === undefined && (action.model === null || draft.catalog?.some(model => model.id === action.model))
+      ? { ...draft, model: action.model ?? undefined } : draft;
+    case 'reset': return newModelDraft(action.report);
+  }
+}
+
+function canReuseKey(draft: ModelDraft, report: LocalModelReport) {
+  return report.manual?.format === draft.format && normalizeUrl(report.manual.base_url) === normalizeUrl(draft.baseUrl);
+}
+
+function draftConnection(draft: ModelDraft, report: LocalModelReport): ModelConnection | undefined {
+  const base_url = normalizeUrl(draft.baseUrl);
+  if (draft.format === 'automatic' || !base_url || (!draft.key && !canReuseKey(draft, report))) return;
+  return { format: draft.format, base_url, key: draft.key || undefined };
+}
+
+export function modelSettings(draft: ModelDraft, report: LocalModelReport): Extract<LocalModelRequest, { op: 'save_local_model' }>['settings'] | undefined {
+  if (draft.format === 'automatic') return report.manual || report.default_model ? { model: null, manual: null } : undefined;
+  const connection = draftConnection(draft, report);
+  if (!connection || draft.request !== undefined || !draft.catalog?.some(model => model.id === draft.model)) return;
+  return { model: draft.model!, manual: connection };
+}
+
+const needsRefresh = (notice?: string) => notice === 'localModelLoadFailed' || notice === 'localModelSaveUnconfirmed' || notice === 'localModelCheckChanged';
+
+type Props = { desktop: Desktop; view: View; t: Translate };
+
+export function LocalModel({ desktop, view, t }: Props) {
   const { report, pending, notice } = view.localModel;
-  const [draft, setDraft] = useState<Draft>();
-  const [key, setKey] = useState('');
-  useEffect(() => { void desktop.localModel({ op: 'local_model' }); }, [desktop]);
-
-  const saved: Draft = { format: report?.manual?.format ?? 'automatic', baseUrl: report?.manual?.base_url ?? '', model: report?.default_model ?? '' };
-  const current = draft ?? saved;
-  const manual = current.format !== 'automatic';
-  const model = current.model.trim();
-  const baseUrl = current.baseUrl.trim().replace(/\/+$/, '');
-  const reuseKey = current.format === saved.format && baseUrl === saved.baseUrl;
-  const changed = model !== saved.model || !reuseKey || key !== '';
+  const title = useId();
+  const missing = report === undefined;
+  useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
   const provider = report?.provider ?? report?.manual;
-  const busy = pending !== undefined;
-  const refreshNeeded = notice === 'localModelLoadFailed' || notice === 'localModelSaveUnconfirmed' || notice === 'localModelCheckChanged';
-  const canSave = !busy && !refreshNeeded && changed && (!manual || (Boolean(model && baseUrl) && (reuseKey || key !== '')));
 
-  return <Layout content={<LayoutContent>
-    <VStack as="section" className="page" gap={4} padding={6}>
-      <HStack as="header" gap={3} align="center" justify="between" wrap="wrap">
-        <Heading level={1} ref={heading} tabIndex={-1}>{t('localModel')}</Heading>
-        <Action label={t('localModelBack')} icon={ArrowLeftIcon} labeled onClick={onBack} />
+  return <VStack as="section" className="overview-panel model-configuration" gap={4} padding={4} aria-labelledby={title}>
+    <Heading level={2} id={title}>{t('localModel')}</Heading>
+    <Text as="p" color="secondary">{t('localModelIntro')}</Text>
+    {report ? <dl className="device-facts">
+      <dt>{t('localModelEffective')}</dt><dd>{report.provider?.model ?? t('localModelNotSet')}</dd>
+      <dt>{t('localModelSource')}</dt><dd>{provider ? t(`localModelSource_${provider.source}`) : t('localModelNotSet')}</dd>
+      {provider && <>
+        <dt>{t('localModelProvider')}</dt><dd>{t(`localModelFormat_${provider.format}`)}</dd>
+        <dt>{t('localModelBaseUrl')}</dt><dd>{provider.base_url}</dd>
+      </>}
+      <dt>{t('localModelStatus')}</dt><dd role="status">{t(pending === 'check_local_model' ? 'localModelChecking' : `localModelStatus_${report.status}`)}</dd>
+    </dl> : !notice && <Notice>{t('localModelLoading')}</Notice>}
+    <Notice>{notice && !notice.startsWith('localModelList') && t(notice)}</Notice>
+    {report && <ModelForm desktop={desktop} view={view} report={report} t={t} />}
+    {(report || notice) && <HStack gap={2} wrap="wrap">
+      {report && <Button type="button" label={t('localModelTest')} isDisabled={pending !== undefined || needsRefresh(notice)} isLoading={pending === 'check_local_model'}
+        onClick={() => { void desktop.localModel({ op: 'check_local_model' }); }} />}
+      <Button type="button" label={t('localModelRefresh')} variant="ghost" isDisabled={pending !== undefined} isLoading={pending === 'local_model'}
+        onClick={() => { void desktop.localModel({ op: 'local_model' }); }} />
+    </HStack>}
+    <Text as="p" color="secondary" size="sm">{t('localModelTestHint')}</Text>
+  </VStack>;
+}
+
+function ModelForm({ desktop, view, report, t }: Props & { report: LocalModelReport }) {
+  const [draft, dispatch] = useReducer(reduceModelDraft, report, newModelDraft);
+  const mounted = useRef(false);
+  const sequence = useRef(0);
+  const { pending, notice } = view.localModel;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const manual = draft.format !== 'automatic';
+  const busy = pending !== undefined;
+  const listing = pending === 'list_local_models';
+  const locked = busy && !listing;
+  const refreshNeeded = needsRefresh(notice);
+  const connection = draftConnection(draft, report);
+  const settings = modelSettings(draft, report);
+  const listStatus = draft.request !== undefined ? (draft.hasListed ? 'localModelListRefreshing' : 'localModelListLoading')
+    : draft.failed ? (notice?.startsWith('localModelList') ? notice : 'localModelListFailed')
+      : draft.catalog ? (draft.catalog.length ? 'localModelListReady' : 'localModelListEmpty') : 'localModelListHint';
+
+  return <form className="model-configuration-form" noValidate onSubmit={event => {
+    event.preventDefault();
+    if (!settings || busy || refreshNeeded) return;
+    void desktop.localModel({ op: 'save_local_model', settings }).then(confirmed => {
+      const saved = desktop.get().localModel.report;
+      if (confirmed && mounted.current && saved) dispatch({ type: 'reset', report: saved });
+    });
+  }}>
+    <VStack className="directory-section" gap={3}>
+      <Selector label={t('localModelSelection')} width="100%" isDisabled={locked}
+        options={[...formats.map(format => ({ value: format, label: t(`localModelFormat_${format}`) })),
+          { type: 'divider' }, { value: 'automatic', label: t('localModelFormat_automatic') }]}
+        value={draft.format} onChange={value => {
+          const format = value === 'automatic' ? value : formats.find(candidate => candidate === value);
+          if (format && format !== draft.format) dispatch({ type: 'edit', values: { format, key: '' } });
+        }} />
+      {manual ? <>
+        <TextInput label={t('localModelBaseUrl')} type="url" autoComplete="off" hasSpellCheck={false} isDisabled={locked} isRequired
+          value={draft.baseUrl} onChange={baseUrl => dispatch({ type: 'edit', values: { baseUrl } })} />
+        <TextInput label={t('localModelKey')} type="password" autoComplete="off" isDisabled={locked} isRequired={!canReuseKey(draft, report)}
+          value={draft.key} onChange={key => dispatch({ type: 'edit', values: { key } })} description={t(canReuseKey(draft, report) ? 'localModelKeepKey' : 'localModelNewKey')} />
+        <HStack>
+          <Button type="button" label={t(draft.hasListed ? 'localModelListRefresh' : 'localModelListGet')} isDisabled={busy || refreshNeeded || !connection} isLoading={listing}
+            onClick={() => {
+              if (!connection || busy || refreshNeeded) return;
+              const request = ++sequence.current;
+              dispatch({ type: 'list', request });
+              void desktop.listModels(connection).then(models => {
+                if (mounted.current) dispatch({ type: 'listed', request, models });
+              });
+            }} />
+        </HStack>
+        <Text as="p" role="status" color="secondary" size="sm">{t(listStatus)}</Text>
+        <Selector label={t('localModelDefault')} isRequired width="100%"
+          options={(draft.catalog ?? []).map(model => ({ value: model.id, label: model.name === model.id ? model.id : `${model.name} · ${model.id}` }))}
+          value={draft.model ?? null} hasClear onChange={model => dispatch({ type: 'select', model })} hasSearch={(draft.catalog?.length ?? 0) > 10}
+          searchPlaceholder={t('localModelSearch')} emptyText={t('localModelListEmpty')} emptySearchText={t('localModelNoMatches')}
+          placeholder={t('localModelChoose')} isDisabled={busy || !draft.catalog?.length} isLoading={listing} />
+      </> : <VStack gap={1}>
+        <Text as="p" color="secondary">{t('localModelAutomaticHint')}</Text>
+        <Text as="p" color="secondary">{t('localModelFallbackFile')} <code>{report.env_file}</code></Text>
+        {report.manual && <Text as="p" color="secondary">{t('localModelRemoveManual')}</Text>}
+      </VStack>}
+      <HStack gap={2} wrap="wrap">
+        <Button type="submit" label={t('localModelApply')} variant="primary" isDisabled={busy || refreshNeeded || !settings} isLoading={pending === 'save_local_model'} />
+        {manual && <Button type="button" label={t('localModelUseAutomatic')} variant="ghost" isDisabled={locked}
+          onClick={() => dispatch({ type: 'edit', values: { format: 'automatic', key: '' } })} />}
       </HStack>
-      <Text as="p" color="secondary">{t('localModelIntro')}</Text>
-      {report ? <dl className="device-facts">
-        <dt>{t('localModelSource')}</dt><dd>{provider ? t(`localModelSource_${provider.source}`) : t('localModelNotSet')}</dd>
-        {provider && <>
-          <dt>{t('localModelProvider')}</dt><dd>{t(`localModelFormat_${provider.format}`)}</dd>
-          <dt>{t('localModelBaseUrl')}</dt><dd>{provider.base_url}</dd>
-        </>}
-        <dt>{t('localModelEffective')}</dt><dd>{report.provider?.model ?? t('localModelNotSet')}</dd>
-        <dt>{t('localModelStatus')}</dt><dd role="status">{t(pending === 'check_local_model' ? 'localModelChecking' : `localModelStatus_${report.status}`)}</dd>
-      </dl> : !notice && <Notice>{t('localModelLoading')}</Notice>}
-      <Notice>{notice && t(notice)}</Notice>
-      {report && <form noValidate onSubmit={event => {
-        event.preventDefault();
-        if (!canSave) return;
-        const { format } = current;
-        const settings = { model: model || null, manual: format === 'automatic' ? null : { format, base_url: baseUrl, key: key || undefined } };
-        setKey('');
-        void desktop.localModel({ op: 'save_local_model', settings }).then(confirmed => { if (confirmed) setDraft(undefined); });
-      }}>
-        <VStack className="directory-section" gap={3}>
-          <VStack gap={1} align="start">
-            <Text weight="semibold">{t('localModelSelection')}</Text>
-            <SegmentedControl label={t('localModelSelection')} value={current.format} isDisabled={busy} onChange={value => {
-              const format = formats.find(candidate => candidate === value);
-              if (!format || format === current.format) return;
-              setDraft({ ...current, format, baseUrl: format === saved.format ? saved.baseUrl : '' });
-              setKey('');
-            }}>
-              {formats.map(format => <SegmentedControlItem key={format} label={t(`localModelFormat_${format}`)} value={format} />)}
-            </SegmentedControl>
-          </VStack>
-          {manual ? <>
-            <TextInput label={t('localModelBaseUrl')} type="url" autoComplete="off" hasSpellCheck={false} isDisabled={busy} isRequired
-              value={current.baseUrl} onChange={baseUrl => { setDraft({ ...current, baseUrl }); setKey(''); }} />
-            <TextInput label={t('localModelKey')} type="password" autoComplete="off" isDisabled={busy} isRequired={!reuseKey}
-              value={key} onChange={setKey} description={t(reuseKey ? 'localModelKeepKey' : 'localModelNewKey')} />
-          </> : <VStack gap={1}>
-            <Text as="p" color="secondary">{t('localModelAutomaticHint')}</Text>
-            <Text as="p" color="secondary">{t('localModelFallbackFile')} <code>{report.env_file}</code></Text>
-            {report.manual && <Text as="p" color="secondary">{t('localModelRemoveManual')}</Text>}
-          </VStack>}
-          <TextInput label={t(manual ? 'localModelDefault' : 'localModelOverride')} autoComplete="off" hasSpellCheck={false} isDisabled={busy} isRequired={manual}
-            value={current.model} onChange={model => setDraft({ ...current, model })} description={t(manual ? 'localModelDefaultHint' : 'localModelOverrideHint')} />
-          <HStack gap={2} wrap="wrap">
-            <Button type="submit" label={t('save')} variant="primary" isDisabled={!canSave} isLoading={pending === 'save_local_model'} />
-            <Button type="button" label={t('localModelTest')} isDisabled={busy || changed || refreshNeeded} isLoading={pending === 'check_local_model'}
-              onClick={() => { setKey(''); void desktop.localModel({ op: 'check_local_model' }); }} />
-          </HStack>
-          <Text as="p" color="secondary" size="sm">{t('localModelTestHint')}</Text>
-        </VStack>
-      </form>}
-      {(report || notice) && <HStack>
-        <Button label={t('localModelRefresh')} variant="ghost" isDisabled={busy} isLoading={pending === 'local_model'}
-          onClick={() => { setKey(''); void desktop.localModel({ op: 'local_model' }); }} />
-      </HStack>}
     </VStack>
-  </LayoutContent>} />;
+  </form>;
 }

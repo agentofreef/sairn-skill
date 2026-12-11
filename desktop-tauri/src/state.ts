@@ -1,7 +1,7 @@
 import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
 import {
-  account, agent, authorization, contact, history, inbox, localModelReport, mention, message, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
-  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type Page, type Preparation, type Room, type SettingsRoster,
+  account, agent, authorization, contact, history, inbox, localModelReport, mention, message, modelCatalog, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
+  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
 
@@ -18,7 +18,7 @@ export type View = {
   phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean;
   account?: Account; topics: Room[]; dms: Room[]; contacts: Contact[]; devices: Agent[];
   loaded: Partial<Record<Directory, true>>; unread: number | null; preparations: Preparation[]; settings?: SettingsRoster;
-  localModel: { report?: LocalModelReport; pending?: LocalModelRequest['op']; notice?: string };
+  localModel: { report?: LocalModelReport; pending?: LocalModelRequest['op'] | 'list_local_models'; notice?: string };
   inbox: { data?: InboxPage; cursors: string[]; failed?: boolean }; inboxSource?: InboxSource;
   selected: Partial<Record<Kind | 'device', string>>; histories: Record<string, History>; drafts: Record<string, Draft>;
   topicViews: Record<string, Record<string, DiscussionSlot>>; topicDrafts: Record<string, Record<string, TopicDraft>>;
@@ -907,10 +907,36 @@ export class Desktop {
     }
   }
 
+  async listModels(connection: ModelConnection): Promise<ModelOption[] | undefined> {
+    const scope = this.scope;
+    const { report, pending } = this.view.localModel;
+    const notice = this.view.localModel.notice?.startsWith('localModelList') ? undefined : this.view.localModel.notice;
+    if (!scope || this.view.page !== 'home' || pending) return;
+    this.set({ localModel: { report, pending: 'list_local_models', notice } });
+    try {
+      const result = await this.call(scope, { op: 'list_local_models', connection });
+      if (this.scope !== scope) return;
+      const models = modelCatalog(result);
+      this.set({ localModel: { report, notice } });
+      return models;
+    } catch (error) {
+      if (this.scope !== scope) return;
+      const detail = failure(error);
+      const notices: Record<string, string> = {
+        model_catalog_key_required: 'localModelListKeyRequired', invalid_model_connection: 'localModelListConnectionInvalid',
+        model_catalog_rejected: 'localModelListRejected', model_catalog_unsupported: 'localModelListUnsupported',
+        model_catalog_malformed: 'localModelListInvalid', invalid_response: 'localModelListInvalid',
+        model_catalog_limit: 'localModelListLimit', model_catalog_timeout: 'localModelListTimeout',
+      };
+      this.set({ localModel: { report, notice: notices[detail.code] ?? 'localModelListFailed' } });
+      return;
+    }
+  }
+
   async localModel(request: LocalModelRequest): Promise<boolean> {
     const scope = this.scope;
     const { report, pending } = this.view.localModel;
-    if (!scope || this.view.page !== 'devices' || pending) return false;
+    if (!scope || this.view.page !== 'home' || pending) return false;
     this.set({ localModel: { report, pending: request.op } });
     try {
       const result = await this.call(scope, request);

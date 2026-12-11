@@ -10,7 +10,6 @@ import {
   TrashIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
-import { LocalModel } from './local-model';
 import { agentPresence, authorization, validSettings, type Agent, type Settings } from './model';
 import type { Desktop, View } from './state';
 import { copyText, Identity, Notice } from './ui';
@@ -195,10 +194,8 @@ function isHidden(agent: Agent, view: View) {
 
 export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice?: RefObject<LeaveDevice | null> }) {
   const [showHidden, setShowHidden] = useState(false);
-  const [showLocalModel, setShowLocalModel] = useState(false);
   const [rosterNotice, setRosterNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
-  const localModelButton = useRef<HTMLButtonElement>(null);
   const previous = useRef<string | undefined>(undefined);
   const groups = useMemo(() => {
     const groups = new Map<string, { name?: string; status?: Agent['presence']; agents: Agent[] }>();
@@ -213,11 +210,11 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
     return [...groups.entries()];
   }, [view.devices, view.hidden, view.settings, showHidden]);
   const selected = view.devices.find(row => row.id === view.selected.device);
-  const selectedId = selected?.id ?? (showLocalModel ? 'local-model' : undefined);
+  const selectedId = selected?.id;
   const hiddenExists = view.devices.some(row => isHidden(row, view));
   useLayoutEffect(() => {
     if (!selectedId && previous.current) {
-      const target = previous.current === 'local-model' ? localModelButton.current : document.getElementById(`device-${previous.current}`);
+      const target = document.getElementById(`device-${previous.current}`);
       (target ?? heading.current)?.focus();
     } else if (selectedId) heading.current?.focus();
     previous.current = selectedId;
@@ -225,7 +222,6 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
 
   if (selected) return <Inspector key={selected.id} agent={selected} desktop={desktop} view={view} t={t} heading={heading}
     report={setRosterNotice} leaveDevice={leaveDevice} />;
-  if (showLocalModel) return <LocalModel desktop={desktop} view={view} t={t} heading={heading} onBack={() => setShowLocalModel(false)} />;
   return <main className="directory-page">
     <section className="directory-container">
       <header className="directory-header">
@@ -243,9 +239,6 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
             {showHidden ? <EyeSlashIcon aria-hidden="true" /> : <EyeIcon aria-hidden="true" />}
             <span>{t(showHidden ? 'hideHidden' : 'showHidden')}</span>
           </button>}
-          <button ref={localModelButton} type="button" className="topic-btn topic-btn-secondary" onClick={() => setShowLocalModel(true)}>
-            <span>{t('localModel')}</span>
-          </button>
         </div>
       </header>
 

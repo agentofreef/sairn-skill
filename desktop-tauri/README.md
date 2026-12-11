@@ -10,13 +10,15 @@ The menu-bar action can reuse a hidden WebView only when its committed session s
 
 Within the signed-in workspace, closing an unconfirmed Agent removal dialog does not make the write available again. The status check reads the live roster and local settings without resubmitting the removal.
 
-## Local model
+## Model configuration
 
-After signing in, open **Devices → Local model**. Choose Automatic to use the running Daemon's environment or the private `jcode.env` shown on the page, or save an HTTPS OpenAI-compatible or Anthropic provider with its model name. In Automatic mode, a saved Jcode model override wins over the detected model. Agents pinned to a provider file keep their original configuration.
+After signing in, use **Model configuration** near the top of **Overview**. Choose OpenAI-compatible or Anthropic, enter the HTTPS service URL and API key, and select **Get model list**. Choose a model returned by that connection, then **Save and apply**. The model selector is populated from the provider, not a list of hardcoded model IDs or a free-text field. Changing the protocol, URL or entered key requires fetching a matching list again.
 
-Changing a provider's URL, model or key starts a fresh Jcode session without deleting messages or replaying a pending turn. Older pinned sessions without a provider fingerprint also start fresh once after upgrading.
+Fetching or refreshing a model list does not apply the draft settings, perform inference, or replace the configuration used by Agents. An empty, unsupported, unauthorized or failed catalog is reported without inventing models. Catalog pagination must finish before options are accepted. Automatic configuration from the running Daemon's environment or private `jcode.env` remains a secondary option; Agents pinned to a provider file keep their original configuration.
 
-Select **Test connection** to send the configured provider a short test prompt. Saving does not contact the provider or restart the Daemon. The API key is not returned to the WebView.
+Changing a provider's saved URL, model or key starts a fresh Jcode session without deleting messages or replaying a pending turn. Older pinned sessions without a provider fingerprint also start fresh once after upgrading.
+
+Select **Test current model** only when you want to send the saved provider a short real test prompt. Listing models is not evidence that inference works. Saving does not restart the Daemon. Entered keys are sent only through the local Daemon to the configured provider and are never returned in configuration/catalog reports or written to application logs.
 
 ## Topic discussions
 
