@@ -1,6 +1,5 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { join, win32 } = require('node:path');
 const { readPin, assetUrls } = require('./release-pin.cjs');
@@ -123,8 +122,8 @@ function desktopReceiptPins(pins) {
   };
 }
 
-function requirePath(ctx, file, options) {
-  if (!ctx.checkPath(file, options)) throw new Error(`Missing release path: ${win32.basename(file)}.`);
+function requirePath(ctx, file) {
+  if (!ctx.checkPath(file)) throw new Error(`Missing release path: ${win32.basename(file)}.`);
 }
 
 // Network children reach the network the way the person's shell does. Windows environment

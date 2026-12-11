@@ -560,7 +560,6 @@ async function main(args) {
     runtimeDir: join(localAppData, 'Programs', 'SAIRN'), binDir: join(localAppData, 'Programs', 'SAIRN', 'bin'),
     desktopDir: join(localAppData, 'SAIRN'), desktopExe: join(localAppData, 'SAIRN', desktopName),
     runtimeExe: join(localAppData, 'Programs', 'SAIRN', 'bin', 'agent-social-runtime.exe'),
-    stateDir: join(localAppData, 'agent-social', 'runtime'),
   });
   if (ctx.binDir.includes(';')) throw new Error('Cannot safely add this install path to PATH.');
   let freshness;
@@ -604,7 +603,7 @@ async function main(args) {
     finally {
       if (!ctx.recoveryDirectory) {
         try { fs.rmSync(ctx.stage, { recursive: true }); }
-        catch { console.error(`Could not remove the private stage at ${ctx.stage}.`); }
+        catch { console.error(`Could not remove the setup stage at ${ctx.stage}.`); }
       }
     }
   } finally { releaseLock(lock, ctx.recoveryDirectory); }
