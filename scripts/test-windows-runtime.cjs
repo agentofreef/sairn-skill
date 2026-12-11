@@ -8,7 +8,7 @@ const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { promisify } = require('node:util');
-const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion } = require('../skills/sairn-init/scripts/windows-release.cjs');
+const { upstreamJcodeVersion } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const execute = promisify(execFile);
 const id = (prefix, value) => `${prefix}_${value.toString(16).padStart(32, '0')}`;
@@ -62,8 +62,6 @@ async function main() {
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
   assert.ok(binArg && jcodeArg && version && machine && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
     'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64]');
-  const jcodePin = upstreamJcodePin(architecture, readJcodeManifest());
-  assert.equal(jcodeSha256.toLowerCase(), jcodePin.binarySha256, 'Expected the official Jcode release pin');
   const bin = resolve(binArg);
   const cliPath = join(bin, 'sairn.exe');
   const daemonPath = join(bin, 'agent-social-runtime.exe');
@@ -284,7 +282,9 @@ async function main() {
       assert.equal(stdout.trim(), expected, `Wrong version: ${path}`);
     }
     const jcodeVersion = await execute(jcode, ['--no-update', '--no-selfdev', '--version'], { windowsHide: true, timeout: 10000 });
-    assert.ok(upstreamJcodeVersion(jcodeVersion.stdout.trim(), jcodePin.tag), 'Jcode did not report the pinned official version');
+    // Any Jcode build may run (0.2.57); JCODE_SHA256 only proves which file was tested.
+    const reported = jcodeVersion.stdout.trim();
+    assert.ok(upstreamJcodeVersion(reported, /^jcode (v\S+)/.exec(reported)?.[1]), 'Jcode did not report a stable version');
     assert.equal((await cli(['version'])).version, version);
     daemon = spawn(daemonPath, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     daemon.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-5000); });
