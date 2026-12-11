@@ -119,7 +119,6 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   const oldReceiptFile = win32.join(ctx.runtimeDir, 'signed-build.json');
   if (!withoutReceipt) put(oldReceiptFile, JSON.stringify(oldReceipt));
   if (running) prevPid = createProcess(runtime, ctx.runtimeExe).pid;
-  let portableBin;
   const config = {
     registry: structuredClone(originalRegistry), userPath: { ...userPath }, console: true, stopOutcome: 'clean',
     release: true, releaseVersion: same ? oldVersion : nextVersion, nextDesktopWindow: true, installing: withoutReceipt,
@@ -250,14 +249,16 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     },
     verifyInstalledDesktop(_, pins, suiteVersion) {
       if (!exists(ctx.desktopDir) && !config.registry.uninstall) return false;
-      assert.equal(version(ctx.desktopExe), suiteVersion);
+      if (!exists(ctx.desktopExe) || version(ctx.desktopExe) !== suiteVersion) {
+        throw new Error('The existing Desktop path or per-user receipt is incomplete or differs from the release.');
+      }
       assert.deepEqual(pins, desktopPins(ctx.desktopDir), 'must verify the actual selected signers as well as hashes');
       return true;
     },
     installDesktop(_, candidate, options) {
       assert.ok(!exists(ctx.desktopDir));
       assert.equal(config.registry.uninstall, null);
-      if (config.installing && !config.migratingPortable) assert.equal(options, undefined);
+      if (config.installing) assert.equal(options, undefined);
       else {
         assert.deepEqual(options, { update: true });
         assert.equal(entries.size, 0);
@@ -271,14 +272,19 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   const build = {
     ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); config.afterPrerequisites?.(); },
   };
-  async function freshInstall({ releaseOnly = true } = {}) {
+  function uninstall({ keepDesktop = false } = {}) {
+    fs.renameSync(ctx.runtimeDir, path('fixture-unused-runtime'));
+    if (!keepDesktop) {
+      fs.renameSync(ctx.desktopDir, path('fixture-unused-desktop'));
+      config.registry = makeRegistry(oldVersion, false);
+    }
+  }
+  async function freshInstall() {
     assert.equal(entries.size, 0);
     assert(!exists(oldReceiptFile));
-    fs.renameSync(ctx.runtimeDir, path('fixture-unused-runtime'));
-    fs.renameSync(ctx.desktopDir, path('fixture-unused-desktop'));
+    uninstall();
     const savedState = path('fixture-unused-state');
     fs.renameSync(ctx.stateDir, savedState);
-    config.registry = makeRegistry(oldVersion, false);
     config.installing = true;
     try {
       return await install(ctx, release, build, { runtime: false, desktop: false }, userPath,
@@ -290,18 +296,6 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   }
   function quitDesktop() {
     for (const [pid, item] of entries) if (item.name === desktop) entries.delete(pid);
-  }
-  function preparePortable(legacyVersion = '0.2.39', registeredDesktop = false) {
-    assert(!running && withoutReceipt);
-    const root = path('Programs', `SAIRN-${legacyVersion}`);
-    portableBin = win32.join(root, 'bin');
-    fs.renameSync(ctx.runtimeDir, root);
-    if (registeredDesktop) writeDesktop(ctx.desktopDir, legacyVersion, 'old');
-    else fs.renameSync(ctx.desktopDir, path('fixture-unused-desktop'));
-    config.registry = makeRegistry(legacyVersion, registeredDesktop);
-    config.migratingPortable = true;
-    config.userPath.raw = config.userPath.expanded = `${portableBin};${path('Tools')}`;
-    return portableBin;
   }
   const run = (freshness = 'confirmed') => update(ctx, release, build, { runtime: exists(ctx.runtimeDir), desktop: exists(ctx.desktopDir) },
     { ...config.userPath }, { freshness });
@@ -319,10 +313,10 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   }
   assertPreserved = () => {
     for (const file of [stateFile, agentFile, modelFile]) assert.equal(fs.readFileSync(local(file), 'utf8'), `previous:${file}`);
-    if (!portableBin) assert.deepEqual(config.userPath, userPath);
+    assert.deepEqual(config.userPath, userPath);
   };
   return { ctx, config, events, checks, run, put, exists, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
-    freshInstall, preparePortable, quitDesktop, release, stageOptions };
+    freshInstall, uninstall, quitDesktop, release, stageOptions };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
@@ -434,132 +428,6 @@ test('does not claim a signed no-op without verifying the installed receipt sign
   assert.deepEqual(events, []);
 });
 
-test('installs the latest release beside an old portable Runtime and preserves state and PATH entries', async testContext => {
-  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable();
-  const oldPath = config.userPath.raw;
-  const result = await run();
-  assert.equal(result.UpdateCheck, 'installed-from-release');
-  assert.equal(result.PreviousVersion, null);
-  assert.equal(result.Version, nextVersion);
-  assert.equal(result.ReleaseNotes, `${notesBase}/runtime-v${nextVersion}`);
-  assert.equal(result.Daemon.version, nextVersion);
-  assert.equal(result.Desktop.window, true);
-  assert.equal(config.userPath.raw, `${ctx.binDir};${oldPath}`);
-  assert.ok(exists(win32.join(ctx.runtimeDir, 'signed-build.json')));
-  for (const name of binFiles) assert.match(fs.readFileSync(win32.join(oldBin, name), 'utf8'), /\|old$/);
-  assert.ok(!events.some(([action]) => ['source', 'stop-daemon'].includes(action)));
-});
-
-test('upgrades a separately registered 0.2.39 Desktop and installs the new Runtime beside the portable copy', async testContext => {
-  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable('0.2.39', true);
-  const oldPath = config.userPath.raw;
-  const result = await run();
-  assert.equal(result.UpdateCheck, 'installed-from-release');
-  assert.equal(result.NoOp, false);
-  assert.equal(result.ReleaseNotes, `${notesBase}/runtime-v${nextVersion}`);
-  assert.equal(result.Version, nextVersion);
-  assert.equal(result.Daemon.version, nextVersion);
-  assert.equal(result.Desktop.window, true);
-  assert.equal(config.userPath.raw, `${ctx.binDir};${oldPath}`);
-  assert.ok(exists(win32.join(ctx.runtimeDir, 'signed-build.json')));
-  assert.deepEqual(events.filter(([action]) => action === 'registry-write'), [['registry-write', undefined]]);
-  assert.ok(!events.some(([action]) => ['source', 'stop-daemon'].includes(action)));
-  for (const name of binFiles) assert.match(fs.readFileSync(win32.join(oldBin, name), 'utf8'), /\|old$/);
-});
-
-test('restores the old standalone Desktop and unchanged PATH if the replacement installer fails', async testContext => {
-  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable('0.2.39', true);
-  const oldPath = config.userPath.raw;
-  const oldRegistry = structuredClone(config.registry);
-  config.installError = () => { throw Object.assign(new Error('Desktop installer exited 2.'), { installerExited: true }); };
-  await assert.rejects(run(), /Desktop installer exited 2.*Previous Desktop preserved/);
-  assert.deepEqual(config.registry, oldRegistry);
-  assert.equal(config.userPath.raw, oldPath);
-  assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), '0.2.39|old');
-  assert.ok(exists(win32.join(oldBin, 'sairn.exe')));
-  assert.ok(!exists(ctx.runtimeDir));
-  assert.ok(!events.some(([action]) => ['path-write', 'start', 'stop-daemon'].includes(action)));
-});
-
-test('leaves a portable-only install intact and does not start the new Daemon if Desktop is refused', async testContext => {
-  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable();
-  const oldPath = config.userPath.raw;
-  const oldRegistry = structuredClone(config.registry);
-  config.installError = () => { throw Object.assign(new Error('Desktop installer refused.'), { installerNotStarted: true }); };
-  await assert.rejects(run(), /Desktop installer refused.*The portable Runtime was not changed/);
-  assert.deepEqual(config.registry, oldRegistry);
-  assert.equal(config.userPath.raw, oldPath);
-  assert.ok(exists(win32.join(oldBin, 'sairn.exe')));
-  assert.ok(!exists(ctx.runtimeDir) && !exists(ctx.desktopDir));
-  assert.equal(ctx.recoveryDirectory, null);
-  assert.ok(!events.some(([action]) => ['path-write', 'start', 'stop-daemon'].includes(action)));
-});
-
-test('retries only PATH after the registered Desktop and portable Runtime cutover succeeded', async testContext => {
-  const { ctx, config, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  preparePortable('0.2.39', true);
-  const oldPath = config.userPath.raw;
-  config.pathError = new Error('Windows refused the PATH write.');
-  await assert.rejects(run(), /was installed, but the user PATH could not be set/);
-  assert.equal(config.userPath.raw, oldPath);
-  assert.ok(exists(win32.join(ctx.runtimeDir, 'signed-build.json')));
-
-  config.pathError = undefined;
-  const checkpoint = events.length;
-  const result = await run();
-  assert.equal(result.UpdateCheck, 'already-current');
-  assert.equal(result.UserPathPreserved, false);
-  assert.deepEqual(events.slice(checkpoint), [['path-write', `${ctx.binDir};${oldPath}`]]);
-});
-
-test('does not park a Desktop whose registered uninstaller is unrelated', async testContext => {
-  const { ctx, config, checks, events, run, exists, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  preparePortable('0.2.39', true);
-  config.registry.uninstall.values.find(value => value.name === 'UninstallString').value = 'C:\\Tools\\other.exe';
-  await assert.rejects(run(), /Unexpected value in the SAIRN Desktop uninstall receipt/);
-  assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
-  assert.deepEqual(events, []);
-  assert.ok(exists(ctx.desktopExe));
-  assert.ok(!exists(ctx.runtimeDir));
-});
-
-test('does not stop a portable Daemon or activate a second one', async testContext => {
-  const { config, checks, events, exists, ctx, createProcess, run, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable();
-  createProcess(runtime, win32.join(oldBin, `${runtime}.exe`));
-  const oldPath = config.userPath.raw;
-  await assert.rejects(run(), /stop any other Runtime or Worker/);
-  assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
-  assert.deepEqual(events, []);
-  assert.equal(config.userPath.raw, oldPath);
-  assert.ok(!exists(ctx.runtimeDir));
-});
-
-test('does not demote a newer portable version or change a machine PATH conflict', async testContext => {
-  const { config, checks, events, run, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable('99.0.0');
-  await assert.rejects(run(), /portable SAIRN path names a version newer/);
-  config.userPath.machine += `;${oldBin}`;
-  await assert.rejects(run(), /PATH does not resolve the expected sairn/);
-  assert.deepEqual(checks, { lookups: 2, plans: 0, stages: 0 });
-  assert.deepEqual(events, []);
-});
-
-test('does not shadow an unrelated Jcode before installing', async testContext => {
-  const { config, checks, events, run, put, preparePortable } = fixture(testContext, { withoutReceipt: true, running: false });
-  const oldBin = preparePortable();
-  const tools = win32.join(win32.dirname(oldBin), 'other-tools');
-  put(win32.join(tools, 'jcode.exe'), 'not part of the portable SAIRN suite');
-  config.userPath.raw = config.userPath.expanded = `${tools};${oldBin}`;
-  await assert.rejects(run(), /An unrelated jcode command is already on PATH/);
-  assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
-  assert.deepEqual(events, []);
-});
-
 test('resumes an unreceipted install only when its files match the latest release', async testContext => {
   const { ctx, checks, events, exists, oldReceiptFile, run, put } = fixture(testContext, { withoutReceipt: true, same: true, running: false });
   const original = fs.readFileSync(ctx.runtimeExe, 'utf8');
@@ -581,7 +449,7 @@ test('resumes an unreceipted install only when its files match the latest releas
 test('rejects extra files beside an unreceipted Runtime before starting it', async testContext => {
   const { ctx, events, exists, oldReceiptFile, run, put } = fixture(testContext, { withoutReceipt: true, same: true, running: false });
   put(win32.join(ctx.binDir, 'unexpected.dll'), 'unexpected');
-  await assert.rejects(run(), /installation directory has unexpected contents/);
+  await assert.rejects(run(), /Unexpected contents in the Runtime bin directory/);
   assert.deepEqual(events, []);
   assert.equal(exists(oldReceiptFile), false);
 });
@@ -766,12 +634,40 @@ test('an unconfirmed NSIS wait retains the previous install and registry evidenc
     (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-'))));
 });
 
-test('an update with nothing installed is fresh setup for the pinned target', async t => {
-  const { config, run, preparePortable } = fixture(t, { withoutReceipt: true, running: false });
-  preparePortable();
-  config.userPath.raw = config.userPath.expanded = config.userPath.raw.split(';').slice(1).join(';');
-  assert.equal((await run()).UpdateCheck, 'installed-from-release');
+test('an update without a SAIRN receipt is the same fresh setup as --install', async t => {
+  const { ctx, config, events, exists, oldReceiptFile, run, uninstall } = fixture(t, { withoutReceipt: true, running: false });
+  uninstall();
+  const result = await run();
+  assert.deepEqual([result.UpdateCheck, result.NoOp, result.PreviousVersion, result.Version], ['installed-from-release', false, null, nextVersion]);
+  assert.equal(result.Daemon.version, nextVersion);
+  assert.equal(result.Desktop.window, true);
+  assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8')).version, nextVersion);
+  assert.equal(config.registry.uninstall.values.find(entry => entry.name === 'DisplayVersion').value, nextVersion);
+  assert.ok(exists(ctx.runtimeExe));
+  assert.deepEqual(events.filter(([action]) => ['stop-daemon', 'registry-write'].includes(action)), []);
 });
+
+test('an update without a SAIRN receipt does not start a Daemon beside an unknown Runtime', async t => {
+  const { createProcess, events, run, uninstall } = fixture(t, { withoutReceipt: true, running: false });
+  uninstall();
+  createProcess(runtime, 'C:\\Other\\agent-social-runtime.exe');
+  await assert.rejects(run(), /Close the existing Daemon|Runtime process is present without verified IPC/);
+  assert.ok(!events.some(([action]) => ['start', 'stop-daemon', 'nsis'].includes(action)));
+});
+
+for (const registeredOnly of [false, true]) {
+  test(`an update without a SAIRN receipt never overwrites an existing ${registeredOnly ? 'registered' : 'installed'} Desktop`, async t => {
+    const { ctx, config, events, exists, run, uninstall } = fixture(t, { withoutReceipt: true, running: false });
+    uninstall({ keepDesktop: true });
+    if (registeredOnly) fs.renameSync(ctx.desktopDir, win32.join(ctx.windows.localAppData, 'fixture-unused-desktop'));
+    const registry = structuredClone(config.registry);
+    await assert.rejects(run(), /differs from the release/);
+    assert.deepEqual(events, []);
+    assert.deepEqual(config.registry, registry);
+    assert.equal(exists(ctx.desktopExe), !registeredOnly);
+    assert.ok(!exists(ctx.runtimeDir));
+  });
+}
 
 for (const defect of ['shared console', 'other Desktop', 'unknown Worker', 'bad registry']) {
   test(`refuses a release update before any change for ${defect}`, async t => {

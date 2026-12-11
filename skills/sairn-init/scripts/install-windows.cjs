@@ -3,7 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
-const { dirname, join } = require('node:path').win32;
+const { join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
 const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.cjs');
@@ -130,15 +130,6 @@ function verifyVersions(ctx, candidate) {
   }
 }
 
-function verifyDesktopVersion(ctx, file, version) {
-  ctx.checkPath(file);
-  ctx.assertNative(file);
-  const actual = ctx.ps('[Diagnostics.FileVersionInfo]::GetVersionInfo($env:SAIRN_DESKTOP_VERSION_FILE).ProductVersion', {
-    SAIRN_DESKTOP_VERSION_FILE: file,
-  });
-  if (actual !== version && actual !== `${version}.0`) throw new Error('The Desktop version does not match the suite.');
-}
-
 function processes(ctx) {
   return JSON.parse(ctx.ps(String.raw`
     $items=@(Get-Process -Name 'agent-social-runtime','agent-social-worker','sairn-desktop' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -210,27 +201,6 @@ function desktopProcesses(ctx, installed) {
     if (!installed || !samePath(item.path, ctx.desktopExe)) throw new Error('An unrelated Desktop is running; nothing was replaced.');
     return true;
   });
-}
-
-function assertNoDesktopReceipt(ctx) {
-  ctx.ps(String.raw`
-    foreach ($hive in 'LocalMachine','CurrentUser') {
-        foreach ($view in 'Registry64','Registry32') {
-            $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
-            $root=$base.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall')
-            try {
-                if ($root) { foreach ($name in $root.GetSubKeyNames()) {
-                    $entry=$root.OpenSubKey($name)
-                    try {
-                        if ($name -in @('SAIRN','Agent Social') -or ($entry -and $entry.GetValue('DisplayName') -match 'SAIRN|Agent Social')) {
-                            throw 'An existing Desktop is registered; it was not overwritten.'
-                        }
-                    } finally { if ($entry) { $entry.Dispose() } }
-                } }
-            } finally { if ($root) { $root.Dispose() }; $base.Dispose() }
-        }
-    }
-  `);
 }
 
 function installState(ctx) {
@@ -355,7 +325,6 @@ function installedSuite(ctx, release) {
   }
   verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
   verifyVersions(ctx, { ...receipt, bin: ctx.binDir });
-  verifyDesktopVersion(ctx, ctx.desktopExe, receipt.version);
   return receipt;
 }
 
@@ -367,22 +336,14 @@ function compareVersions(left, right) {
   return 0;
 }
 
-function checkReleaseInstallPath(ctx, userPath, version) {
+function checkReleaseInstallPath(ctx, userPath) {
   checkCommandPaths(ctx, userPath.machine || '');
   const { sairn, jcode } = commandPaths(ctx, [userPath.machine, userPath.expanded].filter(Boolean).join(';'));
   const sairnReady = samePath(sairn, join(ctx.binDir, 'sairn.exe'));
   const jcodeReady = samePath(jcode, join(ctx.binDir, 'jcode.exe'));
-  let portableBin;
-  if (sairn && !sairnReady) {
-    const legacy = /\\SAIRN-([^\\]+)\\bin\\sairn\.exe$/i.exec(sairn)?.[1];
-    if (!legacy || !versionPattern.test(legacy)) throw new Error('An unrelated sairn command is already on PATH; setup did not shadow it.');
-    if (compareVersions(legacy, version) > 0) throw new Error(`The portable SAIRN path names a version newer than ${version}; PATH was not changed.`);
-    portableBin = dirname(sairn);
-  }
-  if (jcode && !jcodeReady && !(portableBin && samePath(jcode, join(portableBin, 'jcode.exe')))) {
-    throw new Error('An unrelated jcode command is already on PATH; setup did not shadow it.');
-  }
-  return { repair: !sairnReady || !jcodeReady, portable: Boolean(portableBin) };
+  if (sairn && !sairnReady) throw new Error('An unrelated sairn command is already on PATH; setup did not shadow it.');
+  if (jcode && !jcodeReady) throw new Error('An unrelated jcode command is already on PATH; setup did not shadow it.');
+  return { repair: !sairnReady || !jcodeReady };
 }
 
 function runningDaemon(ctx, version) {
@@ -487,30 +448,6 @@ function updatePreflight(ctx, release, previous, userPath, baseline) {
   return { daemon, snapshot };
 }
 
-function legacyPreflight(ctx, version, baseline) {
-  assertIdle(ctx);
-  if (ctx.checkPath(ctx.runtimeDir, { missing: true })) throw new Error('The standard Runtime directory is occupied.');
-  const desktop = Boolean(ctx.checkPath(ctx.desktopDir, { missing: true }));
-  const snapshot = registry(ctx);
-  if (baseline && (snapshot !== baseline.snapshot || desktop !== Boolean(baseline.digests))) {
-    throw new Error('The previous Desktop or registry changed.');
-  }
-  if (!desktop) {
-    assertNoDesktopReceipt(ctx);
-    return { snapshot, digests: null };
-  }
-  const registered = JSON.parse(snapshot).uninstall?.values?.find(entry => entry.name === 'DisplayVersion')?.value;
-  if (typeof registered !== 'string' || !versionPattern.test(registered) || compareVersions(registered, version) > 0) {
-    throw new Error('The existing Desktop is not a registered compatible SAIRN version; nothing was replaced.');
-  }
-  verifyRegistry(ctx, snapshot, registered);
-  checkDesktopFiles(ctx, ctx.desktopDir);
-  verifyDesktopVersion(ctx, ctx.desktopExe, registered);
-  const files = Object.fromEntries([desktopName, 'uninstall.exe', notice].map(name => [name, join(ctx.desktopDir, name)]));
-  if (baseline) verifyDigests(ctx, baseline.digests, files);
-  return { snapshot, digests: baseline?.digests ?? fileDigests(ctx, files) };
-}
-
 async function replaceSuite(ctx, release, previous, candidate, userPath, baseline) {
   let receipt;
   const next = stageRuntime(ctx, candidate);
@@ -518,11 +455,8 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
   const nextDigests = candidate.runtimeDigests;
   checkInventory(ctx, nextBin, binFiles);
   verifyDigests(ctx, nextDigests, runtimeFiles(nextBin));
-  const { daemon, snapshot, digests } = previous ? updatePreflight(ctx, release, previous, userPath, baseline) :
-    legacyPreflight(ctx, candidate.version, baseline);
-  const hadDesktop = Boolean(previous || digests);
-  const parkRegistry = hadDesktop;
-  const parkedRegistry = parkRegistry ? JSON.stringify({ ...JSON.parse(snapshot), uninstall: null }) : snapshot;
+  const { daemon, snapshot } = updatePreflight(ctx, release, previous, userPath, baseline);
+  const parkedRegistry = JSON.stringify({ ...JSON.parse(snapshot), uninstall: null });
 
   const backup = join(ctx.stage, 'previous-for-release');
   ctx.newPrivate(backup);
@@ -546,19 +480,13 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
       shutdown = 'clean';
     }
     assertIdle(ctx);
-    if (previous) {
-      if (readDaemon(ctx, previous.version)) throw new Error('Private IPC is still active after shutdown.');
-      moveDirectory(ctx, ctx.runtimeDir, oldRuntime);
-      runtimeAway = true;
-    } else if (!ctx.checkPath(ctx.programs, { missing: true })) ctx.newPrivate(ctx.programs);
-    if (hadDesktop) {
-      moveDirectory(ctx, ctx.desktopDir, oldDesktop);
-      desktopAway = true;
-    }
-    if (parkRegistry) {
-      if (JSON.stringify(JSON.parse(registry(ctx, snapshot, parkedRegistry))) !== parkedRegistry) throw new Error('The old Desktop uninstall receipt was not set aside.');
-      registryParked = true;
-    }
+    if (readDaemon(ctx, previous.version)) throw new Error('Private IPC is still active after shutdown.');
+    moveDirectory(ctx, ctx.runtimeDir, oldRuntime);
+    runtimeAway = true;
+    moveDirectory(ctx, ctx.desktopDir, oldDesktop);
+    desktopAway = true;
+    if (JSON.stringify(JSON.parse(registry(ctx, snapshot, parkedRegistry))) !== parkedRegistry) throw new Error('The old Desktop uninstall receipt was not set aside.');
+    registryParked = true;
     moveDirectory(ctx, next, ctx.runtimeDir);
     runtimeNew = true;
     assertIdle(ctx);
@@ -573,7 +501,7 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
     const running = await activateDaemon(ctx, current.version, launch => { startedDaemon = launch; });
     const desktop = await activateDesktop(ctx, launch => { startedDesktop = launch; });
     unchanged(ctx, running);
-    if (previous) assertUpdatePath(ctx, userPath);
+    assertUpdatePath(ctx, userPath);
     ctx.recoveryDirectory = null;
     return { current, daemon: running, desktop };
   } catch (error) {
@@ -581,13 +509,11 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
       if (error.installerUnconfirmed || error.processError) throw new Error('A Windows process or mutation did not confirm its outcome.');
       if (shutdown === 'unconfirmed') throw new Error('Cannot confirm the outcome of the original Daemon shutdown.');
       if (shutdown === 'unchanged' && !runtimeAway && !desktopAway && !runtimeNew) {
-        if (previous) {
-          const original = runningDaemon(ctx, previous.version);
-          if (original?.instance !== daemon?.instance || original?.born !== daemon?.born ||
-              JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
-            throw new Error('The previous suite or Daemon state could not be confirmed.');
-          }
-        } else legacyPreflight(ctx, candidate.version, baseline);
+        const original = runningDaemon(ctx, previous.version);
+        if (original?.instance !== daemon?.instance || original?.born !== daemon?.born ||
+            JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
+          throw new Error('The previous suite or Daemon state could not be confirmed.');
+        }
       } else {
         for (const [launch, file, runtime] of [[startedDesktop, ctx.desktopExe, false], [startedDaemon, ctx.runtimeExe, true]]) {
           if (!launch?.born) continue;
@@ -634,23 +560,17 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
         if (runtimeNew) moveDirectory(ctx, ctx.runtimeDir, join(backup, 'candidate-runtime'));
         if (desktopAway) moveDirectory(ctx, oldDesktop, ctx.desktopDir);
         if (runtimeAway) moveDirectory(ctx, oldRuntime, ctx.runtimeDir);
-        if (previous) {
-          if (JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
-            throw new Error('The restored files or registry did not match the previous suite.');
-          }
-          if (daemon) await activateDaemon(ctx, previous.version, () => {});
-          else if (runningDaemon(ctx, previous.version)) throw new Error('The original stopped Daemon state could not be restored.');
-        } else {
-          legacyPreflight(ctx, candidate.version, baseline);
+        if (JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
+          throw new Error('The restored files or registry did not match the previous suite.');
         }
+        if (daemon) await activateDaemon(ctx, previous.version, () => {});
+        else if (runningDaemon(ctx, previous.version)) throw new Error('The original stopped Daemon state could not be restored.');
       }
     } catch (rollback) {
       throw new Error(`${error.message} Recovery is unconfirmed: ${rollback.message} Backup: ${backup}. Do not retry automatically.`, { cause: rollback });
     }
     ctx.recoveryDirectory = null;
-    const restored = previous ? `Previous suite verified; Daemon ${daemon ? 'running' : 'still stopped'}.` :
-      `${hadDesktop ? 'Previous Desktop preserved; the' : 'The'} portable Runtime was not changed.`;
-    throw new Error(`${error.message} ${restored}`, { cause: error });
+    throw new Error(`${error.message} Previous suite verified; Daemon ${daemon ? 'running' : 'still stopped'}.`, { cause: error });
   }
 }
 
@@ -660,26 +580,14 @@ async function update(ctx, release, build, initial, userPath, { freshness = 'unc
   const previous = initial.runtime ? installedSuite(ctx, release) : null;
   const selected = release.pinnedRelease(ctx);
   if (!previous) {
-    checkReleaseInstallPath(ctx, userPath, selected.version);
-    if (!initial.runtime) {
-      const baseline = legacyPreflight(ctx, selected.version);
-      const candidate = stageVerifiedRelease(ctx, release, selected.plan());
-      build.ensureRuntimeTools(ctx);
-      userPath = registryPath(ctx);
-      checkReleaseInstallPath(ctx, userPath, selected.version);
-      const result = await replaceSuite(ctx, release, null, candidate, userPath, baseline);
-      try { completePath(ctx, userPath); }
-      catch (error) { throw new Error(`SAIRN ${result.current.version} was installed, but the user PATH could not be set: ${error.message}`, { cause: error }); }
-      return { ...updateResult(ctx, null, result.current, { ...result, selected, updateCheck: 'installed-from-release', freshness }),
-        UserPathPreserved: false, UserPathPersisted: true };
-    }
-    const result = await install(ctx, release, build, initial, userPath, { plan: selected.plan(), latest: true });
+    // Without a SAIRN receipt there is nothing to update: this is the same setup as --install.
+    const result = await install(ctx, release, build, initial, userPath, { plan: selected.plan() });
     return { ...result, NoOp: false, PreviousVersion: null, PreviousJcode: null, UpdateCheck: 'installed-from-release',
       LatestReleaseTag: selected.tag, ReleaseNotes: selected.notes, SkillRefresh: freshness };
   }
   const order = compareVersions(selected.version, previous.version);
   if (order <= 0) {
-    const repairPath = order === 0 && checkReleaseInstallPath(ctx, userPath, previous.version).repair;
+    const repairPath = order === 0 && checkReleaseInstallPath(ctx, userPath).repair;
     if (!repairPath) assertUpdatePath(ctx, userPath);
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
@@ -708,27 +616,20 @@ async function install(ctx, release, build, initial, userPath, ready) {
     throw releaseOnlyError(ctx, ready, error.message);
   }
   const releaseDesktop = release.verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version);
-  if (ready.latest) {
-    if (initial.runtime) {
-      checkInventory(ctx, ctx.runtimeDir, ['bin']);
-      checkInventory(ctx, ctx.binDir, binFiles);
-      verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(ctx.binDir));
-    }
-    if (releaseDesktop) checkDesktopFiles(ctx, ctx.desktopDir);
+  // An existing Runtime is reused only if it is exactly this release.
+  if (initial.runtime) {
+    verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(ctx.binDir));
+    verifyVersions(ctx, { ...candidate, bin: ctx.binDir });
   }
   desktopProcesses(ctx, releaseDesktop);
   build.ensureRuntimeTools(ctx);
   const now = installState(ctx);
   if (now.runtime !== initial.runtime || now.desktop !== initial.desktop) throw new Error('Installation changed during setup; nothing was overwritten.');
   const currentPath = registryPath(ctx);
-  if (ready.latest) checkReleaseInstallPath(ctx, currentPath, candidate.version);
-  else checkCommandPaths(ctx, [currentPath.machine, currentPath.expanded].filter(Boolean).join(';'));
+  checkCommandPaths(ctx, [currentPath.machine, currentPath.expanded].filter(Boolean).join(';'));
   if (!sameRegistryPath(currentPath, userPath)) userPath = currentPath;
 
-  if (initial.runtime) {
-    verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(ctx.binDir));
-    verifyVersions(ctx, { ...candidate, bin: ctx.binDir });
-  } else {
+  if (!initial.runtime) {
     verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(candidate.bin));
     placeRuntime(ctx, candidate);
   }
@@ -744,7 +645,6 @@ async function install(ctx, release, build, initial, userPath, ready) {
     try { release.installDesktop(ctx, candidate); }
     finally { unchanged(ctx, daemon); }
   }
-  verifyDesktopVersion(ctx, ctx.desktopExe, candidate.version);
   const desktopDigest = ctx.hash(ctx.desktopExe);
   const existing = desktopProcesses(ctx, true);
   const desktopPids = existing.length ? existing.map(item => item.pid) : [startProgram(ctx, ctx.desktopExe)];
