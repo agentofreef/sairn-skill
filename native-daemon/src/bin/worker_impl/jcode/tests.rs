@@ -75,6 +75,35 @@ async fn setup_requires_a_private_https_env_outside_runtime_and_repo() {
 }
 
 #[tokio::test]
+async fn setup_accepts_a_launcher_link_and_a_group_writable_tree_but_not_a_world_writable_one() {
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = root.path().join("state");
+    let repo = root.path().join("repo");
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&repo).unwrap();
+    let provider = root.path().join("relay.env");
+    put(&provider, format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n"));
+    // Homebrew keeps formulae under an admin-group writable Cellar.
+    let cellar = root.path().join("Cellar");
+    let binary = cellar.join("jcode/1.6.0/bin/jcode");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy("/usr/bin/true", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&cellar, fs::Permissions::from_mode(0o775)).unwrap();
+    let launcher = root.path().join("jcode");
+    symlink(&binary, &launcher).unwrap();
+    for path in [&binary, &launcher] {
+        assert_eq!(validate_setup(path, &provider, &runtime, &repo, false).await, Ok(()));
+    }
+    fs::set_permissions(&cellar, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        validate_setup(&launcher, &provider, &runtime, &repo, false).await,
+        Err(TurnError::Isolation)
+    );
+    fs::set_permissions(&cellar, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
 async fn any_owned_regular_executable_is_accepted_but_unsafe_files_are_not() {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let binary = root.path().join("jcode");

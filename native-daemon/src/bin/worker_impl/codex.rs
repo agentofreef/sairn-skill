@@ -295,6 +295,17 @@ pub(crate) mod darwin {
     }
 
     fn directory(path: &Path, private: bool) -> io::Result<PathBuf> {
+        tree(path, private, 0o022)
+    }
+
+    /// The directories above an agent executable. Group-writable trees such as Homebrew's
+    /// (`/opt/homebrew/Cellar` is admin-group writable) are fine on a personal Mac; a
+    /// world-writable one is not, unless it is sticky and root-owned.
+    fn executable_directory(path: &Path) -> io::Result<PathBuf> {
+        tree(path, false, 0o002)
+    }
+
+    fn tree(path: &Path, private: bool, forbidden: u32) -> io::Result<PathBuf> {
         if !checked_path(path) || !fs::symlink_metadata(path)?.is_dir() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -308,7 +319,7 @@ pub(crate) mod darwin {
             let sticky_root = info.uid() == 0 && info.mode() & libc::S_ISVTX as u32 != 0;
             if !info.is_dir()
                 || (info.uid() != uid && info.uid() != 0)
-                || (info.mode() & 0o022 != 0 && !sticky_root)
+                || (info.mode() & forbidden != 0 && !sticky_root)
                 || (private
                     && ancestor == canonical
                     && (info.uid() != uid || info.mode() & 0o077 != 0))
@@ -505,7 +516,7 @@ pub(crate) mod darwin {
         {
             return Err(TurnError::Isolation);
         }
-        directory(native.parent().ok_or(TurnError::Isolation)?, false)
+        executable_directory(native.parent().ok_or(TurnError::Isolation)?)
             .map_err(|_| TurnError::Isolation)?;
         let mut file = file_at(&native, false).map_err(|_| TurnError::Isolation)?;
         if !same_file(&file.metadata().map_err(|_| TurnError::Isolation)?, &info) {

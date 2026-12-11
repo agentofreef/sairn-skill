@@ -103,7 +103,7 @@ LOCK = ('127.0.0.1', 28041)
 LABEL = 'com.agentofreef.agent-social-runtime'
 VERSION = r'(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}'
 DIGEST = '[0-9a-f]{64}'
-JCODE_VERSION_OUTPUT = rf'jcode v{VERSION}(?: [ -~]+)?'
+JCODE_VERSION_OUTPUT = r'jcode v[0-9][0-9A-Za-z.+-]*(?: [ -~]+)?'  # any release, preview or dev build
 SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
                 http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile,
                 plistlib.InvalidFileException, subprocess.TimeoutExpired)
@@ -565,13 +565,13 @@ def ensure_jcode(home, shell, pin, stage, machine, env, *, install=True):
         print(f'Using the installed Jcode at {found}: {reported}.', flush=True)
         return found, reported
     destination = home / '.local/bin/jcode'
-    require(found in (None, destination), f'the jcode on PATH ({found}) did not run or report a released Jcode version; fix or remove it, then retry')
+    # A jcode that is there but does not run (or a broken link) is the person's to fix: never replace it.
+    occupied = found or (destination if os.path.lexists(destination) else None)
+    require(occupied is None, f'{occupied} is there but did not run as Jcode; fix or remove it, then retry')
     require(install, 'Jcode is not installed')
     binary = download_official_jcode(pin, stage, machine)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     home_path(home, destination.parent)
-    if found is not None:
-        destination.unlink()  # our own copy, and it does not run
     copy_new(binary, destination)
     reported = jcode_version(destination, env)
     require(reported, 'the official Jcode did not report its version')
@@ -627,7 +627,7 @@ def install_runtime(args, home, shell, state, stage, version, env, before):
     require(confirmed.startswith('Verified ') and json.loads(confirmed.partition(': ')[2]) == current[1]
             and all(info.get(key) == value for key, value in current[1].items()) and info.get('managed_enrollment') is True,
             'helper, CLI and IPC could not confirm the same managed Runtime')
-    print(f'Verified CLI, Jcode, Worker and Daemon {version} (IPC v1, PID {info["pid"]}, instance {info["instance"]}).')
+    print(f'Verified CLI, Worker and Daemon {version} (IPC v1, PID {info["pid"]}, instance {info["instance"]}).')
     return current
 
 

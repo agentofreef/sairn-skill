@@ -268,9 +268,8 @@ fn open_binary(path: &Path) -> Result<File, TurnError> {
 
 /// Any Jcode build the person already has may run; SAIRN no longer pins one. Only the size is bounded.
 fn verify_binary(file: &File) -> Result<(), TurnError> {
-    let count = io::copy(&mut file.take(BINARY_CAP + 1), &mut io::sink())
-        .map_err(|_| TurnError::JcodeStockRequired)?;
-    if count > BINARY_CAP {
+    let size = file.metadata().map_err(|_| TurnError::JcodeStockRequired)?.len();
+    if size > BINARY_CAP {
         return Err(TurnError::JcodeStockRequired);
     }
     Ok(())

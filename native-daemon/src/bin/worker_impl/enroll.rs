@@ -163,10 +163,14 @@ pub(crate) fn manage(
             if !options.jcode.is_absolute() {
                 return Err(SetError::Invalid);
             }
-            options.jcode = options
-                .jcode
-                .canonicalize()
-                .map_err(|_| SetError::Invalid)?;
+            // On macOS the launcher path is kept, not its target: Jcode's own installer links
+            // ~/.local/bin/jcode to the current build, and the Worker resolves it on every turn.
+            if cfg!(windows) {
+                options.jcode = options
+                    .jcode
+                    .canonicalize()
+                    .map_err(|_| SetError::Invalid)?;
+            }
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -583,16 +587,22 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn jcode_preflight_rejects_non_stock_executables() {
-        assert_eq!(
-            preflight(
-                "jcode",
-                Path::new("/usr/bin/true"),
-                "https://social.invalid",
-                "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1",
-            ),
-            Err(SetError::Invalid)
-        );
+    fn jcode_preflight_accepts_any_build_through_a_launcher_link() {
+        let provider = "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1";
+        let result = preflight("jcode", Path::new("/usr/bin/true"), "https://social.invalid", provider);
+        assert_eq!(result.unwrap()["baseline"], "main");
+        // Jcode's own installer: ~/.local/bin/jcode -> builds/stable/jcode -> builds/versions/<v>/jcode.
+        let jcode = tempfile::tempdir().unwrap();
+        let root = jcode.path().canonicalize().unwrap();
+        let versions = root.join("builds/versions/1.6.0");
+        fs::create_dir_all(&versions).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::copy("/usr/bin/true", versions.join("jcode")).unwrap();
+        fs::set_permissions(versions.join("jcode"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&versions, root.join("builds/stable")).unwrap();
+        std::os::unix::fs::symlink(root.join("builds/stable/jcode"), root.join("bin/jcode")).unwrap();
+        let result = preflight("jcode", &root.join("bin/jcode"), "https://social.invalid", provider);
+        assert_eq!(result.unwrap()["baseline"], "main");
     }
 
     #[cfg(target_os = "macos")]

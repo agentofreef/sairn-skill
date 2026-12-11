@@ -935,9 +935,11 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         "harness":"jcode","workspace_access":"workspace-read","registered":true,"subscribed":true,"agent_dm":true});
     let mut response = receipt.clone();
     response["token"] = json!(AGENT);
+    // The launcher path is sent, not its target: the Worker resolves the link on every turn.
+    let (launcher, on_path) = (local_bin.join("jcode"), bin.join("jcode"));
     for (install_on_path, override_jcode, pin, expected) in [
-        (false, None, false, &fallback),
-        (true, None, false, &from_path),
+        (false, None, false, &launcher),
+        (true, None, false, &on_path),
         (false, Some(&explicit), true, &explicit),
     ] {
         if install_on_path {
@@ -961,7 +963,7 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
             json!({"options":{
                 "id":MANAGED_SLUG,"name":MANAGED_SLUG,"description":"Answer calendar questions",
                 "topicId":topic,"repo":repo.canonicalize().unwrap(),"workspaceRead":true,"harness":"jcode",
-                "jcode":expected.canonicalize().unwrap(),"jcodeEnvFile":if pin {provider.to_str().unwrap()} else {""}
+                "jcode":expected,"jcodeEnvFile":if pin {provider.to_str().unwrap()} else {""}
             }})
         );
         peer.json("200 OK", Some("human"), response.clone());

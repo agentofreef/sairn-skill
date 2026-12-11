@@ -31,7 +31,7 @@ function registryPath(ctx) {
 }
 
 // The sairn and jcode a new terminal finds: Machine PATH first, then the user PATH. This is only
-// reported; the Worker always runs the jcode.exe beside it in the SAIRN bin.
+// reported; Agents run the jcode `sairn agent create` finds, which is the SAIRN bin's when it comes first.
 function pathCommands(ctx, { machine, expanded } = registryPath(ctx)) {
   const { sairn = null, jcode = null } = JSON.parse(ctx.ps(String.raw`
     $commands=@{}
@@ -234,10 +234,11 @@ function stageVerifiedRelease(ctx, release, plan, options) {
   return candidate;
 }
 
-// Whether the SAIRN bin holds a Jcode that runs. Any build is kept; a missing or broken one is installed again.
-function hasUsableJcode(ctx, release) {
-  try { return Boolean(release.jcodeVersionOutput(ctx, join(ctx.binDir, 'jcode.exe'))); }
-  catch { return false; }
+// The Jcode in the SAIRN bin when it runs, else null. Any build is kept; a missing or broken one is installed again.
+function usableJcode(ctx, release) {
+  const file = join(ctx.binDir, 'jcode.exe');
+  try { return { ...release.jcodeVersionOutput(ctx, file), sha256: ctx.hash(file) }; }
+  catch { return null; }
 }
 
 function installedSuite(ctx, release) {
@@ -450,11 +451,14 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   }
   const order = compareVersions(selected.version, previous.version);
   // The current release is installed again ('repaired') only when its Jcode is missing or does not run.
-  if (order < 0 || (order === 0 && hasUsableJcode(ctx, release))) {
+  const jcode = usableJcode(ctx, release);
+  if (order < 0 || (order === 0 && jcode)) {
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
-    return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
+    // Report the Jcode that runs now, which may have updated itself since the receipt was written.
+    const current = jcode ? { ...previous, jcodeVersion: jcode.jcodeVersion, sha256: { ...previous.sha256, 'jcode.exe': jcode.sha256 } } : previous;
+    return { ...updateResult(ctx, previous, current, { daemon, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
   }
   // Jcode is a dependency: the installed one, or the jcode on PATH, is kept whatever its build.
   const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });

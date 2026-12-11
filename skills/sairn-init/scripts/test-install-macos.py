@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import plistlib
 import shutil
 import signal
@@ -603,32 +604,43 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((self.home / '.local/bin/jcode').exists())
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS exclusive copy')
-    def test_ensure_jcode_installs_the_pinned_build_only_when_there_is_none_or_ours_is_broken(self):
+    def test_ensure_jcode_installs_the_pinned_build_only_when_there_is_none(self):
         vendor, archive = self.official_archive('arm64', VENDOR_PAYLOAD)
         ours = self.home / '.local/bin/jcode'
-        for name, existing in (('none', None), ('our copy is broken', b'not a Jcode')):
-            stage = self.root / name
-            stage.mkdir()
-            if existing:
-                ours.parent.mkdir(parents=True, exist_ok=True)
-                ours.write_bytes(existing)
-            login, which, run = self.jcode_shell('', {str(ours): 'jcode v1.5.0 (bcbc2f5fd)'} if not existing else {})
-            with self.subTest(name), login, which, run as version, \
-                    patch.object(installer, 'download', side_effect=self.serve({vendor['urls'][0]: archive.read_bytes()})) as download, \
-                    patch.object(installer, 'native'), patch.object(installer, 'signature'), redirect_stdout(io.StringIO()):
-                if existing:
-                    version.side_effect = lambda program, *a, **k: 'jcode v1.5.0 (bcbc2f5fd)' if Path(program).read_bytes() == VENDOR_PAYLOAD \
-                        else 'not a Jcode'
-                self.assertEqual(installer.ensure_jcode(self.home, '/bin/zsh', vendor, stage, 'arm64', {}), (ours, 'jcode v1.5.0 (bcbc2f5fd)'))
-                self.assertEqual([call.args[0] for call in download.call_args_list], vendor['urls'][:1])
-                self.assertEqual(ours.read_bytes(), VENDOR_PAYLOAD)
+        login, which, run = self.jcode_shell('', {str(ours): 'jcode v1.5.0 (bcbc2f5fd)'})
+        with login, which, run, patch.object(installer, 'download', side_effect=self.serve({vendor['urls'][0]: archive.read_bytes()})) as download, \
+                patch.object(installer, 'native'), patch.object(installer, 'signature'), redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.ensure_jcode(self.home, '/bin/zsh', vendor, self.root, 'arm64', {}), (ours, 'jcode v1.5.0 (bcbc2f5fd)'))
+            self.assertEqual([call.args[0] for call in download.call_args_list], vendor['urls'][:1])
+        self.assertEqual(ours.read_bytes(), VENDOR_PAYLOAD)
+
+    def test_ensure_jcode_never_replaces_a_jcode_that_is_already_there(self):
+        ours = self.home / '.local/bin/jcode'
+        ours.parent.mkdir(parents=True)
+        # A preview or dev build reports a prerelease version; it is used as it is.
+        ours.write_bytes(b'a dev build')
+        login, which, run = self.jcode_shell(str(ours), {str(ours): 'jcode v0.82.5-dev (82a93e6fb, dirty)'})
+        with login, which, run, patch.object(installer, 'download') as download, redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.ensure_jcode(self.home, '/bin/zsh', self.vendor_pin(), self.root, 'arm64', {}),
+                             (ours, 'jcode v0.82.5-dev (82a93e6fb, dirty)'))
+            download.assert_not_called()
+        # One that does not run, or a broken link, is refused and left alone.
+        for name, make in (('does not run', lambda: ours.write_bytes(b'not a Jcode')),
+                           ('broken link', lambda: ours.symlink_to(self.root / 'gone/jcode'))):
             ours.unlink()
+            make()
+            login, which, run = self.jcode_shell(str(ours) if ours.is_file() else '', {})
+            with self.subTest(name), login, which, run, patch.object(installer, 'download') as download:
+                with self.assertRaisesRegex(ValueError, 'is there but did not run as Jcode'):
+                    installer.ensure_jcode(self.home, '/bin/zsh', self.vendor_pin(), self.root, 'arm64', {})
+                download.assert_not_called()
+            self.assertTrue(os.path.lexists(ours))
 
     def test_ensure_jcode_refuses_a_broken_jcode_elsewhere_and_verify_never_installs(self):
         theirs = self.root / 'other/jcode'
         theirs.parent.mkdir(parents=True)
         theirs.write_bytes(b'broken')
-        for resolved, install, message in ((str(theirs), True, 'did not run or report a released Jcode version'),
+        for resolved, install, message in ((str(theirs), True, 'is there but did not run as Jcode'),
                                            ('', False, 'Jcode is not installed')):
             login, which, run = self.jcode_shell(resolved, {})
             with self.subTest(resolved=resolved), login, which, run, patch.object(installer, 'download') as download:

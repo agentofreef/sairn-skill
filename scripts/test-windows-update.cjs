@@ -380,6 +380,9 @@ test('the current release keeps an installed Jcode of another build that runs', 
   const result = await run();
   assert.deepEqual([result.UpdateCheck, result.NoOp], ['already-current', true]);
   assert.equal(fs.readFileSync(jcode, 'utf8'), otherJcode);
+  // The result names the Jcode that runs now, not the one the receipt recorded.
+  assert.deepEqual([result.PreviousJcode, result.Jcode], [nextJcodeVersion, 'jcode v1.6.0 (self-updated)']);
+  assert.equal(result.JcodeSha256, createHash('sha256').update(otherJcode).digest('hex'));
   assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
   assert.ok(!events.some(([action]) => ['stop-daemon', 'start', 'nsis'].includes(action)));
 });

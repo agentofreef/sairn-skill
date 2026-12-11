@@ -1,6 +1,6 @@
 # Windows Jcode
 
-The `native-worker` ARM64 and x64 builds run the `jcode.exe` beside the Worker in the SAIRN bin, whatever Jcode build it is; SAIRN does not pin one. They send UTF-8 text through an anonymous stdin pipe to `run --json --stdin`, which official Jcode v1.5.0 supports. There is no argv fallback, Jcode server, or debug listener. Production uses HTTPS for the SaaS and model provider; HTTP loopback is for an explicitly isolated fixture.
+The `native-worker` ARM64 and x64 builds run the `jcode.exe` the Agent was created with, whatever Jcode build it is; SAIRN does not pin one. They start it with stdin closed and pass the prompt only as an opaque reference argument (`run --json -- <reference>`). There is no Jcode server or debug listener. Production uses HTTPS for the SaaS and model provider; HTTP loopback is for an explicitly isolated fixture.
 
 Run as a non-elevated user. Place `jcode.exe` and `auth.env` outside the repository, managed checkout, and Worker runtime. Use local NTFS with an owner-only provider directory and file, and no reparse points along the paths. Example for the loopback fixture only:
 

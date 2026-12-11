@@ -743,10 +743,13 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
 
 #[cfg(unix)]
 fn harness_executable(program: &str) -> Option<PathBuf> {
+    // The launcher path is kept, not its target: Jcode's own installer links ~/.local/bin/jcode to
+    // the current build, and the Worker resolves the link again on every turn.
     let executable = |path: PathBuf| {
-        let resolved = path.canonicalize().ok()?;
-        let info = resolved.metadata().ok()?;
-        (info.is_file() && info.permissions().mode() & 0o111 != 0).then_some(resolved)
+        let info = path.canonicalize().ok()?.metadata().ok()?;
+        (info.is_file() && info.permissions().mode() & 0o111 != 0)
+            .then(|| std::path::absolute(&path).ok())
+            .flatten()
     };
     if program.contains('/') {
         return executable(PathBuf::from(program));
