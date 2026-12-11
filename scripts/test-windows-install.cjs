@@ -2,12 +2,12 @@
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { assertLocalPath, assertNative, hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { install, startProgram } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { acquireLock, install, releaseLock, startProgram } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 test('rejects ambiguous paths and accepts a drive-qualified profile', () => {
   assert.doesNotThrow(() => assertLocalPath('C:\\Users\\SAIRN QA\\AppData\\Local'));
@@ -76,4 +76,48 @@ test('forwards only supported model variables, and only to the Runtime launch', 
     assert.ok(!call.command.includes(value));
     assert.ok(!Object.hasOwn(call.params, name));
   }
+});
+
+// The fake PowerShell reports this process as started at '555' and other processes from `running`.
+function lockFixture(t, running = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'sairn-lock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ctx = { ps: (_, env) => (env.SAIRN_LOCK_PID === String(process.pid) ? '555' : running[env.SAIRN_LOCK_PID] ?? '') };
+  return { ctx, lock: join(dir, 'sairn-install.lock') };
+}
+const owner = lock => JSON.parse(readFileSync(lock, 'utf8'));
+
+test('the setup lock records its owner and is removed after a normal run', t => {
+  const { ctx, lock } = lockFixture(t);
+  acquireLock(ctx, lock);
+  assert.deepEqual(owner(lock), { pid: process.pid, born: '555' });
+  assert.throws(() => acquireLock({ ...ctx, ps: () => '555' }, lock), /Another SAIRN setup is running/);
+  releaseLock(lock, null);
+  assert.equal(existsSync(lock), false);
+});
+
+test('a lock whose owner process is gone, or whose PID now belongs to another process, is replaced', t => {
+  for (const running of [{}, { 4242: '777' }]) {
+    const { ctx, lock } = lockFixture(t, running);
+    writeFileSync(lock, JSON.stringify({ pid: 4242, born: '123' }));
+    acquireLock(ctx, lock);
+    assert.deepEqual(owner(lock), { pid: process.pid, born: '555' });
+  }
+});
+
+test('a lock held by a running setup, or without a readable owner, is refused', t => {
+  const running = lockFixture(t, { 4242: '123' });
+  writeFileSync(running.lock, JSON.stringify({ pid: 4242, born: '123' }));
+  assert.throws(() => acquireLock(running.ctx, running.lock), /Another SAIRN setup is running.*No existing state was changed/);
+  const unknown = lockFixture(t);
+  mkdirSync(unknown.lock);
+  assert.throws(() => acquireLock(unknown.ctx, unknown.lock), /without a readable owner/);
+});
+
+test('a lock left after an unconfirmed rollback is kept even when its owner is gone', t => {
+  const { ctx, lock } = lockFixture(t);
+  acquireLock(ctx, lock);
+  releaseLock(lock, 'C:\\Users\\me\\AppData\\Local\\sairn-install-1\\previous-for-release');
+  assert.throws(() => acquireLock(ctx, lock), /could not confirm its recovery.*previous-for-release/);
+  assert.equal(existsSync(lock), true);
 });
