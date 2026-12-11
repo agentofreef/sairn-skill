@@ -300,7 +300,7 @@ async function main() {
     await assert.rejects(execute(daemonPath, ['serve', '--state-dir', duplicate], { env, timeout: 5000, windowsHide: true }),
       error => typeof error.code === 'number' && /holds the machine lock/.test(error.stderr));
     await assert.rejects(access(duplicate), { code: 'ENOENT' });
-    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, pinned official Jcode, IPC v1, machine singleton.`);
+    console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, Jcode ${reported}, IPC v1, machine singleton.`);
 
     assert.equal((await cli(['auth', 'login'])).user.id, owner);
     await mkdir(repo);
