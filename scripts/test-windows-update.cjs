@@ -21,7 +21,7 @@ const runtime = 'agent-social-runtime';
 const desktop = 'sairn-desktop';
 const notesBase = 'https://github.com/agentofreef/sairn-skill/releases/tag';
 
-function fixture(t, { running = true, same = false, stockInstalled = same, withoutReceipt = false, hashOnly = false } = {}) {
+function fixture(t, { running = true, same = false, stockInstalled = same, withoutReceipt = false } = {}) {
   const scratch = fs.mkdtempSync(join(tmpdir(), 'sairn-update-'));
   let assertPreserved;
   t.after(() => {
@@ -93,13 +93,11 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   }
   const originalRegistry = makeRegistry(oldVersion, true);
   const userPath = { raw: ctx.binDir, expanded: ctx.binDir, kind: 'ExpandString', machine: 'C:\\Windows\\System32' };
-  const signer = 'c'.repeat(64);
   function desktopPins(dir) {
     return {
       UninstallKey: 'SAIRN', AppSha256: digest(win32.join(dir, `${desktop}.exe`)),
       UninstallerSha256: digest(win32.join(dir, 'uninstall.exe')),
       NoticeSha256: digest(win32.join(dir, 'licenses', 'OFL-KaTeX.txt')),
-      ...(hashOnly ? {} : { AppSignerSha256: signer, UninstallerSignerSha256: signer }),
     };
   }
   makeDir(ctx.stage);
@@ -252,7 +250,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       if (!exists(ctx.desktopExe) || version(ctx.desktopExe) !== suiteVersion) {
         throw new Error('The existing Desktop path or per-user receipt is incomplete or differs from the release.');
       }
-      assert.deepEqual(pins, desktopPins(ctx.desktopDir), 'must verify the actual selected signers as well as hashes');
+      assert.deepEqual(pins, desktopPins(ctx.desktopDir), 'must verify the pinned Desktop hashes');
       return true;
     },
     installDesktop(_, candidate, options) {
@@ -340,16 +338,15 @@ test('updates a running signed suite and records the actual Jcode and exact vers
     ['probe-console', 'prerequisites', 'probe-console', 'stop-daemon', 'registry-write', 'nsis', 'start', 'start']);
 });
 
-test('a fresh hash-only install produces a release receipt that supports no-op and cutover', async testContext => {
+test('a fresh install produces a release receipt that supports no-op and cutover', async testContext => {
   const { config, freshInstall, run, quitDesktop, oldReceiptFile } = fixture(testContext, {
-    same: true, running: false, withoutReceipt: true, hashOnly: true,
+    same: true, running: false, withoutReceipt: true,
   });
   assert.equal((await freshInstall()).Origin, 'pinned-release');
   const receipt = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
   assert.equal(receipt.schema, 1);
   assert.equal(receipt.releaseTag, `runtime-v${oldVersion}`);
-  assert(!Object.hasOwn(receipt.desktopPins, 'AppSignerSha256'));
-  assert(!Object.hasOwn(receipt.desktopPins, 'UninstallerSignerSha256'));
+  assert.deepEqual(Object.keys(receipt.desktopPins).sort(), ['AppSha256', 'NoticeSha256', 'UninstallKey', 'UninstallerSha256']);
   assert.equal(receipt.sha256['uninstall.exe'], receipt.desktopPins.UninstallerSha256);
   assert.equal(receipt.sha256['licenses\\OFL-KaTeX.txt'], receipt.desktopPins.NoticeSha256);
   assert.equal((await run()).NoOp, true);
@@ -365,9 +362,9 @@ test('a fresh hash-only install produces a release receipt that supports no-op a
 });
 
 for (const [directory, name] of [['binDir', 'jcode.exe'], ['desktopDir', 'licenses\\OFL-KaTeX.txt']]) {
-  test(`a fresh hash-only install will not record a changed ${name}`, async testContext => {
+  test(`a fresh install will not record a changed ${name}`, async testContext => {
     const { config, ctx, exists, freshInstall, oldReceiptFile } = fixture(testContext, {
-      same: true, running: false, withoutReceipt: true, hashOnly: true,
+      same: true, running: false, withoutReceipt: true,
     });
     config.startOutcome = item => {
       if (item.name === desktop) fs.writeFileSync(win32.join(ctx[directory], name), 'changed after verification');
@@ -418,16 +415,6 @@ test('compares versions numerically before planning a newer release', async test
   assert.equal(result.Version, '1.2.10');
 });
 
-test('does not claim a signed no-op without verifying the installed receipt signer pins', async t => {
-  const { checks, events, oldReceiptFile, run, put } = fixture(t, { same: true });
-  const receipt = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
-  receipt.desktopPins.AppSignerSha256 = '0'.repeat(64);
-  put(oldReceiptFile, JSON.stringify(receipt));
-  await assert.rejects(run(), /actual selected signers/);
-  assert.deepEqual(checks, { lookups: 0, plans: 0, stages: 0 });
-  assert.deepEqual(events, []);
-});
-
 test('resumes an unreceipted install only when its files match the latest release', async testContext => {
   const { ctx, checks, events, exists, oldReceiptFile, run, put } = fixture(testContext, { withoutReceipt: true, same: true, running: false });
   const original = fs.readFileSync(ctx.runtimeExe, 'utf8');
@@ -458,7 +445,6 @@ for (const [field, message, plans, stages] of [
   ['latestError', 'Invalid release pin: version must be a stable SemVer.', 0, 0],
   ['planError', 'No pinned official Jcode executable for Windows x64.', 1, 0],
   ['stageError', 'Could not download sairn-runtime-windows-x64.zip from any release location.', 1, 1],
-  ['stageError', 'Unexpected signing certificate.', 1, 1],
 ]) {
   test(`stops without changes on ${message}`, async testContext => {
     const { config, ctx, checks, events, run, previousIntact } = fixture(testContext, { running: false });

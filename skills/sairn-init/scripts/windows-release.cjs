@@ -37,19 +37,6 @@ if ([IO.File]::GetAttributes($env:SAIRN_RELEASE_FILE) -band [IO.FileAttributes]'
     throw 'Expected a plain release file.'
 }`;
 
-const verifySigner = plainFile + String.raw`
-$signature = Get-AuthenticodeSignature -LiteralPath $env:SAIRN_RELEASE_FILE
-if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-    $null -eq $signature.SignerCertificate -or $null -eq $signature.TimeStamperCertificate) {
-    'invalid'; return
-}
-$hash = [Security.Cryptography.SHA256]::Create()
-try {
-    $actual = [BitConverter]::ToString($hash.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '')
-    if ($actual -ine $env:SAIRN_RELEASE_SIGNER) { 'mismatch' } else { 'valid' }
-} finally { $hash.Dispose() }
-`;
-
 const extractRuntime = plainFile + String.raw`
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $names = @('agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe')
@@ -141,28 +128,17 @@ function digest(value, label) {
   return value.toLowerCase();
 }
 
-function signerPin(pins, field, component) {
-  const keys = Object.keys(pins).filter(key => key.toLowerCase() === field.toLowerCase());
-  if (keys.length > 1) throw new Error(`Ambiguous ${component}.${field} pin.`);
-  if (keys.length === 1) return digest(pins[keys[0]], `${component}.${field}`);
-}
-
 function desktopReceiptPins(pins) {
   const key = pins?.UninstallKey;
   if (typeof key !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._{}-]*$/.test(key)) {
     throw new Error('Missing the pinned Desktop receipt key.');
   }
-  const receipt = {
+  return {
     UninstallKey: key,
     AppSha256: digest(pins.AppSha256, 'Desktop.AppSha256'),
     UninstallerSha256: digest(pins.UninstallerSha256, 'Desktop.UninstallerSha256'),
     NoticeSha256: digest(pins.NoticeSha256, 'Desktop.NoticeSha256'),
   };
-  for (const field of ['AppSignerSha256', 'UninstallerSignerSha256']) {
-    const signer = signerPin(pins, field, 'Desktop');
-    if (signer !== undefined) receipt[field] = signer;
-  }
-  return receipt;
 }
 
 function requirePath(ctx, file, options) {
@@ -224,7 +200,6 @@ function windowsTarget(ctx, pin) {
 function pinnedAsset(pin, asset) {
   return Object.freeze({
     name: asset.name, urls: Object.freeze(assetUrls(pin, asset.name)), size: asset.size, sha256: asset.sha256,
-    signerSha256: asset.signerSha256,
   });
 }
 
@@ -233,8 +208,6 @@ function pinnedPlan(ctx, pin, target) {
   const desktopPins = desktopReceiptPins({
     UninstallKey: desktop.uninstallKey, AppSha256: desktop.appSha256, UninstallerSha256: desktop.uninstallerSha256,
     NoticeSha256: desktop.noticeSha256,
-    ...(desktop.appSignerSha256 ? { AppSignerSha256: desktop.appSignerSha256 } : {}),
-    ...(desktop.uninstallerSignerSha256 ? { UninstallerSignerSha256: desktop.uninstallerSignerSha256 } : {}),
   });
   const jcode = Object.freeze(upstreamJcodePin(ctx.arch, ctx.plan?.jcode));
   const plan = Object.freeze({
@@ -259,17 +232,6 @@ function releasePlan(ctx, pin = readPin()) {
 function assertHash(ctx, file, expected) {
   requirePath(ctx, file);
   if (ctx.hash(file) !== expected) throw new Error(`SHA-256 mismatch: ${win32.basename(file)}.`);
-}
-
-function assertSigner(ctx, file, signer) {
-  if (signer === undefined) return;
-  requirePath(ctx, file);
-  const result = ps(ctx, verifySigner, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_SIGNER: signer });
-  if (result === 'invalid' || result === 'mismatch') {
-    const message = result === 'invalid' ? 'A valid timestamped embedded Authenticode signature is required.' : 'Unexpected signing certificate.';
-    throw Object.assign(new Error(message), { signerRejected: true });
-  }
-  if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
 
 // A transfer under 1 KB/s for a minute is aborted and retried; curl discards a failed
@@ -349,7 +311,6 @@ function stageRelease(ctx, plan, { jcode } = {}) {
   const stagedJcode = win32.join(bin, 'jcode.exe');
   download(ctx, runtime, archive);
   download(ctx, desktop, desktopInstaller);
-  assertSigner(ctx, desktopInstaller, desktop.signerSha256);
   assertHash(ctx, archive, runtime.sha256);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
   if (zipError) throw new Error(zipError);
@@ -357,7 +318,6 @@ function stageRelease(ctx, plan, { jcode } = {}) {
     const file = win32.join(bin, name);
     requirePath(ctx, file);
     ctx.assertNative(file, ctx.arch);
-    assertSigner(ctx, file, runtime.signerSha256);
   }
   const staged = jcode ? keepJcode(ctx, jcode, stagedJcode) : downloadJcode(ctx, plan.jcode, stagedJcode);
   const entries = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject @([IO.Directory]::GetFileSystemEntries($env:SAIRN_RELEASE_BIN) | ForEach-Object { [IO.Path]::GetFileName($_) })', {
@@ -386,10 +346,8 @@ function verifyInstalledDesktop(ctx, pins, version) {
   const app = win32.join(ctx.desktopDir, 'sairn-desktop.exe');
   const uninstaller = win32.join(ctx.desktopDir, 'uninstall.exe');
   assertHash(ctx, app, receipt.AppSha256);
-  assertSigner(ctx, app, receipt.AppSignerSha256);
   ctx.assertNative(app, ctx.arch);
   assertHash(ctx, uninstaller, receipt.UninstallerSha256);
-  assertSigner(ctx, uninstaller, receipt.UninstallerSignerSha256);
   assertHash(ctx, win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt'), receipt.NoticeSha256);
   const productVersion = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:SAIRN_RELEASE_FILE).ProductVersion)', {
     SAIRN_RELEASE_FILE: app,
@@ -411,7 +369,6 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
     }
     requirePath(ctx, staged.root, { ownerOnly: true });
     assertHash(ctx, staged.desktopInstaller, staged.asset.sha256);
-    assertSigner(ctx, staged.desktopInstaller, staged.asset.signerSha256);
     params = {
       SAIRN_RELEASE_FILE: staged.desktopInstaller, SAIRN_RELEASE_DESKTOP: ctx.desktopDir,
       SAIRN_RELEASE_USER: ctx.windows.userSid, SAIRN_RELEASE_SESSION: String(ctx.windows.sessionId),

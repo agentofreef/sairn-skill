@@ -37,13 +37,15 @@ test('accepts a complete pin and builds asset URLs', () => {
   assert.ok(Object.isFrozen(pin.targets['windows-arm64'].desktop));
 });
 
-test('accepts optional signer pins and reads a pin file', () => {
-  const pin = validPin();
-  pin.targets['windows-arm64'].runtime.signerSha256 = hash('6');
-  Object.assign(pin.targets['windows-arm64'].desktop, { signerSha256: hash('7'), appSignerSha256: hash('8'), uninstallerSignerSha256: hash('9') });
+test('reads a pin file and rejects the retired signer pins', () => {
   const file = join(fs.mkdtempSync(join(tmpdir(), 'sairn-pin-')), 'release-pin.json');
-  fs.writeFileSync(file, JSON.stringify(pin));
-  assert.equal(readPin(file).targets['windows-arm64'].desktop.appSignerSha256, hash('8'));
+  fs.writeFileSync(file, JSON.stringify(validPin()));
+  assert.equal(readPin(file).targets['windows-arm64'].desktop.appSha256, hash('3'));
+  for (const [asset, key] of [['runtime', 'signerSha256'], ['desktop', 'signerSha256'], ['desktop', 'appSignerSha256'], ['desktop', 'uninstallerSignerSha256']]) {
+    const pin = validPin();
+    pin.targets['windows-arm64'][asset][key] = hash('6');
+    assert.throws(() => parsePin(pin), new RegExp(`unknown windows-arm64\\.${asset} field ${key}`));
+  }
 });
 
 test('rejects anything but the two fixed bases', () => {
