@@ -165,9 +165,12 @@ def network_env():
 
 
 def download(url, dest, *, max_bytes=MAX_ASSET):
+    # As on Windows: a transfer under 1 KB/s for a minute is aborted and retried; a slow one gets 30 minutes.
     response = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
-                   '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15', '--max-time', '600',
-                   '--max-filesize', str(max_bytes), '--output', dest, '--', url, env=network_env(), timeout=610, check=False)
+                   '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15',
+                   '--speed-limit', '1024', '--speed-time', '60', '--max-time', '1800', '--retry', '2', '--retry-all-errors',
+                   '--max-filesize', str(max_bytes), '--output', dest, '--', url, env=network_env(), timeout=3 * 1800 + 60,
+                   check=False)
     require(response.returncode == 0, f'download failed for {url}: {response.stderr.strip()}')
 
 
@@ -781,11 +784,12 @@ def verify_update_job(helper, state, identity, env):
 
 
 def confirm_update_path(home, shell, paths, *, jcode=True):
+    # jcode=False: our Jcode may be missing because it is about to be replaced, but no other jcode may come first.
     _, resolved = login_shell(home, shell)
-    names = ('sairn', 'jcode') if jcode else ('sairn',)
-    for name, command in zip(names, resolved):
+    for name, command in zip(('sairn', 'jcode'), resolved):
         for candidate in (command, shutil.which(name), shutil.which('agent-social') if name == 'sairn' else None):
             require(not candidate or Path(candidate) == paths[name], f'{name} resolves to a different installation')
+    names = ('sairn', 'jcode') if jcode else ('sairn',)
     require(resolved[:len(names)] == tuple(str(paths[name]) for name in names),
             'CLI and Jcode did not resolve to ~/.local/bin in the login shell')
 
@@ -1048,7 +1052,8 @@ def repair_jcode(jcode, stage, machine, home, state, shell, env, paths, installe
     official = official_jcode_identity(jcode)
     binary = stage_official_jcode(jcode, stage, machine)
     receipt = stage / 'install-receipt.json'
-    write_update_receipt(receipt, machine, version, dict(origin, jcode=official), dict(installed, jcode=official['sha256']))
+    origin = dict(origin, tag=origin.get('tag') or f'runtime-v{version}', jcode=official)
+    write_update_receipt(receipt, machine, version, origin, dict(installed, jcode=official['sha256']))
     changes = [UpdateFile(paths['jcode'], binary), UpdateFile(state / UPDATE_RECEIPT, receipt)]
     print('Installer backup paths: ' + ', '.join(str(change.backup) for change in changes), flush=True)
     try:
@@ -1081,8 +1086,8 @@ def suite_update(release, jcode, freshness, stage, machine, home, state, shell, 
     jcode_text = check_update_tools(paths, state, baseline, env, official=current_jcode)
     confirm_update_path(home, shell, paths, jcode=current_jcode is not None)
     selected = release['version']
-    order = (tuple(map(int, selected.split('.'))) > tuple(map(int, version.split('.')))) - (
-        tuple(map(int, selected.split('.'))) < tuple(map(int, version.split('.'))))
+    pinned_key, installed_key = (tuple(map(int, value.split('.'))) for value in (selected, version))
+    order = (pinned_key > installed_key) - (pinned_key < installed_key)
     if order < 0 or (order == 0 and current_jcode):
         check = 'verified' if previous['pid'] else 'files verified'
         report_update(f'Current (no cutover): {check}', previous, jcode_text, old_origin)

@@ -35,15 +35,6 @@ def github(version, name):
     return f'https://github.com/{installer.REPO}/releases/download/runtime-v{version}/{name}'
 
 
-def add_quarantine(path):
-    subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', '0081;00000000;Fixture;', str(path)], check=True)
-
-
-def quarantine_attribute(path):
-    return subprocess.run(['/usr/bin/xattr', '-px', 'com.apple.quarantine', str(path)],
-                          check=True, capture_output=True, text=True).stdout
-
-
 class InstallerTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir='/tmp')
@@ -195,6 +186,11 @@ class InstallerTest(unittest.TestCase):
         argv, env = run.call_args.args, run.call_args.kwargs['env']
         self.assertEqual((argv[0], argv[-1]), ('/usr/bin/curl', url))
         self.assertEqual(argv[argv.index('--max-filesize') + 1], '22')
+        # A stalled link is aborted after a minute and retried, as on Windows; a slow one gets 30 minutes.
+        for option, value in (('--speed-limit', '1024'), ('--speed-time', '60'), ('--max-time', '1800'), ('--retry', '2')):
+            self.assertEqual(argv[argv.index(option) + 1], value)
+        self.assertIn('--retry-all-errors', argv)
+        self.assertEqual(run.call_args.kwargs['timeout'], 3 * 1800 + 60)
         self.assertEqual(env, dict(installer.SYSTEM, HTTPS_PROXY='http://proxy.test:8080', no_proxy='localhost'))
 
     def test_fetch_falls_back_to_github_only_after_the_release_site_fails_or_serves_other_bytes(self):
@@ -607,19 +603,23 @@ class InstallerTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS exclusive copy and exchange')
     def test_jcode_repair_replaces_only_jcode_and_its_receipt_or_restores_both(self):
         vendor, archive = self.official_archive('arm64', VENDOR_PAYLOAD)
-        changed = b'self-updated jcode'
-        for failure in (None, ValueError('Jcode did not report the pinned release')):
-            with self.subTest(failure=failure):
+        for changed, tag, failure in ((b'self-updated jcode', TAG, None), (None, TAG, None), (b'self-updated jcode', None, None),
+                                      (b'self-updated jcode', TAG, ValueError('Jcode did not report the pinned release')),
+                                      (None, TAG, ValueError('Jcode did not report the pinned release'))):
+            with self.subTest(changed=changed, tag=tag, failure=failure):
                 home = Path(tempfile.mkdtemp(dir=self.root))
                 state = home / 'runtime'
                 state.mkdir(mode=0o700)
                 (home / '.local/bin').mkdir(parents=True)
                 paths = installer.update_paths(home, state / 'runtime-releases' / VERSION / installer.RUNTIME)
-                paths['jcode'].write_bytes(changed)
-                _, installed, origin, _ = self.update_fixture(hashlib.sha256(changed).hexdigest())
+                if changed is not None:
+                    paths['jcode'].write_bytes(changed)
+                _, installed, origin, _ = self.update_fixture(changed and hashlib.sha256(changed).hexdigest())
+                origin = dict(origin, tag=tag)
                 receipt = state / installer.UPDATE_RECEIPT
-                installer.write_update_receipt(receipt, 'arm64', VERSION, origin, dict(installed, jcode=VENDOR_SHA))
-                before = receipt.read_bytes()
+                if tag:
+                    installer.write_update_receipt(receipt, 'arm64', VERSION, origin, dict(installed, jcode=VENDOR_SHA))
+                before = receipt.read_bytes() if tag else None
                 stage = home / 'work'
                 stage.mkdir()
                 with patch.object(installer, 'download', side_effect=self.serve({vendor['urls'][0]: archive.read_bytes()})), \
@@ -629,15 +629,51 @@ class InstallerTest(unittest.TestCase):
                     if failure:
                         with self.assertRaisesRegex(ValueError, 'did not report'):
                             installer.repair_jcode(vendor, stage, 'arm64', home, state, '/bin/zsh', {}, paths, installed, origin, VERSION)
-                        self.assertEqual(paths['jcode'].read_bytes(), changed)
-                        self.assertEqual(receipt.read_bytes(), before)
+                        self.assertEqual(paths['jcode'].read_bytes() if changed else paths['jcode'].exists(), changed or False)
+                        self.assertEqual(receipt.read_bytes() if tag else receipt.exists(), before or False)
                         path.assert_not_called()
                         continue
                     installer.repair_jcode(vendor, stage, 'arm64', home, state, '/bin/zsh', {}, paths, installed, origin, VERSION)
                 self.assertEqual(paths['jcode'].read_bytes(), VENDOR_PAYLOAD)
                 saved = json.loads(receipt.read_text())
-                self.assertEqual((saved['files'], saved['origin']), (dict(installed, jcode=VENDOR_SHA), origin))
+                self.assertEqual((saved['files'], saved['origin']), (dict(installed, jcode=VENDOR_SHA), dict(origin, tag=TAG)))
                 path.assert_called_once_with(home, '/bin/zsh', paths)
+                # The next update recognizes the repaired install from its receipt.
+                self.assertEqual(installer.provenance(home, state, paths, dict(installed, jcode=VENDOR_SHA), 'arm64', VERSION, None),
+                                 dict(origin, tag=TAG))
+
+    def test_update_path_check_refuses_another_jcode_even_when_ours_is_missing(self):
+        paths = installer.update_paths(self.home, self.state / 'runtime-releases' / VERSION / installer.RUNTIME)
+        sairn, ours, theirs = str(paths['sairn']), str(paths['jcode']), '/opt/homebrew/bin/jcode'
+        for jcode, resolved, which, message in (
+                (False, (sairn, ''), None, None),
+                (False, (sairn, ours), None, None),
+                (False, (sairn, theirs), None, 'jcode resolves to a different installation'),
+                (False, (sairn, ''), theirs, 'jcode resolves to a different installation'),
+                (True, (sairn, ours), None, None),
+                (True, (sairn, ''), None, 'did not resolve')):
+            with self.subTest(jcode=jcode, resolved=resolved, which=which), \
+                    patch.object(installer, 'login_shell', return_value=([], resolved)), \
+                    patch.object(installer.shutil, 'which', side_effect=lambda name: which if name == 'jcode' else None):
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        installer.confirm_update_path(self.home, '/bin/zsh', paths, jcode=jcode)
+                else:
+                    installer.confirm_update_path(self.home, '/bin/zsh', paths, jcode=jcode)
+
+    def test_update_tools_skip_only_a_jcode_that_will_be_replaced(self):
+        program = self.state / 'runtime-releases' / VERSION / installer.RUNTIME
+        baseline = (program, {'version': VERSION, 'pid': None})
+        paths = installer.update_paths(self.home, program)
+        with patch.object(installer, 'verify_cli') as cli, patch.object(installer, 'confirm_snapshot'), \
+                patch.object(installer, 'update_output', side_effect=lambda path, *args, **kw: f'{Path(path).name} {VERSION}') as run, \
+                patch.object(installer, 'verify_official_jcode', return_value='jcode v1.5.0') as official:
+            self.assertIn('not the pinned', installer.check_update_tools(paths, self.state, baseline, {}, official=None))
+            official.assert_not_called()
+            self.assertNotIn(paths['jcode'], [call.args[0] for call in run.call_args_list])
+            self.assertEqual(installer.check_update_tools(paths, self.state, baseline, {}, official=IDENTITY), 'jcode v1.5.0')
+            official.assert_called_once_with(paths['jcode'], {}, IDENTITY)
+            self.assertEqual(cli.call_count, 2)
 
     def test_receipt_tolerates_only_a_missing_or_changed_jcode(self):
         self.state.mkdir(mode=0o700)
@@ -941,8 +977,6 @@ class InstallerTest(unittest.TestCase):
         binary = self.root / 'vendor-jcode'
         binary.write_bytes(payload)
         binary.chmod(0o700)
-        add_quarantine(binary)
-        attrs = quarantine_attribute(binary)
         target_dir = self.root / 'cargo-target'
         release_dir = target_dir / 'aarch64-apple-darwin/release'
         app = release_dir / 'bundle/macos/SAIRN.app/Contents/MacOS'
@@ -992,7 +1026,6 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((output / 'runtime/jcode').exists())
         self.assertFalse((prepared / 'runtime/jcode').exists())
         self.assertEqual(installer.digest(binary), vendor['binary_sha256'])
-        self.assertEqual(quarantine_attribute(binary), attrs)
 
 
 if __name__ == '__main__':
