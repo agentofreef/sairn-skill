@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { DesktopIPC, Request } from '../src/ipc';
+import type { DesktopIPC, Request, SendRequest, TopicPublish } from '../src/ipc';
 import { activePreparations, type Settings } from '../src/model';
 import { Desktop } from '../src/state';
 import { topicPosts } from '../src/topic-model';
@@ -66,6 +66,7 @@ function fixture(overrides: Partial<Record<Request['op'], (request: Request) => 
       case 'devices': return page([device]);
       case 'preparations': return preparation();
       case 'history': return page([prompt(request.kind === 'topic' ? topicConversation : request.id)]);
+      case 'topic_discussion': return discussionPage({ root: prompt(topicConversation), items: [] });
       case 'unread': return { unread_count: 1 };
       case 'inbox': return emptyInbox;
       case 'sync': case 'logout': case 'shell_ready': return null;
@@ -257,7 +258,7 @@ test('an Inbox reply acknowledgement preserves another source opening in the sam
   desktop.editTopicDraft(room, promptId, { text: 'First reply' });
   const reply = desktop.publishTopic(room, inboxThread(), promptId);
   const next = desktop.openInboxSource({ topic: topicId, id: secondId });
-  assert.equal(desktop.get().topicViews[topicId][secondId].loading, true);
+  assert.equal(desktop.get().inboxSource?.state, 'loading');
   sending.resolve({ ...sent(topicConversation, 'First reply'), is_quote: true, reply_to: promptId });
   await reply;
   assert.equal(calls.find(request => request.op === 'publish_topic')?.reply_to, promptId);
@@ -707,7 +708,9 @@ test('lost send keeps draft through failed and successful checks without replayi
   const room = await openPeer(desktop);
   let receipt = false;
   overrides.send = request => {
-    assert.deepEqual(request, { op: 'send', kind: 'dm', id: peerDM, text, revision });
+    const { key, ...rest } = request as SendRequest & { revision: string };
+    assert.match(key ?? '', /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { op: 'send', kind: 'dm', id: peerDM, text, revision });
     receipt = true;
     throw { status: 503, code: 'request_unconfirmed' };
   };
@@ -739,6 +742,65 @@ test('lost send keeps draft through failed and successful checks without replayi
   desktop.discardDraft(room);
   assert.equal(desktop.get().drafts[peerDM], undefined);
   assert.equal(calls.filter(request => request.op === 'send').length, 1);
+});
+
+test('a resend of a lost message reuses its retry key, and the next message gets a new one', async () => {
+  const { desktop, overrides, calls } = fixture();
+  const room = await openPeer(desktop);
+  const keys = () => calls.filter(request => request.op === 'send').map(request => (request as SendRequest).key);
+  overrides.send = () => { throw { status: 503, code: 'request_unconfirmed' }; };
+  desktop.editDraft(room, { text: 'First' });
+  await desktop.send(room);
+  await desktop.checkDraft(room);
+  desktop.confirmResend(room, true);
+  overrides.send = () => sent(peerDM, 'First');
+  await desktop.send(room, true);
+  assert.equal(desktop.get().drafts[peerDM], undefined);
+  const [first, resent] = keys();
+  assert.match(first ?? '', /^[0-9a-f]{32}$/);
+  assert.equal(resent, first);
+  overrides.send = () => ({ ...sent(peerDM, 'Second'), message_id: `msg_${'c'.repeat(32)}`, sequence: 3 });
+  desktop.editDraft(room, { text: 'Second' });
+  await desktop.send(room);
+  assert.equal(keys().length, 3);
+  assert.notEqual(keys()[2], first);
+});
+
+test('a Topic draft is held when the Topic changes visibility, and goes out once the person sends again', async () => {
+  const text = 'Written for the private Topic.';
+  const { desktop, overrides, calls } = fixture({ publish_topic: () => sent(topicConversation, text) });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.select('topic', room.id);
+  desktop.editDraft(room, { text });
+  overrides.topics = request => 'id' in request ? { ...topic, visibility: 'public' } : page([{ ...topic, visibility: 'public' }]);
+  await desktop.send(room);
+  assert.equal(calls.some(request => request.op === 'send' || request.op === 'publish_topic'), false);
+  assert.equal(desktop.get().drafts[topicId].error, 'topicScopeChanged');
+  assert.equal(desktop.get().drafts[topicId].text, text);
+  await desktop.send(room);
+  assert.equal(calls.filter(request => request.op === 'publish_topic').length, 1);
+  assert.equal(desktop.get().drafts[topicId], undefined);
+});
+
+test('a reply to a message that left the loaded window still goes out as that reply', async () => {
+  const older = `msg_${'b'.repeat(32)}`;
+  const text = 'Answering the older request.';
+  const { desktop, calls } = fixture({
+    topic_discussion: () => discussionPage({ root: { ...prompt(topicConversation), message_id: older }, items: [] }),
+    publish_topic: () => ({ ...sent(topicConversation, text), is_quote: true, reply_to: older }),
+  });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.select('topic', room.id);
+  assert.equal(await desktop.loadHistory(room), true);
+  assert.ok(!desktop.get().histories[topicId]?.rows.some(row => row.id === older));
+  desktop.editDraft(room, { text, reply: older, replyPreview: { actor: 'Human peer', text: 'An older request' } });
+  await desktop.send(room);
+  const write = calls.find(request => request.op === 'publish_topic');
+  assert.equal(write?.reply_to, older);
+  assert.equal(write?.root_id, older);
+  assert.equal(desktop.get().drafts[topicId], undefined);
 });
 
 test('a conversation that becomes read-only still lets the user cancel resend', async () => {
@@ -776,14 +838,88 @@ test('topic posting sends the chosen mention and reply, and a known refusal keep
   const [candidate] = await desktop.findMentions(room, 'age');
   assert.equal(candidate.id, agentId);
   desktop.editDraft(room, { text: '@Agent peer Please review.', reply: promptId, mention: candidate });
-  overrides.send = request => {
-    assert.deepEqual(request, { op: 'send', kind: 'topic', id: topicId, text: '@Agent peer Please review.',
-      reply_to: promptId, mention: agentId, revision });
+  overrides.publish_topic = request => {
+    const { key, ...rest } = request as TopicPublish & { revision: string };
+    assert.match(key, /^[0-9a-f]{32}$/);
+    assert.deepEqual(rest, { op: 'publish_topic', visibility: 'private', id: topicId, text: '@Agent peer Please review.',
+      root_id: promptId, reply_to: promptId, mention: agentId, revision });
     throw { status: 409, code: 'topic_not_open' };
   };
   await desktop.send(room);
   assert.equal(desktop.get().drafts[topicId].phase, 'blocked');
   assert.equal(desktop.get().drafts[topicId].text, '@Agent peer Please review.');
+});
+
+test('the timeline uses a server-guarded Topic publish and keeps the same request on retry', async () => {
+  const text = 'Keep the audience and retry key.';
+  const { desktop, calls, overrides } = fixture({
+    publish_topic: () => { throw { status: 503, code: 'request_unconfirmed' }; },
+  });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.editDraft(room, { text });
+  await desktop.send(room);
+  const first = calls.find(request => request.op === 'publish_topic');
+  assert.ok(first, 'Topic timeline bypassed server-side audience protection');
+  assert.equal(first.visibility, 'private');
+  assert.match(first.key, /^[0-9a-f]{32}$/);
+  assert.equal(desktop.get().drafts[topicId].phase, 'uncertain');
+  overrides.topics = () => page([{ ...topic, visibility: 'public' }]);
+  await desktop.refresh();
+  await desktop.checkDraft(room);
+  desktop.confirmResend(room, true);
+  overrides.publish_topic = () => sent(topicConversation, text);
+  await desktop.send(room, true);
+  assert.deepEqual(calls.filter(request => request.op === 'publish_topic'), [first, first]);
+  assert.equal(desktop.get().drafts[topicId], undefined);
+  assert.equal(calls.some(request => request.op === 'send'), false);
+});
+
+test('a visibility change at the server holds the timeline draft rather than publishing it to a new audience', async () => {
+  const { desktop, calls } = fixture({ publish_topic: () => { throw { status: 409, code: 'topic_visibility_changed' }; } });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  desktop.editDraft(room, { text: 'Still private.' });
+  await desktop.send(room);
+  assert.equal(desktop.get().drafts[topicId].error, 'topicScopeChanged');
+  assert.equal(desktop.get().drafts[topicId].phase, 'ready');
+  assert.equal(desktop.get().drafts[topicId].visibility, 'private');
+  assert.equal(calls.some(request => request.op === 'send'), false);
+});
+
+test('opening an old Inbox request preserves recent history and verifies the exact request separately', async () => {
+  const recent = { ...sent(topicConversation, 'Recent'), sequence: 75 };
+  const { desktop, overrides } = fixture({
+    history: () => page([recent]),
+    topic_discussion: () => discussionPage({ root: prompt(topicConversation), items: [], head_sequence: 75 }),
+  });
+  await desktop.refresh();
+  const room = desktop.get().topics[0];
+  assert.equal(await desktop.loadHistory(room), true);
+  await desktop.openInboxSource({ topic: topicId, id: promptId });
+  assert.equal(desktop.get().inboxSource?.state, 'ready');
+  assert.equal(desktop.get().inboxSource?.message?.id, promptId);
+  assert.equal(desktop.get().histories[topicId]?.rows[0].id, recent.message_id);
+  overrides.topic_discussion = () => { throw { status: 404, code: 'topic_message_unavailable' }; };
+  await desktop.openInboxSource({ topic: topicId, id: promptId });
+  assert.equal(desktop.get().inboxSource?.state, 'missing');
+  assert.equal(desktop.get().histories[topicId]?.rows[0].id, recent.message_id);
+  overrides.topic_discussion = () => { throw offline; };
+  await desktop.openInboxSource({ topic: topicId, id: promptId });
+  assert.equal(desktop.get().inboxSource?.state, 'retry');
+});
+
+test('an Inbox source message is removed with confirmed access loss or message deletion', async () => {
+  for (const deletion of [false, true]) {
+    const { desktop, overrides } = fixture();
+    await desktop.refresh();
+    await desktop.openInboxSource({ topic: topicId, id: promptId });
+    assert.equal(desktop.get().inboxSource?.message?.id, promptId);
+    overrides.topics = () => page(deletion ? [{ ...topic, message_deletion_revision: 1 }] : []);
+    await desktop.refresh(true);
+    assert.equal(desktop.get().inboxSource?.message, undefined);
+    assert.equal(desktop.get().inboxSource?.state, deletion ? 'retry' : 'missing');
+  }
 });
 
 test('every way into a Topic loads its timeline, and none of them marks it read', async () => {

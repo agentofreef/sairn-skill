@@ -243,6 +243,8 @@ export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
     <main className="topic-stage" ref={detailRef} tabIndex={-1} aria-label={selected ? displayRoom(selected, t) : t('conversationDetail')}>
       {selected ? <TopicDocument key={`${selected.id}/${selected.conversation}`} room={selected}
         desktop={desktop} view={view} t={t} locale={locale} onBack={onBack} />
+        : view.inboxSource && view.inboxSource.topic === selectedId && view.inboxSource.state !== 'ready'
+        ? <InboxSourceState source={view.inboxSource} desktop={desktop} t={t} />
         : <section className="topic-empty-stage">
           <span className="topic-empty-icon" aria-hidden="true">
             {selectedId ? <ShieldCheckIcon /> : <RectangleStackIcon />}
@@ -411,6 +413,16 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
     });
   };
 
+  // Opened from the Inbox: go to the request, or show it when it is earlier than the loaded messages.
+  const source = view.inboxSource?.topic === room.id ? view.inboxSource : undefined;
+  const sourceShown = Boolean(source && timeline.some(message => message.id === source.id));
+  const jumpedTo = useRef<View['inboxSource']>(undefined);
+  useEffect(() => {
+    if (!source || source.state !== 'ready' || !sourceShown || jumpedTo.current === source) return;
+    jumpedTo.current = source;
+    window.requestAnimationFrame(() => jumpToMessage(source.id));
+  }, [source, sourceShown]);
+
   const typeKey = topicTypeKey(room.topicType);
   const stateKey = topicStateKey(room.topicState);
   const longPremise = needsCollapse(room.description);
@@ -510,6 +522,9 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
           </span>
         </section>
 
+        {source && (source.state !== 'ready' || (snapshot && !sourceShown)) &&
+          <InboxSourceState source={source} desktop={desktop} t={t} room={room} view={view} canReply={canReply} />}
+
         {!snapshot ? <section className="topic-history-loading" role="status">
           <ul className="topic-entry-skeletons" aria-hidden="true">
             {[0, 1].map(item => <li key={item} className="topic-entry-skeleton">
@@ -579,7 +594,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
                   <span className="topic-entry-actions">
                     {canReply && <button type="button" className="topic-icon-action"
                       aria-label={`${t('reply')} · ${message.actorName}`} title={t('reply')}
-                      onClick={() => desktop.editDraft(room, { reply: message.id })}>
+                      onClick={() => desktop.editDraft(room, { reply: message.id, replyPreview: { actor: message.actorName, text: message.text?.slice(0, 160) } })}>
                       <ArrowUturnLeftIcon aria-hidden="true" />
                     </button>}
                     {message.text && <button type="button" className="topic-icon-action"
@@ -641,6 +656,39 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
   </article>;
 }
 
+// The original request behind an Inbox item: still opening, unverified, gone, or earlier than the loaded messages.
+function InboxSourceState({ source, desktop, t, room, view, canReply = false }: {
+  source: NonNullable<View['inboxSource']>; desktop: Desktop; t: Translate; room?: Room; view?: View; canReply?: boolean;
+}) {
+  const slot = room && view?.topicViews[room.id]?.[source.id]?.page;
+  const found = source.message ?? [slot?.focus, slot?.root, ...(slot?.rows ?? [])].find(entry => entry?.id === source.id);
+  const item = view?.inbox.data?.items.find(entry => entry.id === source.id);
+  const request = found ? { actor: found.actorName, text: found.text } : item ? { actor: item.actorName, text: item.preview } : undefined;
+  const title = { loading: 'inboxSourceOpening', retry: 'inboxSourceRetry', missing: 'inboxSourceMissing', ready: 'inboxRequestEarlier' }[source.state];
+  return <section className="topic-stream-empty topic-inbox-source" role="status">
+    <p className="topic-rail-empty-title">{t(title)}</p>
+    {source.state === 'ready' && request && <p className="topic-muted">
+      <strong>{request.actor}</strong>{request.text && ` · ${request.text.slice(0, 160)}`}
+    </p>}
+    <span className="topic-empty-actions">
+      {source.state === 'ready' && room && found && <button type="button" className="topic-btn topic-btn-primary" disabled={!canReply}
+        onClick={() => desktop.editDraft(room, { reply: source.id, replyPreview: { actor: request?.actor ?? t('inbox'), text: request?.text?.slice(0, 160) } })}>
+        <ArrowUturnLeftIcon aria-hidden="true" />
+        <span>{t('replyToRequest')}</span>
+      </button>}
+      {source.state === 'retry' && <button type="button" className="topic-btn topic-btn-secondary"
+        onClick={() => void desktop.openInboxSource(source)}>
+        <ArrowPathIcon aria-hidden="true" />
+        <span>{t('retry')}</span>
+      </button>}
+      {source.state !== 'loading' && <button type="button" className="topic-btn topic-btn-secondary" onClick={() => desktop.navigate('inbox')}>
+        <ArrowLeftIcon aria-hidden="true" />
+        <span>{t('backToInbox')}</span>
+      </button>}
+    </span>
+  </section>;
+}
+
 function TopicComposer({ room, desktop, t, draft, timeline, onSubmitted }: {
   room: Room; desktop: Desktop; t: Translate; draft: Draft; timeline: Message[]; onSubmitted: () => void;
 }) {
@@ -656,7 +704,9 @@ function TopicComposer({ room, desktop, t, draft, timeline, onSubmitted }: {
   const mentionMenu = useRef<HTMLUListElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
 
-  const reply = timeline.find(message => message.id === draft.reply);
+  const found = timeline.find(message => message.id === draft.reply);
+  const reply = found ? { actorName: found.actorName, text: found.text }
+    : draft.reply && draft.replyPreview ? { actorName: draft.replyPreview.actor, text: draft.replyPreview.text } : undefined;
   const ready = room.canSend && draft.phase === 'ready';
   const charCount = draft.text.length > 8_000 ? Array.from(draft.text).length : draft.text.length;
   const overLimit = charCount > MESSAGE_LIMIT;

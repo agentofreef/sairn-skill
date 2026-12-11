@@ -1,16 +1,19 @@
 import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
 import {
   account, agent, authorization, contact, history, inbox, localModelReport, mention, message, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
-  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Page, type Preparation, type Room, type SettingsRoster,
+  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type Page, type Preparation, type Room, type SettingsRoster,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
 
 type Scope = { revision: string };
 type DenialStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 type DraftPhase = 'ready' | 'sending' | 'blocked' | 'uncertain' | 'checking' | 'checkFailed' | 'checked' | 'confirm';
-export type Draft = { text: string; reply?: string; mention?: Mention; phase: DraftPhase; error?: string };
+export type Draft = {
+  text: string; reply?: string; replyPreview?: { actor: string; text?: string }; mention?: Mention; phase: DraftPhase; error?: string;
+  visibility?: Room['visibility']; attempt?: SendRequest | TopicPublish;
+};
 type Directory = 'topics' | 'dms' | 'contacts' | 'devices';
-type InboxSource = Pick<InboxItem, 'topic' | 'id'> & { state: 'loading' | 'ready' | 'missing' | 'retry' };
+type InboxSource = Pick<InboxItem, 'topic' | 'id'> & { state: 'loading' | 'ready' | 'missing' | 'retry'; message?: Message };
 export type View = {
   phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean;
   account?: Account; topics: Room[]; dms: Room[]; contacts: Contact[]; devices: Agent[];
@@ -31,6 +34,8 @@ const noAccount = (version = '', phase: View['phase'] = 'boot'): View => ({
   preparations: [], selected: {}, histories: {}, drafts: {}, topicViews: {}, topicDrafts: {}, denied: new Set(), removed: new Set(), hidden: new Set(), unconfirmedRemovals: new Set(), loginBusy: false,
 });
 const directory = (kind: Kind) => kind === 'topic' ? 'topics' : 'dms';
+// A retry key the SaaS uses to deduplicate one message: 16 random bytes as hex.
+const retryKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
 const sameRoute = (left: Room | undefined, right: Room) => left?.conversation === right.conversation && left.membershipSince === right.membershipSince;
 const omit = <Value,>(source: Record<string, Value>, key: string) => {
   const next = { ...source };
@@ -401,10 +406,17 @@ export class Desktop {
           this.set({ topics: [...this.view.topics, found], denied });
         }
       }
-      this.set({ inboxSource: { ...source, state: 'ready' } });
-      // The Topic page reads the timeline; the thread page stays for the Inbox source.
-      void this.loadHistory(target, 'open');
-      await this.loadDiscussion(target, { view: 'thread', message_id: id });
+      // Verify the exact request independently: an older request must not replace or clear recent history.
+      const query = { view: 'thread', message_id: id } as const;
+      const page = discussion(await this.call(scope, { op: 'topic_discussion', id: topic, ...query }), target, query);
+      if (!current()) return;
+      const authorized = this.authorized(target);
+      if (!authorized || !sameRoute(page.room, authorized) || page.room.revision < authorized.revision) throw invalid;
+      const original = [page.focus, page.root, ...page.rows].find(entry => entry?.id === id);
+      if (!original) throw { status: 404, code: 'topic_message_unavailable' };
+      this.setDiscussion(topic, id, { page, fresh: page });
+      this.set({ inboxSource: { ...source, state: 'ready', message: original } });
+      await this.loadHistory(authorized, 'open');
     } catch (error) {
       if (!current()) return;
       const detail = failure(error);
@@ -453,6 +465,8 @@ export class Desktop {
     const topicDrafts = keepDraft ? Object.fromEntries(Object.entries(this.view.topicDrafts[row.id] ?? {}).map(([key, entry]) =>
       [key, entry.phase === 'sending' || entry.phase === 'checking' ? { ...entry, phase: 'uncertain' as const } : entry])) : undefined;
     return { histories: omit(this.view.histories, row.id), drafts, topicViews: omit(this.view.topicViews, row.id),
+      inboxSource: this.view.inboxSource?.topic === row.id
+        ? { ...this.view.inboxSource, message: undefined, state: keepDraft ? 'retry' : 'missing' } : this.view.inboxSource,
       topicDrafts: topicDrafts ? { ...this.view.topicDrafts, [row.id]: topicDrafts } : omit(this.view.topicDrafts, row.id),
       preparations: this.view.preparations.filter(item => item.conversation !== row.conversation) };
   }
@@ -613,7 +627,7 @@ export class Desktop {
       const replying = target.view === 'thread';
       const exactReply = root ? draftKey === root.id || slot.page?.rows.some(entry => entry.id === draftKey) : slot.page?.focus?.id === draftKey;
       if (replying ? !exactReply : target.view !== 'posts' || draftKey !== 'post') return;
-      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
+      const key = retryKey();
       attempt = { op: 'publish_topic', id: row.id, text: draft.text.trim(), visibility, key,
         ...(replying ? { reply_to: draftKey, ...(root ? { root_id: root.id } : {}) } : {}),
         ...(draft.mention ? { mention: draft.mention.id } : {}) };
@@ -729,10 +743,14 @@ export class Desktop {
     this.set({ drafts: { ...this.view.drafts, [id]: draft } });
   }
 
-  editDraft(row: Room, patch: Partial<Pick<Draft, 'text' | 'reply' | 'mention'>>) {
+  editDraft(row: Room, patch: Partial<Pick<Draft, 'text' | 'reply' | 'replyPreview' | 'mention'>>) {
     const draft = this.view.drafts[row.id] ?? emptyDraft;
-    if (!this.authorized(row)?.canSend || draft.phase !== 'ready') return;
-    this.setDraft(row.id, { ...draft, ...patch, error: undefined });
+    const current = this.authorized(row);
+    if (!current?.canSend || draft.phase !== 'ready') return;
+    const cleared = 'reply' in patch && !patch.reply ? { replyPreview: undefined } : {};
+    // A Topic draft remembers the audience it was written for; send holds it if that changes.
+    const visibility = draft.visibility ?? (row.kind === 'topic' ? current.visibility : undefined);
+    this.setDraft(row.id, { ...draft, ...patch, ...cleared, visibility, error: undefined });
   }
 
   discardDraft(row: Room) {
@@ -767,24 +785,54 @@ export class Desktop {
     const draft = this.view.drafts[row.id];
     const current = this.authorized(row);
     if (!scope || !author || !current?.canSend || !draft || draft.phase !== (resend ? 'confirm' : 'ready') || !validText(draft.text)) return;
-    const request: SendRequest = { op: 'send', kind: row.kind, id: row.id, text: draft.text.trim() };
-    const timeline = this.view.histories[row.id];
-    if (draft.reply && !timeline?.rows.some(entry => entry.id === draft.reply)) {
-      if (resend) this.setDraft(row.id, { ...draft, phase: 'checked' });
-      return;
-    }
-    if (row.kind === 'dm' && !current.agent) request.recipient = current.user;
-    else if (draft.reply) request.reply_to = draft.reply;
-    if (row.kind === 'topic' && draft.mention) request.mention = draft.mention.id;
-    const pending: Draft = { ...draft, phase: 'sending' };
+    let attempt = resend ? draft.attempt : undefined;
+    let pending: Draft = { ...draft, phase: 'sending' };
     this.setDraft(row.id, pending);
     const stillCurrent = () => this.scope === scope && Boolean(this.authorized(row)) && this.view.drafts[row.id] === pending;
     try {
-      const sent = message(await this.call(scope, request), current.conversation);
+      if (!attempt) {
+        if (row.kind === 'topic') {
+          const verified = await this.checkTopicPosting(row);
+          if (!stillCurrent()) return;
+          const latest = this.authorized(row);
+          if (!verified || !latest?.visibility || !draft.visibility) return this.setDraft(row.id, { ...draft, error: 'postingCheckFailed' });
+          if (!latest.canSend) return this.setDraft(row.id, { ...draft, phase: 'blocked', error: 'sendingBlocked' });
+          if (latest.visibility !== draft.visibility) {
+            return this.setDraft(row.id, { ...draft, visibility: latest.visibility, error: 'topicScopeChanged' });
+          }
+          let root: string | undefined;
+          if (draft.reply) {
+            const target = { view: 'thread', message_id: draft.reply } as const;
+            const page = discussion(await this.call(scope, { op: 'topic_discussion', id: row.id, ...target }), latest, target);
+            if (!stillCurrent()) return;
+            if (!sameRoute(page.room, latest) || page.room.revision < latest.revision) throw invalid;
+            if (page.room.visibility !== draft.visibility) {
+              return this.setDraft(row.id, { ...draft, visibility: page.room.visibility, error: 'topicScopeChanged' });
+            }
+            if (![page.root, page.focus, ...page.rows].some(entry => entry?.id === draft.reply)) {
+              throw { status: 400, code: 'invalid_reply_to' };
+            }
+            root = page.root?.id;
+          }
+          // Use the existing guarded publish path: the server checks audience and reply anchor atomically.
+          attempt = { op: 'publish_topic', id: row.id, text: draft.text.trim(), key: retryKey(), visibility: draft.visibility,
+            ...(draft.reply ? { reply_to: draft.reply, ...(root ? { root_id: root } : {}) } : {}),
+            ...(draft.mention ? { mention: draft.mention.id } : {}) };
+        } else {
+          attempt = { op: 'send', kind: row.kind, id: row.id, text: draft.text.trim(), key: retryKey(),
+            ...(!current.agent ? { recipient: current.user } : draft.reply ? { reply_to: draft.reply } : {}) };
+        }
+        pending = { ...pending, attempt };
+        this.setDraft(row.id, pending);
+      }
+      // A lost response is retried with the exact same payload and key, even if the audience has since changed.
+      const sent = message(await this.call(scope, attempt), current.conversation);
       if (!stillCurrent()) return;
-      if (!sent || sent.actorType !== 'human' || sent.actor !== author.id || sent.text !== request.text) throw invalid;
+      if (!sent || sent.actorType !== 'human' || sent.actor !== author.id || sent.text !== attempt.text ||
+          (attempt.op === 'publish_topic' && (sent.quote !== Boolean(attempt.reply_to) || sent.replyTo !== attempt.reply_to))) throw invalid;
       const saved = this.view.histories[row.id];
       const timeline = [...(saved?.rows ?? []).filter(entry => entry.id !== sent.id && entry.sequence !== sent.sequence), sent];
+      if (attempt.reply_to) this.inboxJob = undefined;
       this.set({ drafts: omit(this.view.drafts, row.id), histories: { ...this.view.histories, [row.id]: {
           ...saved, revision: saved?.revision ?? current.revision,
           rows: timeline.sort((left, right) => left.sequence - right.sequence).slice(-50),
@@ -798,13 +846,16 @@ export class Desktop {
         return;
       }
       const known = this.sendError(detail);
-      this.setDraft(row.id, { ...draft, ...(resend ? { phase: 'uncertain' as const } : known), error: known.error });
+      this.setDraft(row.id, { ...draft, ...(resend || known.phase === 'uncertain' ? { attempt } : { attempt: undefined }),
+        ...(resend ? { phase: 'uncertain' as const } : attempt || known.error ? known : { phase: 'ready' as const, error: 'postingCheckFailed' }),
+        ...(known.error ? { error: known.error } : {}) });
     }
   }
 
   private sendError(error: Failure): { phase: DraftPhase; error?: string } {
     if (accessDenied(error) || ['topic_not_open', 'agent_dm_unavailable'].includes(error.code)) return { phase: 'blocked', error: 'sendingBlocked' };
-    if (error.code === 'invalid_reply_to') return { phase: 'ready', error: 'replyInvalid' };
+    if (['invalid_reply_to', 'topic_message_unavailable'].includes(error.code)) return { phase: 'ready', error: 'replyInvalid' };
+    if (error.code === 'topic_visibility_changed') return { phase: 'ready', error: 'topicScopeChanged' };
     if (error.code === 'invalid_reply_target') return { phase: 'ready', error: 'mentionInvalid' };
     return { phase: 'uncertain' };
   }

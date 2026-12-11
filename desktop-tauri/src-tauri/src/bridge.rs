@@ -93,6 +93,8 @@ enum Operation {
         reply_to: Option<String>,
         mention: Option<String>,
         recipient: Option<String>,
+        /// The caller's retry key: a resend of the same draft reuses it so the SaaS can deduplicate.
+        key: Option<String>,
     },
     StartDm {
         agent_id: String,
@@ -676,12 +678,17 @@ impl Desktop {
                 reply_to,
                 mention,
                 recipient,
+                key,
             } => {
                 let (route, body) = message(kind, &id, &text, reply_to, mention, recipient)?;
-                sent(
-                    client.send_message(&route, body).await?,
-                    (kind == Kind::Dm).then_some(id.as_str()),
-                )
+                let response = match key {
+                    Some(key) => {
+                        let key = checked_id(&key, "")?;
+                        client.send_message_with_key(&route, body, key).await?
+                    }
+                    None => client.send_message(&route, body).await?,
+                };
+                sent(response, (kind == Kind::Dm).then_some(id.as_str()))
             }
             StartDm { agent_id } => {
                 let route = format!("/v1/dm/agents/{}", checked_id(&agent_id, "agtc_")?);

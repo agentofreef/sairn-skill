@@ -192,6 +192,62 @@ test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted
   assert.match(rendered, /<button[^>]*disabled=""[^>]*aria-disabled="true"[^>]*>.*Mark as read/s);
 });
 
+const inboxRoom: Room = {
+  kind: 'topic', id: `topic_${'5'.repeat(32)}`, conversation: `conv_${'6'.repeat(32)}`, name: 'Release plan',
+  topicType: 'discussion', visibility: 'private', topicState: 'open', activity: Date.UTC(2026, 11, 11, 8, 30),
+  system: false, canSend: true, presence: 'unknown', unread: 0, readThrough: 2, revision: 1,
+};
+const inboxRequest = `msg_${'7'.repeat(32)}`;
+const latestRows: Message[] = [
+  { id: `msg_${'8'.repeat(32)}`, sequence: 60, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human', text: 'Latest update.', quote: false, date: Date.UTC(2026, 11, 11, 9, 0) },
+];
+
+test('a Topic opened from the Inbox shows the request state instead of calling the Topic unavailable', () => {
+  const render = (state: 'loading' | 'retry' | 'missing') => renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [], selected: { topic: inboxRoom.id },
+      inboxSource: { topic: inboxRoom.id, id: inboxRequest, state } },
+  }));
+  const opening = render('loading');
+  assert.match(opening, /Opening the original request…/);
+  assert.doesNotMatch(opening, /no longer available/i);
+  const retry = render('retry');
+  assert.match(retry, /Couldn’t verify the original request\./);
+  assert.match(retry, /<button[^>]*>.*Try again/s);
+  assert.match(retry, /Back to Inbox/);
+  const missing = render('missing');
+  assert.match(missing, /The original request is no longer available\./);
+  assert.match(missing, /Back to Inbox/);
+});
+
+test('an Inbox request older than the loaded messages is shown with a way to reply to it', () => {
+  const rendered = renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [inboxRoom], selected: { topic: inboxRoom.id },
+      inboxSource: { topic: inboxRoom.id, id: inboxRequest, state: 'ready', message: { id: inboxRequest, sequence: 1,
+        actorType: 'human', actorName: 'Zhou', owner: 'Zhou', quote: false,
+        text: 'Can you check the dark mode screenshots?', date: Date.UTC(2026, 11, 11, 7, 0) } },
+      histories: { [inboxRoom.id]: { revision: 1, rows: latestRows } } },
+  }));
+  assert.match(rendered, /Zhou/);
+  assert.match(rendered, /Can you check the dark mode screenshots\?/);
+  assert.match(rendered, /<button[^>]*>.*Reply to this request/s);
+  assert.match(rendered, /Back to Inbox/);
+});
+
+test('a reply keeps showing who it answers after that message leaves the loaded window', () => {
+  const rendered = renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [inboxRoom], selected: { topic: inboxRoom.id },
+      histories: { [inboxRoom.id]: { revision: 1, rows: latestRows } },
+      drafts: { [inboxRoom.id]: { text: 'On it.', phase: 'ready', reply: inboxRequest,
+        replyPreview: { actor: 'Zhou', text: 'Can you check the dark mode screenshots?' } } } },
+  }));
+  assert.match(rendered, /Replying to Zhou/);
+  assert.match(rendered, /Can you check the dark mode screenshots\?/);
+  assert.match(rendered, /aria-label="Cancel reply"/);
+});
+
 test('TopicsWorkspace empty state does not instruct picking a row when no topics exist, and collapses long CJK briefs', () => {
   const empty = renderToStaticMarkup(createElement(TopicsWorkspace, {
     desktop, t, locale,

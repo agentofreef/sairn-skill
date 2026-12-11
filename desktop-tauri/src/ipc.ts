@@ -7,7 +7,7 @@ export type Failure = { status: number; code: string };
 export type SnapshotOp = 'account' | 'topics' | 'dms' | 'contacts' | 'devices' | 'unread';
 export type ReadRequest = { op: SnapshotOp } | { op: 'history'; kind: Kind; id: string } | { op: 'preparations'; id: string };
 export type SendRequest = {
-  op: 'send'; kind: Kind; id: string; text: string; reply_to?: string; mention?: string; recipient?: string;
+  op: 'send'; kind: Kind; id: string; text: string; reply_to?: string; mention?: string; recipient?: string; key?: string;
 };
 export type TopicView = 'posts' | 'thread' | 'unread' | 'unplaced';
 export type TopicTarget = { view: Exclude<TopicView, 'thread'> } | { view: 'thread'; message_id: string };

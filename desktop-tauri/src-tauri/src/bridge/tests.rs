@@ -373,6 +373,58 @@ fn lost_message_receipt_is_unknown_and_not_replayed() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn send_reuses_the_callers_retry_key_and_refuses_a_malformed_one() {
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let fixture_server = serve_once(fixture.path(), |headers, body| {
+        assert!(headers.starts_with(&format!("POST /v1/topics/{TOPIC}/messages HTTP/1.1\r\n")));
+        assert_eq!(
+            headers
+                .lines()
+                .find_map(|line| line.strip_prefix("idempotency-key: ")),
+            Some(KEY)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"text":"Test"})
+        );
+        None
+    });
+    let runtime = runtime();
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let revision = desktop.client.session_revision().unwrap();
+    let send = |key: Value| {
+        request(
+            json!({"op":"send","revision":revision,"kind":"topic","id":TOPIC,"text":"Test","key":key}),
+        )
+    };
+    assert_eq!(
+        runtime
+            .block_on(desktop.handle(send(json!(KEY))))
+            .unwrap_err()
+            .code,
+        "request_unconfirmed"
+    );
+    fixture_server.join().unwrap();
+    for key in [
+        json!(KEY.to_uppercase()),
+        json!(&KEY[..31]),
+        json!("g123456789abcdef0123456789abcdef"),
+    ] {
+        let error = runtime
+            .block_on(desktop.handle(send(key.clone())))
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (400, "invalid_request"),
+            "{key}"
+        );
+    }
+}
+
 #[test]
 fn topic_discussion_only_accepts_view_specific_queries() {
     let route = |mut input: Value| {

@@ -237,7 +237,7 @@ function Conversation({ room, desktop, view, t, locale, onBack }: RoomProps) {
                   <Text color="secondary" size="sm">{new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(message.date)}</Text>
                 </time>}
                 {canReply && <IconButton label={`${t('reply')} · ${message.actorName}`} tooltip={t('reply')} size="sm" variant="ghost"
-                  icon={<Icon icon={ArrowUturnLeftIcon} />} onClick={() => desktop.editDraft(room, { reply: message.id })} />}
+                  icon={<Icon icon={ArrowUturnLeftIcon} />} onClick={() => desktop.editDraft(room, { reply: message.id, replyPreview: { actor: message.actorName, text: message.text?.slice(0, 160) } })} />}
               </HStack>
               {message.replyTo && <blockquote className="message-reply"><Text size="sm" color="secondary">
                 {message.replyActor ? `${t('replyingTo')} ${message.replyActor}` : t('reply')}
@@ -275,7 +275,8 @@ function Composer({ room, desktop, t, draft, timeline }: {
   const shortcutDescription = useId();
   const mentionMenu = useRef<HTMLUListElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
-  const reply = timeline.find(message => message.id === draft.reply);
+  const found = timeline.find(message => message.id === draft.reply);
+  const reply = found ? { actorName: found.actorName } : draft.reply && draft.replyPreview ? { actorName: draft.replyPreview.actor } : undefined;
   const ready = room.canSend && draft.phase === 'ready';
   const overLimit = draft.text.length > MESSAGE_LIMIT && Array.from(draft.text).length > MESSAGE_LIMIT;
   const token = ready && room.kind === 'topic' ? mentionToken(draft.text, caret) : null;
