@@ -26,7 +26,8 @@ const noticeHash = 'b'.repeat(64);
 
 function fixture(arch = 'arm64') {
   const jcodeName = `jcode-windows-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.exe`;
-  const jcodeUrl = `https://github.com/1jehuang/jcode/releases/download/${jcodeTag}/${jcodeName}`;
+  const jcodeUrl = `https://social.foundry-router.online/release/jcode/${jcodeTag}/${jcodeName}`;
+  const jcodeGithubUrl = `https://github.com/1jehuang/jcode/releases/download/${jcodeTag}/${jcodeName}`;
   const jcodeTarget = { name: jcodeName, size: jcodeSize, sha256: jcodeHash, binary_sha256: jcodeHash };
   const runtimeName = `sairn-runtime-windows-${arch}.zip`;
   const desktopName = `sairn-desktop-windows-${arch}.exe`;
@@ -47,7 +48,7 @@ function fixture(arch = 'arm64') {
       },
     } },
   });
-  const served = new Map([[jcodeUrl, { name: jcodeName, sha256: jcodeHash, size: jcodeSize, stock: true }]]);
+  const served = new Map([jcodeUrl, jcodeGithubUrl].map(url => [url, { name: jcodeName, sha256: jcodeHash, size: jcodeSize, stock: true }]));
   for (const [name, sha256, size] of [[runtimeName, runtimeHash, runtimeSize], [desktopName, installerHash, desktopSize]]) {
     for (const base of [primaryBase, githubBase]) served.set(base + name, { name, sha256, size });
   }
@@ -151,7 +152,7 @@ function fixture(arch = 'arm64') {
       return '';
     },
   };
-  return { ctx, pin, jcodeTarget, jcodeUrl, runtimeName, desktopName, files, events, downloads, faults, desktopApp };
+  return { ctx, pin, jcodeTarget, jcodeUrl, jcodeGithubUrl, runtimeName, desktopName, files, events, downloads, faults, desktopApp };
 }
 
 test('pinnedRelease builds every URL from the pin bases', () => {
@@ -320,7 +321,7 @@ test('reuses an installed Jcode that is exactly the pinned official binary', t =
   files.set(installedJcode, { hash: jcodeHash, size: jcodeSize });
   localFiles(t, files);
   const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
-  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
+  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
   assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
   assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
 });
@@ -332,7 +333,7 @@ test('copies a jcode from PATH that is the pinned binary when the installed one 
   files.set(onPath, { hash: jcodeHash, size: jcodeSize });
   localFiles(t, files);
   const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
-  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
+  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
   assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
   assert.equal(candidate.jcodeSha256, jcodeHash);
 });
@@ -344,7 +345,7 @@ test('a local Jcode that cannot be read is skipped, and the pinned Jcode is down
     files.set(onPath, { hash: jcodeHash, size: jcodeSize, [failure]: 'EPERM' });
     localFiles(t, files);
     const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [onPath] });
-    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url), [jcodeUrl]);
+    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url), [jcodeUrl]);
     assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
     t.mock.restoreAll();
   }
@@ -356,18 +357,26 @@ test('downloads the pinned Jcode when the installed copy changed or is missing',
     if (installed) files.set(installedJcode, installed);
     localFiles(t, files);
     const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
-    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url), [jcodeUrl]);
+    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url), [jcodeUrl]);
     assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
     assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
     t.mock.restoreAll();
   }
 });
 
+test('downloads Jcode from the SAIRN release site first and falls back to its GitHub release', () => {
+  const { ctx, pin, faults, events, jcodeUrl, jcodeGithubUrl } = fixture();
+  faults.responses[jcodeUrl] = { status: 22 };
+  stageRelease(ctx, releasePlan(ctx, pin));
+  assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url),
+    [jcodeUrl, jcodeGithubUrl]);
+});
+
 test('downloads the pinned Jcode once when none is available', () => {
   const { ctx, pin, events } = fixture();
   const candidate = stageRelease(ctx, releasePlan(ctx, pin));
-  assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url),
-    ['https://github.com/1jehuang/jcode/releases/download/v1.5.0/jcode-windows-aarch64.exe']);
+  assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url),
+    ['https://social.foundry-router.online/release/jcode/v1.5.0/jcode-windows-aarch64.exe']);
   assert.equal(candidate.jcodeVersion, jcodeVersionOutput);
   const legacy = fixture();
   legacy.faults.jcodeVersion = 'jcode v1.4.0-sairn.1';

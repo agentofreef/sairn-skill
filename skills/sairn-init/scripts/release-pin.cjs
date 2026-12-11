@@ -89,4 +89,4 @@ function readPin(file = join(__dirname, 'release-pin.json')) {
   return parsePin(JSON.parse(fs.readFileSync(file, 'utf8')));
 }
 
-module.exports = { parsePin, readPin, releaseBases, assetUrls, expectedAssetNames };
+module.exports = { parsePin, readPin, releaseBases, assetUrls, expectedAssetNames, cloudflareRelease };

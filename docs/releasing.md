@@ -50,6 +50,16 @@ Windows setup and updates install only the version in `skills/sairn-init/scripts
 5. Accept natively: on each Parallels VM, install the Skills from the branch with `npx.cmd skills add https://github.com/agentofreef/sairn-skill/tree/<branch>`, then run setup and `--update`. Apple Silicon hosts run ARM guests, so x64 targets need other hardware.
 6. After acceptance, merge to `main`. Merging is the release: `sairn-init update` refreshes the Skills from `main`, so anything merged there reaches every Windows client at its next update.
 
+## Jcode copy
+
+Windows setup downloads the pinned official Jcode (`skills/sairn-init/scripts/jcode-release.json`) from `https://social.foundry-router.online/release/jcode/<tag>/` first and from Jcode's GitHub release second. Change the Jcode pin rarely. Workers up to 0.2.52 accept only the Jcode hash they were built with, so change it together with a suite built against the new Jcode. To change it:
+
+1. Download the four assets (`jcode-windows-aarch64.exe`, `jcode-windows-x86_64.exe`, `jcode-macos-aarch64.tar.gz`, `jcode-macos-x86_64.tar.gz`) and `LICENSE` from the new Jcode release, and check each against the new pin.
+2. Upload each to `sairn-release/release/jcode/<tag>/<name>` with `npx wrangler@4.172.1 r2 object put <bucket path> --file <file> --remote`, then check the SHA-256 of every public URL.
+3. Update `jcode-release.json` on a candidate branch and accept it natively as above.
+
+Never replace a file under an existing `release/jcode/<tag>/`.
+
 ## Release assets
 
 Upload all four filenames below for each `{arch}` (`arm64` and `x64`):
