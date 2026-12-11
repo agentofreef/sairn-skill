@@ -32,18 +32,19 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   const path = (...parts) => win32.join(localAppData, ...parts);
   const local = file => typeof file === 'string' && file.startsWith(`${localAppData}\\`)
     ? join(scratch, ...file.slice(localAppData.length + 1).split('\\')) : file;
-  for (const method of ['mkdirSync', 'lstatSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
+  for (const method of ['mkdirSync', 'lstatSync', 'statSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
     const original = fs[method];
     t.mock.method(fs, method, (file, ...args) => original(local(file), ...(method === 'renameSync' ? [local(args[0])] : args)));
   }
   const makeDir = file => fs.mkdirSync(local(file), { recursive: true });
   const put = (file, text) => { makeDir(win32.dirname(file)); fs.writeFileSync(file, text); };
   const exists = file => fs.existsSync(local(file));
+  const remove = file => fs.rmSync(local(file));
   const digest = file => hash(local(file));
   const ctx = {
     arch: 'x64', windows: { localAppData, userSid: 'fixture-sid', sessionId: 1 },
     plan: { jcode: {
-      tag: jcodeTag, targets: { 'windows-x64': { name: 'jcode-windows-x86_64.exe', size: 160230912, sha256: officialJcodeSha256, binary_sha256: officialJcodeSha256 } },
+      tag: jcodeTag, targets: { 'windows-x64': { name: 'jcode-windows-x86_64.exe', size: Buffer.byteLength(officialJcode), sha256: officialJcodeSha256, binary_sha256: officialJcodeSha256 } },
     } },
     stage: path('update-stage'), programs: path('Programs'), runtimeDir: path('Programs', 'SAIRN'),
     desktopDir: path('SAIRN'), desktopExe: path('SAIRN', `${desktop}.exe`), stateDir: path('agent-social', 'runtime'),
@@ -298,7 +299,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     for (const file of [stateFile, agentFile, modelFile]) assert.equal(fs.readFileSync(local(file), 'utf8'), `previous:${file}`);
     assert.deepEqual(config.userPath, userPath);
   };
-  return { ctx, config, events, checks, run, put, exists, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
+  return { ctx, config, events, checks, run, put, exists, remove, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
     freshInstall, uninstall, quitDesktop, release, stageOptions, userPath };
 }
 
@@ -348,17 +349,51 @@ test('a fresh install produces a release receipt that supports no-op and cutover
   assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8')).releaseTag, `runtime-v${nextVersion}`);
 });
 
-test('a verified no-op keeps a stopped Daemon stopped and refuses a Jcode that reports another version', async testContext => {
-  const { ctx, config, events, checks, run, put } = fixture(testContext, { running: false, stockInstalled: true });
+test('a verified no-op keeps a stopped Daemon stopped', async testContext => {
+  const { config, events, checks, run } = fixture(testContext, { running: false, stockInstalled: true });
   config.selectedVersion = oldVersion;
   const result = await run();
-  assert.equal(result.UpdateCheck, 'already-current');
-  assert.equal(result.Daemon, null);
-  put(win32.join(ctx.binDir, 'jcode.exe'), 'tampered');
-  await assert.rejects(run(), /Jcode version output does not match/);
+  assert.deepEqual([result.UpdateCheck, result.NoOp, result.Daemon], ['already-current', true, null]);
   assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
   assert.deepEqual(events, []);
 });
+
+for (const change of ['changed', 'missing']) {
+  test(`the current release is repaired when its installed Jcode is ${change}`, async t => {
+    const { ctx, events, checks, run, put, remove } = fixture(t, { same: true });
+    const jcode = win32.join(ctx.binDir, 'jcode.exe');
+    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    else remove(jcode);
+    const result = await run();
+    assert.deepEqual([result.UpdateCheck, result.NoOp, result.PreviousVersion, result.Version], ['repaired', false, oldVersion, oldVersion]);
+    assert.equal(fs.readFileSync(jcode, 'utf8'), officialJcode);
+    assert.equal(result.JcodeSha256, officialJcodeSha256);
+    assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 1 });
+    assert.ok(['stop-daemon', 'nsis', 'start'].every(action => events.some(([name]) => name === action)));
+  });
+
+  test(`a newer release replaces a ${change} installed Jcode with the pinned one`, async t => {
+    const { ctx, run, put, remove } = fixture(t, { stockInstalled: true });
+    const jcode = win32.join(ctx.binDir, 'jcode.exe');
+    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    else remove(jcode);
+    const result = await run();
+    assert.deepEqual([result.UpdateCheck, result.Version], ['updated', nextVersion]);
+    assert.equal(fs.readFileSync(jcode, 'utf8'), officialJcode);
+    assert.equal(result.JcodeSha256, officialJcodeSha256);
+  });
+
+  test(`a failed update over a ${change} installed Jcode still confirms its rollback`, async t => {
+    const { ctx, config, exists, run, put, remove } = fixture(t, { stockInstalled: true, running: false });
+    const jcode = win32.join(ctx.binDir, 'jcode.exe');
+    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    else remove(jcode);
+    config.installError = () => { throw Object.assign(new Error('Desktop installer exited 2.'), { installerExited: true }); };
+    await assert.rejects(run(), /installer exited 2.*Previous suite verified; Daemon still stopped/);
+    assert.equal(ctx.recoveryDirectory, null);
+    assert.equal(exists(jcode), change === 'changed');
+  });
+}
 
 for (const [state, selectedVersion, expected] of [
   ['tag is equal', oldVersion, 'already-current'], ['tag is older', '1.1.99', 'installed-newer'],
