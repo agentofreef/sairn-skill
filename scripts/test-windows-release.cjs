@@ -68,7 +68,8 @@ function fixture(arch = 'arm64') {
       if (win32.basename(file) === 'jcode.exe') {
         assert.deepEqual(args, ['--no-update', '--no-selfdev', '--version']);
         events.push(['probe', file]);
-        return { status: 0, stdout: faults.jcodeVersion ?? jcodeVersionOutput };
+        const entry = files.get(file);
+        return { status: entry?.exit ?? 0, stdout: entry?.versionOutput ?? faults.jcodeVersion ?? jcodeVersionOutput };
       }
       assert.equal(file, win32.join(windows.systemDir, 'curl.exe'));
       assert.equal(options.cwd, windows.systemDir);
@@ -316,26 +317,31 @@ function localFiles(t, files) {
   t.mock.method(fs, 'rmSync', file => files.delete(file));
 }
 
-test('reuses an installed Jcode that is exactly the pinned official binary', t => {
-  const { ctx, pin, files, events } = fixture();
-  files.set(installedJcode, { hash: jcodeHash, size: jcodeSize });
-  localFiles(t, files);
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
-  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
-  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
-  assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
-});
-
-test('copies a jcode from PATH that is the pinned binary when the installed one is not', t => {
+test('reuses an installed Jcode of any build that runs, before the jcode on PATH', t => {
   const { ctx, pin, files, events } = fixture();
   const onPath = 'C:\\Tools\\jcode.exe';
-  files.set(installedJcode, { hash: 'c'.repeat(64), size: jcodeSize });
+  files.set(installedJcode, { hash: 'c'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.6.0 (self-updated)' });
   files.set(onPath, { hash: jcodeHash, size: jcodeSize });
   localFiles(t, files);
   const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
   assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
-  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
-  assert.equal(candidate.jcodeSha256, jcodeHash);
+  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, 'c'.repeat(64));
+  assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], ['jcode v1.6.0 (self-updated)', 'v1.6.0', 'c'.repeat(64)]);
+});
+
+test('copies the jcode on PATH when the installed one is missing or does not run', t => {
+  for (const installed of [null, { hash: 'd'.repeat(64), size: jcodeSize, exit: 1 }]) {
+    const { ctx, pin, files, events } = fixture();
+    const onPath = 'C:\\Tools\\jcode.exe';
+    if (installed) files.set(installedJcode, installed);
+    files.set(onPath, { hash: 'e'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.7.0' });
+    localFiles(t, files);
+    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
+    assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
+    assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, 'e'.repeat(64));
+    assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag], ['jcode v1.7.0', 'v1.7.0']);
+    t.mock.restoreAll();
+  }
 });
 
 test('a local Jcode that cannot be read is skipped, and the pinned Jcode is downloaded', t => {
@@ -351,8 +357,9 @@ test('a local Jcode that cannot be read is skipped, and the pinned Jcode is down
   }
 });
 
-test('downloads the pinned Jcode when the installed copy changed or is missing', t => {
-  for (const installed of [{ hash: 'c'.repeat(64), size: jcodeSize }, { hash: 'c'.repeat(64), size: jcodeSize + 1 }, null]) {
+test('downloads the pinned Jcode when no local one runs', t => {
+  for (const installed of [null, { hash: 'c'.repeat(64), size: 256 * 1024 * 1024 + 1 }, { hash: 'c'.repeat(64), size: jcodeSize, exit: 1 },
+    { hash: 'c'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.4.0-sairn.1' }]) {
     const { ctx, pin, files, events, jcodeUrl } = fixture();
     if (installed) files.set(installedJcode, installed);
     localFiles(t, files);
@@ -380,7 +387,7 @@ test('downloads the pinned Jcode once when none is available', () => {
   assert.equal(candidate.jcodeVersion, jcodeVersionOutput);
   const legacy = fixture();
   legacy.faults.jcodeVersion = 'jcode v1.4.0-sairn.1';
-  assert.throws(() => stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report the pinned official v1\.5\.0/);
+  assert.throws(() => stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report a stable version/);
 });
 
 test('rejects downloads that do not match the pinned size and SHA-256', () => {

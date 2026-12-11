@@ -8,6 +8,7 @@ const repository = 'agentofreef/sairn-skill';
 const releasePage = `https://github.com/${repository}/releases`;
 const jcodeRepository = '1jehuang/jcode';
 const jcodeNames = { arm64: 'jcode-windows-aarch64.exe', x64: 'jcode-windows-x86_64.exe' };
+const maxJcodeSize = 256 * 1024 * 1024;
 const stableVersion = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const sha256 = /^[a-f0-9]{64}$/i;
 const releasePlans = new WeakSet();
@@ -158,7 +159,7 @@ function upstreamJcodePin(arch, manifest) {
   const downloadHash = digest(target.sha256, 'Jcode download SHA-256');
   const binarySha256 = digest(target.binary_sha256, 'Jcode executable SHA-256');
   if (downloadHash !== binarySha256) throw new Error('The Windows Jcode download and executable digests must match.');
-  if (!Number.isSafeInteger(target.size) || target.size <= 0 || target.size > 256 * 1024 * 1024) {
+  if (!Number.isSafeInteger(target.size) || target.size <= 0 || target.size > maxJcodeSize) {
     throw new Error(`No pinned official Jcode executable size for Windows ${arch}.`);
   }
   // The SAIRN release site keeps a copy of each pinned official Jcode; Jcode's own release is the fallback.
@@ -242,26 +243,28 @@ function download(ctx, asset, destination) {
   throw new Error(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
 }
 
-// A local jcode.exe is copied only if it is exactly the pinned official binary, the one the
-// Worker accepts. Any other file, or one that cannot be read or copied, is not usable and is
-// skipped (a jcode on PATH is a user file); a partial copy is removed.
-function reuseJcode(ctx, asset, file, staged) {
+// The Worker runs any Jcode build, so a local jcode.exe that runs and reports a stable version is
+// copied instead of downloading the pinned one ("Jcode is installed, use it"). A file that cannot
+// be read, copied or run is skipped (a jcode on PATH is a user file); a partial copy is removed.
+function reuseJcode(ctx, file, staged) {
   try {
-    if (fs.statSync(file).size !== asset.size) return false;
+    if (fs.statSync(file).size > maxJcodeSize) return null;
     fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
-    if (ctx.hash(staged) === asset.binarySha256) return true;
+    return jcodeVersionOutput(ctx, staged);
   } catch {}
   try { fs.rmSync(staged, { force: true, maxRetries: 3 }); } catch {}
-  return false;
+  return null;
 }
 
-function jcodeVersionOutput(ctx, file, tag) {
+// `jcode vX.Y.Z[ detail]` from any official Jcode build; the tag is read from the output.
+function jcodeVersionOutput(ctx, file) {
   const { status, stdout } = ctx.run(file, ['--no-update', '--no-selfdev', '--version'], { allowFailure: true });
-  if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw new Error(`Jcode did not report the pinned official ${tag}.`);
-  return stdout;
+  const tag = typeof stdout === 'string' ? /^jcode (v\S+)/.exec(stdout)?.[1] : undefined;
+  if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw new Error('Jcode did not report a stable version.');
+  return { jcodeVersion: stdout, jcodeTag: tag };
 }
 
-// `jcode` lists local jcode.exe files to copy instead of downloading the pinned Jcode again.
+// `jcode` lists local jcode.exe files to copy instead of downloading the pinned Jcode.
 function stageRelease(ctx, plan, { jcode = [] } = {}) {
   if (!releasePlans.has(plan) || plan.arch !== ctx.arch) throw new Error('Expected the validated release plan for this Windows architecture.');
   const root = win32.join(ctx.stage, 'release');
@@ -277,8 +280,10 @@ function stageRelease(ctx, plan, { jcode = [] } = {}) {
   download(ctx, desktop, desktopInstaller);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
   if (zipError) throw new Error(zipError);
-  if (!jcode.some(file => reuseJcode(ctx, plan.jcode, file, stagedJcode))) download(ctx, plan.jcode, stagedJcode);
-  const staged = { jcodeVersion: jcodeVersionOutput(ctx, stagedJcode, plan.jcode.tag), jcodeTag: plan.jcode.tag, jcodeSha256: plan.jcode.binarySha256 };
+  let reused = null;
+  for (const file of jcode) if ((reused = reuseJcode(ctx, file, stagedJcode))) break;
+  if (!reused) download(ctx, plan.jcode, stagedJcode);
+  const staged = { ...(reused ?? jcodeVersionOutput(ctx, stagedJcode)), jcodeSha256: ctx.hash(stagedJcode) };
   const { desktopPins, tag: releaseTag, version } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, desktopInstaller, version, releaseTag });
   return { version, releaseTag, bin, ...staged, desktopInstaller, desktopPins };
@@ -349,4 +354,4 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
 }
 
 module.exports = { releasePlan, pinnedRelease, curl, proxyVariables, pick, stageRelease, verifyInstalledDesktop, installDesktop,
-  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion };
+  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, jcodeVersionOutput };

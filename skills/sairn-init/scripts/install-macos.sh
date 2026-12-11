@@ -19,7 +19,9 @@ macOS 14+, native Apple Silicon or Intel, as the GUI user (not sudo).
 --add-to-path also approves adding ~/.local/bin to the login shell's profile.
 Packages download from https://social.foundry-router.online/release/<version>/,
 then from GitHub's release download, and must match the pinned size and SHA-256.
-Jcode (jcode-release.json) comes from that site's copy, then Jcode's GitHub release.
+Jcode: any Jcode that runs is used as it is. Only when there is none is the pinned
+official build (jcode-release.json) installed in ~/.local/bin, from that site's copy,
+then Jcode's GitHub release.
 Runtime state: ~/Library/Application Support/agent-social/runtime
 Desktop: ~/Applications/SAIRN.app. CLI/Jcode: ~/.local/bin.
 HELP
@@ -89,7 +91,7 @@ SKILLS_CLI = 'skills@1.10.1'
 REFRESHED, REFRESH_DETAIL = 'SAIRN_SKILL_REFRESHED', 'SAIRN_SKILL_REFRESH_DETAIL'
 PROXY_VARIABLES = ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY')
 RUNTIME, WORKER = 'agent-social-runtime', 'agent-social-worker'
-BINARIES = ('sairn', RUNTIME, WORKER, 'jcode')
+BINARIES = ('sairn', RUNTIME, WORKER)
 HELPER = 'activate-rust-runtime-macos.sh'
 APP, BUNDLE_ID = 'SAIRN.app', 'com.agentofreef.sairn'
 ARCHES = {'arm64': 'arm64', 'x86_64': 'x64'}
@@ -101,6 +103,7 @@ LOCK = ('127.0.0.1', 28041)
 LABEL = 'com.agentofreef.agent-social-runtime'
 VERSION = r'(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}'
 DIGEST = '[0-9a-f]{64}'
+JCODE_VERSION_OUTPUT = rf'jcode v{VERSION}(?: [ -~]+)?'
 SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
                 http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile,
                 plistlib.InvalidFileException, subprocess.TimeoutExpired)
@@ -228,52 +231,24 @@ def read_jcode_pin(path, machine):
     return dict(tag=tag, name=name, size=pin['size'], sha256=pin['sha256'], binary_sha256=pin['binary_sha256'], urls=urls)
 
 
-def official_jcode_identity(pin):
-    return {'tag': pin['tag'], 'sha256': pin['binary_sha256']}
+def check_runtime_manifest(manifest, version, arch):
+    # The Worker runs any Jcode build, so the package's Jcode fields are informational only.
+    require(isinstance(manifest, dict) and manifest.get('version') == version and manifest.get('arch') == arch,
+            'Runtime manifest does not match the pin')
 
 
-def validate_jcode_identity(pin, checksum=None):
-    require(isinstance(pin, dict) and set(pin) == {'tag', 'sha256'}
-            and matches(rf'v{VERSION}', pin['tag']) and matches(DIGEST, pin['sha256'])
-            and (checksum is None or pin['sha256'] == checksum), 'invalid upstream Jcode identity')
-    return pin
-
-
-def runtime_jcode_identity(runtime):
-    manifest = json.loads((runtime / 'release.json').read_text())
-    return validate_jcode_identity({'tag': manifest.get('jcode_tag'), 'sha256': manifest.get('jcode_sha256')})
-
-
-def check_runtime_manifest(manifest, version, arch, official):
-    expected = dict(version=version, arch=arch, jcode_tag=official['tag'], jcode_sha256=official['sha256'])
-    require(manifest == expected, 'Runtime manifest does not match the pins')
-
-
-def file_digest(path):
-    """The SHA-256 of a safe, owned regular file, or None when it is missing or unusable."""
-    try:
-        return digest(path) if entry(path, stat.S_ISREG, optional=True) is not None else None
-    except (OSError, ValueError):
-        return None
-
-
-def stage_official_jcode(pin, stage, machine, installed=None):
-    binary = stage / 'upstream-jcode'
-    if installed is not None and file_digest(installed) == pin['binary_sha256']:
-        # Jcode is a dependency: an installed copy that is still the pinned official binary is reused.
-        copy_new(installed, binary)
-        print(f'Reusing the installed official Jcode {pin["tag"]}.', flush=True)
-    else:
-        archive = stage / pin['name']
-        fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'Jcode {pin["tag"]}')
-        with tarfile.open(archive, 'r:gz') as package:
-            members = iter(package)
-            item = next(members, None)
-            require(item is not None and item.name == pin['name'].removesuffix('.tar.gz') and item.type == tarfile.REGTYPE
-                    and item.offset == 0 and not item.issparse() and not item.pax_headers and next(members, None) is None,
-                    'unexpected or linked entry in the upstream Jcode archive')
-            with package.extractfile(item) as source, binary.open('xb') as destination:
-                shutil.copyfileobj(source, destination)
+def download_official_jcode(pin, stage, machine):
+    """The pinned official Jcode: installed only when there is no Jcode at all."""
+    archive, binary = stage / pin['name'], stage / 'upstream-jcode'
+    fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'Jcode {pin["tag"]}')
+    with tarfile.open(archive, 'r:gz') as package:
+        members = iter(package)
+        item = next(members, None)
+        require(item is not None and item.name == pin['name'].removesuffix('.tar.gz') and item.type == tarfile.REGTYPE
+                and item.offset == 0 and not item.issparse() and not item.pax_headers and next(members, None) is None,
+                'unexpected or linked entry in the upstream Jcode archive')
+        with package.extractfile(item) as source, binary.open('xb') as destination:
+            shutil.copyfileobj(source, destination)
     check_digest(binary, pin['binary_sha256'])
     binary.chmod(0o700)
     native(binary, machine)
@@ -281,14 +256,8 @@ def stage_official_jcode(pin, stage, machine, installed=None):
     return binary
 
 
-def copy_official_jcode(binary, runtime, official):
-    copy_new(binary, runtime / 'jcode')
-    check_digest(runtime / 'jcode', official['sha256'])
-
-
-def unpack_runtime(archive, directory, version, arch, official):
-    binaries = BINARIES[:-1]
-    payload = set(binaries) | {HELPER, 'JCODE-LICENSE.txt', 'release.json', 'SHA256SUMS.txt'}
+def unpack_runtime(archive, directory, version, arch):
+    payload = set(BINARIES) | {HELPER, 'JCODE-LICENSE.txt', 'release.json', 'SHA256SUMS.txt'}
     directory.mkdir()
     with tarfile.open(archive, 'r:gz') as package:
         seen = set()
@@ -301,10 +270,10 @@ def unpack_runtime(archive, directory, version, arch, official):
             seen.add(name)
             with package.extractfile(entry) as source, (directory / name).open('xb') as dest:
                 shutil.copyfileobj(source, dest)
-            if name in binaries:
+            if name in BINARIES:
                 (directory / name).chmod(0o700)
     require(seen == payload, 'incomplete Runtime archive')
-    check_runtime_manifest(json.loads((directory / 'release.json').read_text()), version, arch, official)
+    check_runtime_manifest(json.loads((directory / 'release.json').read_text()), version, arch)
     verified = set()
     for line in (directory / 'SHA256SUMS.txt').read_text().splitlines():
         checksum = re.fullmatch(rf'({DIGEST}) [ *]([A-Za-z0-9._-]+)', line)
@@ -341,20 +310,16 @@ def unpack_desktop(archive, directory):
     require(list(directory.iterdir()) == [directory / APP], 'unexpected Desktop payload')
 
 
-def stage_release(release, stage, machine, desktop_only, *, jcode, installed_jcode=None):
+def stage_release(release, stage, machine, desktop_only):
     kinds = ('desktop',) if desktop_only else ('runtime', 'desktop')
-    official = None if desktop_only else official_jcode_identity(jcode)
     for kind in kinds:
         pin = release[kind]
         archive = stage / pin['name']
         fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'SAIRN {release["version"]} {kind}')
         if kind == 'runtime':
-            unpack_runtime(archive, stage / 'runtime', release['version'], ARCHES[machine], official)
+            unpack_runtime(archive, stage / 'runtime', release['version'], ARCHES[machine])
         else:
             unpack_desktop(archive, stage / 'desktop')
-    if official is not None:
-        binary = stage_official_jcode(jcode, stage, machine, installed_jcode)
-        copy_official_jcode(binary, stage / 'runtime', official)
     return release['version'], release['team_id'], stage / 'runtime', stage / 'desktop' / APP
 
 
@@ -438,23 +403,13 @@ def verify_cli(cli, version, env, *, update=False):
     require(json.loads(read(cli, '--version', '--json', env=env)) == {'version': version}, 'CLI release mismatch')
 
 
-def verify_official_jcode(jcode, env, official):
-    check_digest(jcode, official['sha256'])
-    reported = update_output(jcode, '--no-update', '--no-selfdev', '--version', env=env)
-    require(matches(rf'jcode {re.escape(official["tag"])}(?: [^\r\n]+)?', reported),
-            'upstream Jcode did not report the pinned release version')
-    return reported
-
-
 def verify_runtime(runtime, machine, version, team, env, fresh_runtime):
     entry(runtime, stat.S_ISDIR)
     entry(runtime / HELPER, stat.S_ISREG)
-    official = runtime_jcode_identity(runtime)
     for name in BINARIES:
         native(runtime / name, machine)
-        signature(runtime / name, None if name == 'jcode' else team)
+        signature(runtime / name, team)
     verify_cli(runtime / 'sairn', version, env, update=True)
-    verify_official_jcode(runtime / 'jcode', env, official)
     for name in (RUNTIME, WORKER):
         require(update_output(runtime / name, '--version', env=env) == f'{name} {version}', f'{name} version mismatch')
     if fresh_runtime:
@@ -553,21 +508,17 @@ def login_shell(home, shell):
 
 
 def ensure_cli(home, shell, runtime, args, env, version):
-    official = runtime_jcode_identity(runtime)
     bindir = home / '.local/bin'
+    destination = bindir / 'sairn'
     home_path(home, bindir, optional=True)
-    login_path, resolved = login_shell(home, shell)
-    absent = []
-    for name, command in zip(('sairn', 'jcode'), resolved):
-        destination = bindir / name
-        for candidate in (command, shutil.which(name), shutil.which('agent-social') if name == 'sairn' else None):
-            if candidate:
-                require(Path(candidate) == destination, f'{name} resolves outside ~/.local/bin; review the existing install separately')
-        if home_path(home, destination, stat.S_ISREG, optional=True):
-            identical(destination, runtime / name)
-        else:
-            absent.append(name)
-    require(not args.verify or not absent, 'CLI or Jcode is not installed')
+    login_path, (command, _) = login_shell(home, shell)
+    for candidate in (command, shutil.which('sairn'), shutil.which('agent-social')):
+        if candidate:
+            require(Path(candidate) == destination, 'sairn resolves outside ~/.local/bin; review the existing install separately')
+    absent = home_path(home, destination, stat.S_ISREG, optional=True) is None
+    if not absent:
+        identical(destination, runtime / 'sairn')
+    require(not args.verify or not absent, 'CLI is not installed')
     if str(bindir) not in login_path:
         require(args.add_to_path and shell in ('/bin/bash', '/bin/zsh'), 'normal login shell needs ~/.local/bin on PATH (approve --add-to-path for Bash or zsh)')
         names = ('.zprofile',) if shell == '/bin/zsh' else ('.bash_profile', '.bash_login', '.profile')
@@ -576,19 +527,56 @@ def ensure_cli(home, shell, runtime, args, env, version):
             stream.write('\nexport PATH="$HOME/.local/bin:$PATH"\n')
     if absent:
         bindir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name in absent:
-            if name == 'jcode':
-                copy_official_jcode(runtime / name, bindir, official)
-            else:
-                copy_new(runtime / name, bindir / name)
-            print(f'Installed {bindir / name}', flush=True)
-    _, resolved = login_shell(home, shell)
-    require(resolved == (str(bindir / 'sairn'), str(bindir / 'jcode')), 'CLI/Jcode did not resolve in a fresh login shell')
-    for name in ('sairn', 'jcode'):
-        identical(bindir / name, runtime / name)
-    verify_cli(bindir / 'sairn', version, env)
-    verify_official_jcode(bindir / 'jcode', env, official)
-    return bindir / 'sairn'
+        copy_new(runtime / 'sairn', destination)
+        print(f'Installed {destination}', flush=True)
+    _, (command, _) = login_shell(home, shell)
+    require(command == str(destination), 'CLI did not resolve in a fresh login shell')
+    identical(destination, runtime / 'sairn')
+    verify_cli(destination, version, env)
+    return destination
+
+
+def jcode_version(jcode, env):
+    """`jcode vX.Y.Z ...` from any Jcode build, or None when it does not run. macOS blocks are reported."""
+    try:
+        reported = update_output(jcode, '--no-update', '--no-selfdev', '--version', env=env)
+    except UpdateBlocked:
+        raise
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return reported if matches(JCODE_VERSION_OUTPUT, reported) else None
+
+
+def find_jcode(home, shell):
+    """The jcode a new login shell finds, else the installer's PATH, else ~/.local/bin/jcode."""
+    _, (_, command) = login_shell(home, shell)
+    for candidate in (command, shutil.which('jcode'), str(home / '.local/bin/jcode')):
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    return None
+
+
+def ensure_jcode(home, shell, pin, stage, machine, env, *, install=True):
+    """Jcode is a dependency: any Jcode that runs is used as it is. Only when there is none is the
+    pinned official build installed in ~/.local/bin. Returns the path and its version output."""
+    found = find_jcode(home, shell)
+    reported = found and jcode_version(found, env)
+    if reported:
+        print(f'Using the installed Jcode at {found}: {reported}.', flush=True)
+        return found, reported
+    destination = home / '.local/bin/jcode'
+    require(found in (None, destination), f'the jcode on PATH ({found}) did not run or report a released Jcode version; fix or remove it, then retry')
+    require(install, 'Jcode is not installed')
+    binary = download_official_jcode(pin, stage, machine)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home_path(home, destination.parent)
+    if found is not None:
+        destination.unlink()  # our own copy, and it does not run
+    copy_new(binary, destination)
+    reported = jcode_version(destination, env)
+    require(reported, 'the official Jcode did not report its version')
+    print(f'Installed {destination}: {reported}.', flush=True)
+    return destination, reported
 
 
 def install_runtime(args, home, shell, state, stage, version, env, before):
@@ -691,8 +679,8 @@ def install_desktop(args, home, state, staged_app, machine, version, team, ident
 
 
 def update_paths(home, program):
-    return {**{name: home / '.local/bin' / name for name in ('sairn', 'jcode')}, RUNTIME: program,
-            WORKER: program.with_name(WORKER), APP: home / 'Applications' / APP}
+    return {'sairn': home / '.local/bin/sairn', RUNTIME: program, WORKER: program.with_name(WORKER),
+            APP: home / 'Applications' / APP}
 
 
 def stopped_baseline(home, state):
@@ -728,12 +716,10 @@ def confirm_snapshot(state, baseline):
 
 def fingerprints(paths, machine, version, team=None):
     values = {APP: verify_app(paths[APP], machine, version, team, update=True)}
-    for name in BINARIES[:-1]:
+    for name in BINARIES:
         native(paths[name], machine)
         signature(paths[name], team)
         values[name] = digest(paths[name])
-    # Jcode is a dependency: a missing or changed copy is replaced by the next update, not refused.
-    values['jcode'] = file_digest(paths['jcode'])
     return values
 
 
@@ -748,8 +734,9 @@ def provenance(home, state, paths, installed, machine, version, publisher):
         require(entry(receipt, stat.S_ISREG, private=True).st_size <= 16384, 'unsafe update receipt')
         saved = json.loads(receipt.read_text())
         origin, files = saved['origin'], saved.get('files')
+        # Receipts before 0.2.57 also recorded Jcode; Jcode is no longer part of the suite.
         require(saved.get('format') == 1 and saved.get('arch') == ARCHES[machine] and saved.get('version') == version
-                and isinstance(files, dict) and dict(files, jcode=None) == dict(installed, jcode=None)
+                and isinstance(files, dict) and {name: value for name, value in files.items() if name != 'jcode'} == installed
                 and origin.get('kind') in ('release', 'source')
                 and matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', origin.get('tag'))
                 and (origin['kind'] != 'source' or matches('[0-9a-f]{40}', origin.get('commit'))),
@@ -760,12 +747,10 @@ def provenance(home, state, paths, installed, machine, version, publisher):
     return dict(kind='release', tag=None)
 
 
-def check_update_tools(paths, state, snapshot, env, *, official=None):
+def check_update_tools(paths, state, snapshot, env):
     _, identity = snapshot
     version = identity['version']
     verify_cli(paths['sairn'], version, env, update=True)
-    jcode = (verify_official_jcode(paths['jcode'], env, official) if official is not None
-             else 'Jcode missing or not the pinned official build')
     for name in (RUNTIME, WORKER):
         require(update_output(paths[name], '--version', env=env) == f'{name} {version}', f'{name} version mismatch')
     if identity['pid']:
@@ -773,7 +758,6 @@ def check_update_tools(paths, state, snapshot, env, *, official=None):
         require(info.get('managed_enrollment') is True and all(info.get(key) == value for key, value in identity.items()),
                 'CLI and private IPC did not confirm the same managed Runtime')
     confirm_snapshot(state, snapshot)
-    return jcode
 
 
 def verify_update_job(helper, state, identity, env):
@@ -783,15 +767,11 @@ def verify_update_job(helper, state, identity, env):
             'activation helper did not confirm the same managed launchd job')
 
 
-def confirm_update_path(home, shell, paths, *, jcode=True):
-    # jcode=False: our Jcode may be missing because it is about to be replaced, but no other jcode may come first.
-    _, resolved = login_shell(home, shell)
-    for name, command in zip(('sairn', 'jcode'), resolved):
-        for candidate in (command, shutil.which(name), shutil.which('agent-social') if name == 'sairn' else None):
-            require(not candidate or Path(candidate) == paths[name], f'{name} resolves to a different installation')
-    names = ('sairn', 'jcode') if jcode else ('sairn',)
-    require(resolved[:len(names)] == tuple(str(paths[name]) for name in names),
-            'CLI and Jcode did not resolve to ~/.local/bin in the login shell')
+def confirm_update_path(home, shell, paths):
+    _, (command, _) = login_shell(home, shell)
+    for candidate in (command, shutil.which('sairn'), shutil.which('agent-social')):
+        require(not candidate or Path(candidate) == paths['sairn'], 'sairn resolves to a different installation')
+    require(command == str(paths['sairn']), 'CLI did not resolve to ~/.local/bin in the login shell')
 
 
 def file_identity(path):
@@ -927,10 +907,6 @@ def transfer_update(helper, runtime, state, version, env, previous, stopped, smo
         raise UpdateBlocked(f'Runtime handoff or recovery unconfirmed: {error}') from error
 
 
-def staged_origin(origin, runtime, hashes):
-    return dict(origin, jcode=validate_jcode_identity(runtime_jcode_identity(runtime), hashes['jcode']))
-
-
 def prepare_update(candidate, stage, machine):
     version, team, runtime, app = candidate
     env = dict(SYSTEM, HOME=str(stage))
@@ -957,23 +933,20 @@ def report_update(action, identity, jcode, origin, *, stopped_after_smoke=False)
     print(f'{action} SAIRN {identity["version"]}; {jcode}; {origin_text(origin)} ({runtime}).', flush=True)
 
 
-def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin, old_jcode):
+def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin, jcode):
     candidate, hashes = suite
     version, team, runtime, app = candidate
-    origin = staged_origin(origin, runtime, hashes)
-    official = origin['jcode']
     helper = runtime / HELPER
     previous = baseline[1]
     verify_update_job(helper, state, previous, env)
     confirm_snapshot(state, baseline)
     receipt = stage / 'install-receipt.json'
     write_update_receipt(receipt, machine, version, origin, hashes)
-    changes = [UpdateFile(paths[APP], app), *(UpdateFile(paths[name], runtime / name) for name in ('sairn', 'jcode')),
-               UpdateFile(state / UPDATE_RECEIPT, receipt)]
+    changes = [UpdateFile(paths[APP], app), UpdateFile(paths['sairn'], runtime / 'sairn'), UpdateFile(state / UPDATE_RECEIPT, receipt)]
     print('Installer backup paths: ' + ', '.join(str(change.backup) for change in changes), flush=True)
     app = paths[APP]
     old_desktop = 0
-    current_jcode = None
+    smoked = False
 
     def stopped():
         nonlocal old_desktop
@@ -986,7 +959,7 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
             change.apply()
 
     def smoke(identity):
-        nonlocal current_jcode
+        nonlocal smoked
         current = (state / 'runtime-releases' / version / RUNTIME, identity)
         new_paths = update_paths(home, current[0])
         for path in new_paths.values():
@@ -994,7 +967,8 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
         require(daemon_snapshot(state) == current, 'candidate IPC or machine-lock ownership changed')
         require(fingerprints(new_paths, machine, version, team) == hashes, 'installed candidate differs from staging')
         try:
-            current_jcode = check_update_tools(new_paths, state, current, env, official=official)
+            check_update_tools(new_paths, state, current, env)
+            smoked = True
         except (UpdateBlocked, PermissionError):
             raise
         except SETUP_ERRORS as error:
@@ -1024,7 +998,7 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
             restored = (baseline[0], result['info'])
             require(restored[1]['version'] == previous['version'], 'unexpected restored Runtime version')
             verify_update_job(helper, state, restored[1], env)
-            jcode = check_update_tools(paths, state, restored, env, official=old_jcode)
+            check_update_tools(paths, state, restored, env)
             if old_desktop and not desktop_pid(app):
                 smoke_desktop(app)
             confirm_snapshot(state, restored)
@@ -1034,12 +1008,12 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
         if isinstance(error, CandidateRejected) or (error is None and result['rejected']):
             raise CandidateRejected(str(error or result['reason']))
         raise UpdateBlocked(f'update blocked; previous install restored: {error or result["reason"]}')
-    require(error is None and current_jcode and result['info']['version'] == version, 'candidate success could not be confirmed')
+    require(error is None and smoked and result['info']['version'] == version, 'candidate success could not be confirmed')
     if result['stopped']:
         stopped = dict(version=version, pid=None, protocol=None, instance=None)
         verify_update_job(helper, state, stopped, env)
         confirm_snapshot(state, (state / 'runtime-releases' / version / RUNTIME, stopped))
-    report_update('Current: updated and verified', result['info'], current_jcode, origin, stopped_after_smoke=result['stopped'])
+    report_update('Current: updated and verified', result['info'], jcode, origin, stopped_after_smoke=result['stopped'])
 
 
 def print_update_check(result, freshness):
@@ -1047,28 +1021,7 @@ def print_update_check(result, freshness):
     print(f'SkillRefresh: {freshness}', flush=True)
 
 
-def repair_jcode(jcode, stage, machine, home, state, shell, env, paths, installed, origin, version):
-    """Install the pinned official Jcode again when the current suite's copy is missing or changed."""
-    official = official_jcode_identity(jcode)
-    binary = stage_official_jcode(jcode, stage, machine)
-    receipt = stage / 'install-receipt.json'
-    origin = dict(origin, tag=origin.get('tag') or f'runtime-v{version}', jcode=official)
-    write_update_receipt(receipt, machine, version, origin, dict(installed, jcode=official['sha256']))
-    changes = [UpdateFile(paths['jcode'], binary), UpdateFile(state / UPDATE_RECEIPT, receipt)]
-    print('Installer backup paths: ' + ', '.join(str(change.backup) for change in changes), flush=True)
-    try:
-        for change in changes:
-            change.apply()
-        reported = verify_official_jcode(paths['jcode'], env, official)
-        confirm_update_path(home, shell, paths)
-    except SETUP_ERRORS:
-        for change in reversed(changes):
-            change.restore()
-        raise
-    print(f'Repaired {paths["jcode"]}: {reported}.', flush=True)
-
-
-def suite_update(release, jcode, freshness, stage, machine, home, state, shell, baseline):
+def suite_update(release, jcode_pin, freshness, stage, machine, home, state, shell, baseline):
     baseline = baseline or stopped_baseline(home, state)
     program, previous = baseline
     version = previous['version']
@@ -1076,21 +1029,22 @@ def suite_update(release, jcode, freshness, stage, machine, home, state, shell, 
             'Runtime is not in an owned versioned installation; refusing update')
     paths = update_paths(home, program)
     for name, path in paths.items():
-        if name != 'jcode':
-            home_path(home, path, stat.S_ISDIR if name == APP else stat.S_ISREG)
+        home_path(home, path, stat.S_ISDIR if name == APP else stat.S_ISREG)
     installed = fingerprints(paths, machine, version)
     old_origin = provenance(home, state, paths, installed, machine, version, release['team_id'])
     env = dict(SYSTEM, HOME=str(home))
-    pinned = official_jcode_identity(jcode)
-    current_jcode = pinned if installed['jcode'] == pinned['sha256'] else None
-    jcode_text = check_update_tools(paths, state, baseline, env, official=current_jcode)
-    confirm_update_path(home, shell, paths, jcode=current_jcode is not None)
+    check_update_tools(paths, state, baseline, env)
+    confirm_update_path(home, shell, paths)
+    # Jcode is a dependency: any Jcode that runs is kept; only a missing or broken one is installed.
+    found = find_jcode(home, shell)
+    reported = found and jcode_version(found, env)
+    jcode = f'{reported} at {found}' if reported else 'no working Jcode'
     selected = release['version']
     pinned_key, installed_key = (tuple(map(int, value.split('.'))) for value in (selected, version))
     order = (pinned_key > installed_key) - (pinned_key < installed_key)
-    if order < 0 or (order == 0 and current_jcode):
+    if order < 0 or (order == 0 and reported):
         check = 'verified' if previous['pid'] else 'files verified'
-        report_update(f'Current (no cutover): {check}', previous, jcode_text, old_origin)
+        report_update(f'Current (no cutover): {check}', previous, jcode, old_origin)
         if order < 0:
             print(f'The installed SAIRN {version} is newer than this Skill’s pinned {selected}; no downgrade.', flush=True)
             print_update_check('installed-newer', freshness)
@@ -1102,18 +1056,19 @@ def suite_update(release, jcode, freshness, stage, machine, home, state, shell, 
                   ' nothing changed.', flush=True)
             print_update_check('current-unconfirmed', freshness)
         return
-    report_update('Previous: verified', previous, jcode_text, old_origin)
+    report_update('Previous: verified', previous, jcode, old_origin)
     work = stage / 'release'
     work.mkdir()
-    if order == 0:
-        # Same release: only its Jcode is missing or changed, so only Jcode is installed again.
-        repair_jcode(jcode, work, machine, home, state, shell, env, paths, installed, old_origin, version)
-        print_update_check('repaired', freshness)
-        return
-    staged = stage_release(release, work, machine, False, jcode=jcode, installed_jcode=paths['jcode'] if current_jcode else None)
-    suite = prepare_update(staged, work, machine)
+    if not reported:
+        found, reported = ensure_jcode(home, shell, jcode_pin, work, machine, env)
+        jcode = f'{reported} at {found}'
+        if order == 0:
+            # Same release: only its Jcode was missing or broken.
+            print_update_check('repaired', freshness)
+            return
+    suite = prepare_update(stage_release(release, work, machine, False), work, machine)
     apply_update(suite, dict(kind='release', tag=release['tag']), work, machine, home, state, shell, env,
-                 paths, baseline, installed, old_origin, current_jcode)
+                 paths, baseline, installed, old_origin, jcode)
     print_update_check('updated', freshness)
     print(f'Release notes: https://github.com/{REPO}/releases/tag/{release["tag"]}', flush=True)
 
@@ -1229,12 +1184,12 @@ def main():
     app = home / 'Applications' / APP
     with tempfile.TemporaryDirectory(prefix='sairn-init-', dir='/private/tmp') as directory:
         stage = Path(directory)
-        candidate = stage_release(release, stage, machine, args.desktop_only, jcode=jcode,
-                                  installed_jcode=home / '.local/bin/jcode')
+        candidate = stage_release(release, stage, machine, args.desktop_only)
         version, team, runtime, staged_app, identity = ready_suite(candidate, stage, machine, args.desktop_only,
                                                                    args.yes and before is None)
         env = dict(SYSTEM, HOME=str(home))
         if not args.desktop_only:
+            ensure_jcode(home, account.pw_shell, jcode, stage, machine, env, install=args.yes)
             if home_path(home, app, optional=True):
                 require(verify_app(app, machine, version, team) == identity, 'existing Desktop differs; no replacement')
             else:
@@ -1246,8 +1201,7 @@ def main():
             if not home_path(home, receipt, stat.S_ISREG, optional=True):
                 draft = stage / UPDATE_RECEIPT
                 files = {APP: identity, **{name: digest(runtime / name) for name in BINARIES}}
-                origin = staged_origin(dict(kind='release', tag=release['tag']), runtime, files)
-                write_update_receipt(draft, machine, version, origin, files)
+                write_update_receipt(draft, machine, version, dict(kind='release', tag=release['tag']), files)
                 copy_new(draft, receipt)
 
 

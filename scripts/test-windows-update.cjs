@@ -8,6 +8,7 @@ const { join, win32 } = require('node:path');
 const { test } = require('node:test');
 const { hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
 const { acquireLock, install, releaseLock, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { jcodeVersionOutput } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const oldVersion = '1.2.3';
 const nextVersion = '1.2.4';
@@ -205,6 +206,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
 
   const stageOptions = [];
   const release = {
+    jcodeVersionOutput,
     pinnedRelease() {
       checks.lookups++;
       if (config.latestError) throw config.latestError;
@@ -228,10 +230,20 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       assert.equal(plan.version, suiteVersion);
       const family = suiteVersion === oldVersion ? 'old' : 'signed';
       writeBin(bin, suiteVersion, nextJcodeVersion, family);
+      // Like the real staging: the first offered local Jcode that runs is copied, else the pinned one is used.
+      const probe = file => { try { return exists(file) ? jcodeVersionOutput(ctx, file) : null; } catch { return null; } };
+      let staged = { jcodeVersion: nextJcodeVersion, jcodeTag };
+      for (const file of options?.jcode ?? []) {
+        const found = probe(file);
+        if (!found) continue;
+        put(win32.join(bin, 'jcode.exe'), fs.readFileSync(file, 'utf8'));
+        staged = found;
+        break;
+      }
       writeDesktop(stagedDesktop, suiteVersion, family);
       const pins = desktopPins(stagedDesktop);
-      return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin,
-        jcodeTag, jcodeVersion: nextJcodeVersion, jcodeSha256: officialJcodeSha256, desktopPins: pins };
+      return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin, ...staged,
+        jcodeSha256: digest(win32.join(bin, 'jcode.exe')), desktopPins: pins };
     },
     verifyInstalledDesktop(_, pins, suiteVersion) {
       if (!exists(ctx.desktopDir) && !config.registry.uninstall) return false;
@@ -359,11 +371,33 @@ test('a verified no-op keeps a stopped Daemon stopped', async testContext => {
   assert.deepEqual(events, []);
 });
 
-for (const change of ['changed', 'missing']) {
+const otherJcode = 'jcode v1.6.0 (self-updated)|other';
+
+test('the current release keeps an installed Jcode of another build that runs', async t => {
+  const { ctx, events, checks, run, put } = fixture(t, { same: true });
+  const jcode = win32.join(ctx.binDir, 'jcode.exe');
+  put(jcode, otherJcode);
+  const result = await run();
+  assert.deepEqual([result.UpdateCheck, result.NoOp], ['already-current', true]);
+  assert.equal(fs.readFileSync(jcode, 'utf8'), otherJcode);
+  assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
+  assert.ok(!events.some(([action]) => ['stop-daemon', 'start', 'nsis'].includes(action)));
+});
+
+test('a newer release keeps an installed Jcode of another build that runs', async t => {
+  const { ctx, run, put } = fixture(t, { stockInstalled: true });
+  const jcode = win32.join(ctx.binDir, 'jcode.exe');
+  put(jcode, otherJcode);
+  const result = await run();
+  assert.deepEqual([result.UpdateCheck, result.Version, result.Jcode], ['updated', nextVersion, 'jcode v1.6.0 (self-updated)']);
+  assert.equal(fs.readFileSync(jcode, 'utf8'), otherJcode);
+});
+
+for (const change of ['broken', 'missing']) {
   test(`the current release is repaired when its installed Jcode is ${change}`, async t => {
     const { ctx, events, checks, run, put, remove } = fixture(t, { same: true });
     const jcode = win32.join(ctx.binDir, 'jcode.exe');
-    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    if (change === 'broken') put(jcode, 'not a Jcode|other');
     else remove(jcode);
     const result = await run();
     assert.deepEqual([result.UpdateCheck, result.NoOp, result.PreviousVersion, result.Version], ['repaired', false, oldVersion, oldVersion]);
@@ -376,7 +410,7 @@ for (const change of ['changed', 'missing']) {
   test(`a newer release replaces a ${change} installed Jcode with the pinned one`, async t => {
     const { ctx, run, put, remove } = fixture(t, { stockInstalled: true });
     const jcode = win32.join(ctx.binDir, 'jcode.exe');
-    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    if (change === 'broken') put(jcode, 'not a Jcode|other');
     else remove(jcode);
     const result = await run();
     assert.deepEqual([result.UpdateCheck, result.Version], ['updated', nextVersion]);
@@ -387,12 +421,12 @@ for (const change of ['changed', 'missing']) {
   test(`a failed update over a ${change} installed Jcode still confirms its rollback`, async t => {
     const { ctx, config, exists, run, put, remove } = fixture(t, { stockInstalled: true, running: false });
     const jcode = win32.join(ctx.binDir, 'jcode.exe');
-    if (change === 'changed') put(jcode, 'jcode v1.6.0 (self-updated)|other');
+    if (change === 'broken') put(jcode, 'not a Jcode|other');
     else remove(jcode);
     config.installError = () => { throw Object.assign(new Error('Desktop installer exited 2.'), { installerExited: true }); };
     await assert.rejects(run(), /installer exited 2.*Previous suite verified; Daemon still stopped/);
     assert.equal(ctx.recoveryDirectory, null);
-    assert.equal(exists(jcode), change === 'changed');
+    assert.equal(exists(jcode), change === 'broken');
   });
 }
 
@@ -744,7 +778,7 @@ for (const defect of ['shared console', 'other Desktop', 'unknown Worker', 'bad 
   });
 }
 
-test('offers the installed jcode.exe to staging, which keeps it only if it is the pinned binary', async t => {
+test('offers the installed jcode.exe to staging, which keeps it while it runs', async t => {
   const { ctx, run, stageOptions } = fixture(t, { stockInstalled: true });
   await run();
   assert.deepEqual(stageOptions, [{ jcode: [win32.join(ctx.binDir, 'jcode.exe')] }]);

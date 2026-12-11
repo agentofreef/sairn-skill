@@ -52,7 +52,7 @@ Setup and updates on Windows and macOS install only the version in `skills/sairn
 
 ## Jcode copy
 
-Setup on both platforms downloads the pinned official Jcode (`skills/sairn-init/scripts/jcode-release.json`) from `https://social.foundry-router.online/release/jcode/<tag>/` first and from Jcode's GitHub release second. Change the Jcode pin rarely. Workers accept only the Jcode hash they were built with, and the macOS Runtime's `release.json` names it, so change it together with a suite built against the new Jcode. To change it:
+Setup on both platforms downloads the pinned official Jcode (`skills/sairn-init/scripts/jcode-release.json`) from `https://social.foundry-router.online/release/jcode/<tag>/` first and from Jcode's GitHub release second. Setup uses any installed Jcode that runs, so the pin only decides what is installed when there is none. Change it rarely; since 0.2.57 Workers run any Jcode build, so the pin can change without rebuilding the suite. To change it:
 
 1. Download the four assets (`jcode-windows-aarch64.exe`, `jcode-windows-x86_64.exe`, `jcode-macos-aarch64.tar.gz`, `jcode-macos-x86_64.tar.gz`) and `LICENSE` from the new Jcode release, and check each against the new pin.
 2. Upload each to `sairn-release/release/jcode/<tag>/<name>` with `npx wrangler@4.172.1 r2 object put <bucket path> --file <file> --remote`, then check the SHA-256 of every public URL.

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
-const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion } = require('./windows-release.cjs');
+const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.cjs');
 const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -44,7 +44,7 @@ function pathCommands(ctx, { machine, expanded } = registryPath(ctx)) {
   return { sairn, jcode };
 }
 
-// Local jcode.exe files that staging copies instead of downloading when one is the pinned binary.
+// Local jcode.exe files that staging copies instead of downloading, when one of them runs.
 function localJcode(ctx) {
   const installed = join(ctx.binDir, 'jcode.exe');
   const onPath = pathCommands(ctx).jcode;
@@ -93,7 +93,7 @@ function recordedJcodeVersion({ jcodeVersion, jcodeTag }) {
     : upstreamJcodeVersion(jcodeVersion, jcodeTag);
 }
 
-// `jcode: false` skips the Jcode probe; an update replaces a Jcode that is missing or changed.
+// `jcode: false` skips the Jcode probe; an update installs a Jcode only when it is missing or broken.
 function verifyVersions(ctx, candidate, { jcode = true } = {}) {
   if (!versionPattern.test(candidate.version) || !recordedJcodeVersion(candidate)) throw new Error('Unexpected suite or Jcode version.');
   const cli = versionProbe(ctx, candidate.bin, 'sairn', ['version', '--json']);
@@ -234,11 +234,9 @@ function stageVerifiedRelease(ctx, release, plan, options) {
   return candidate;
 }
 
-// Whether the SAIRN bin holds exactly the pinned official Jcode: size first, SHA-256 only on a match.
-function hasPinnedJcode(ctx) {
-  const { size, binarySha256 } = upstreamJcodePin(ctx.arch, ctx.plan?.jcode);
-  const file = join(ctx.binDir, 'jcode.exe');
-  try { return fs.statSync(file).size === size && ctx.hash(file) === binarySha256; }
+// Whether the SAIRN bin holds a Jcode that runs. Any build is kept; a missing or broken one is installed again.
+function hasUsableJcode(ctx, release) {
+  try { return Boolean(release.jcodeVersionOutput(ctx, join(ctx.binDir, 'jcode.exe'))); }
   catch { return false; }
 }
 
@@ -451,14 +449,14 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
       LatestReleaseTag: selected.tag, ReleaseNotes: selected.notes, SkillRefresh: freshness };
   }
   const order = compareVersions(selected.version, previous.version);
-  // The current release is installed again ('repaired') only when its Jcode is missing or changed.
-  if (order < 0 || (order === 0 && hasPinnedJcode(ctx))) {
+  // The current release is installed again ('repaired') only when its Jcode is missing or does not run.
+  if (order < 0 || (order === 0 && hasUsableJcode(ctx, release))) {
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
     return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
   }
-  // Jcode is a dependency: a local copy is kept while it is still the pinned official binary.
+  // Jcode is a dependency: the installed one, or the jcode on PATH, is kept whatever its build.
   const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });
   if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
   const preflight = updatePreflight(ctx, previous);
