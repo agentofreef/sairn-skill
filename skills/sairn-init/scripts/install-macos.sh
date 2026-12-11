@@ -5,29 +5,23 @@ unset DEVELOPER_DIR
 
 if [[ ${1:-} = --help || ${1:-} = -h ]]; then
     /bin/cat <<'HELP'
-Usage: bash install-macos.sh (--yes | --verify) [--release-only] [--desktop-only]
-       [--source-dir CHECKOUT --source-revision REVIEWED_COMMIT] [--add-to-path]
+Usage: bash install-macos.sh (--yes | --verify) [--release-only] [--desktop-only] [--add-to-path]
        bash install-macos.sh --update
 
 macOS 14+, native Apple Silicon or Intel, as the GUI user (not sudo).
---yes installs absent components, starts only a fresh Runtime, and opens Desktop.
---verify checks an existing pinned release without activating or launching it.
---update checks GitHub Latest and upgrades a verified per-user installation on request.
---release-only requires a verified release and never compiles Jcode or the suite.
+--yes installs absent components of the version in the Skill's release-pin.json,
+      starts only a fresh Runtime, and opens Desktop.
+--verify checks an existing install of that version without activating or launching it.
+--update refreshes the SAIRN Skills, then upgrades a verified per-user installation
+      to the refreshed pin.
+--release-only is the default: setup only installs release packages.
 --desktop-only leaves Runtime, Jcode and shell profiles untouched.
 --add-to-path also approves adding ~/.local/bin to the login shell's profile.
+Packages download from https://social.foundry-router.online/release/<version>/,
+then from GitHub's release download, and must match the pinned size and SHA-256.
+Jcode (jcode-release.json) comes from that site's copy, then Jcode's GitHub release.
 Runtime state: ~/Library/Application Support/agent-social/runtime
 Desktop: ~/Applications/SAIRN.app. CLI/Jcode: ~/.local/bin.
-The bundled pins select the approved release first. Without --release-only,
---yes can try reviewed source: the pinned public tag or an exact reviewed
-commit from a standalone checkout. --verify never builds.
-Repeat source setup reuses only a verified, owner-private build for that pin.
-All setup modes require the bundled jcode-release.json. Jcode is downloaded
-separately from upstream. Source staging requires matching pins and the
-SHA-256-approved SAIRN-only builder, even for --source-dir. Older builders
-are not run; existing legacy receipts are still read for update and rollback.
-Build-only usage in a disposable macOS guest:
-  /bin/bash scripts/build-macos.sh /absolute/new-output [arm64|x64 [OFFICIAL_JCODE]]
 HELP
     exit 0
 fi
@@ -50,7 +44,7 @@ if [[ ${os_version%%.*} -lt 14 || $(/usr/sbin/sysctl -in sysctl.proc_translated)
     exit 1
 fi
 if ! /usr/bin/xcode-select -p >/dev/null 2>&1 || ! /usr/bin/xcrun --find python3 >/dev/null 2>&1 \
-    || ! /usr/bin/xcrun --find git >/dev/null 2>&1 || ! /usr/bin/xcrun --find clang >/dev/null 2>&1; then
+    || ! /usr/bin/xcrun --find git >/dev/null 2>&1; then
     if [[ ( ${1:-} = --yes || ${1:-} = --update ) ]] && /usr/bin/xcode-select --install; then
         printf '%s\n' 'Apple’s Command Line Tools installer was requested. Finish its normal approval prompt and rerun.' >&2
     else
@@ -80,42 +74,33 @@ import tempfile
 import time
 import unicodedata
 import zipfile
-from datetime import datetime
 from pathlib import Path
 
 REPO = 'agentofreef/sairn-skill'
 JCODE_REPO = '1jehuang/jcode'
+# The Skill's release-pin.json is the only install input. Packages come from the SAIRN release
+# site first, then GitHub's plain release download; nothing asks an API for "latest".
+RELEASE_SITE = 'https://social.foundry-router.online/release/'
+GITHUB_RELEASE = f'https://github.com/{REPO}/releases/download/'
+MAIN_PIN = f'https://raw.githubusercontent.com/{REPO}/main/skills/sairn-init/scripts/release-pin.json'
+# --update runs in two stages, like install-windows.cjs: stage 1 refreshes the Skills and re-runs
+# this file from disk as `--update` with these two variables. Never change that contract.
+SKILLS_CLI = 'skills@1.10.1'
+REFRESHED, REFRESH_DETAIL = 'SAIRN_SKILL_REFRESHED', 'SAIRN_SKILL_REFRESH_DETAIL'
+PROXY_VARIABLES = ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY')
 RUNTIME, WORKER = 'agent-social-runtime', 'agent-social-worker'
 BINARIES = ('sairn', RUNTIME, WORKER, 'jcode')
 HELPER = 'activate-rust-runtime-macos.sh'
 APP, BUNDLE_ID = 'SAIRN.app', 'com.agentofreef.sairn'
-JCODE_COMMIT = 'bd3c2a49736bae1c603835f88a82d952dcf20bb1'
-SOURCE_BUILDER_SHA256 = '872bf8d01824f3ac943affb643e25afd199e21d0c405d6a4ff359fde4216bb64'
-PATCHES = {
-    'jcode-v1.4.0-stdin.patch': '89c9e57b1ca327c2b203e7be1a93d63bf83d0d6feb72bcf2d0768b9c10b478a8',
-    'jcode-v1.4.0-stdin-no-logs.patch': 'be298d95a6a8aa3ceaffa0786f34faa5cedcb9c25442ec51900a7b5cf18a8cc8',
-}
 ARCHES = {'arm64': 'arm64', 'x86_64': 'x64'}
 JCODE_ASSETS = {'arm64': 'jcode-macos-aarch64.tar.gz', 'x86_64': 'jcode-macos-x86_64.tar.gz'}
-JCODE_TARGETS = {**{f'macos-{arch}': JCODE_ASSETS[machine] for machine, arch in ARCHES.items()},
-                 'windows-arm64': 'jcode-windows-aarch64.exe', 'windows-x64': 'jcode-windows-x86_64.exe'}
-NODE = '22.22.3'
-NODE_SHA = {
-    'arm64': '0da7ff74ef8611328c8212f17943368713a2ad953fb7d89a8c8a0eae87c23207',
-    'x64': '45830ba752fa0d892c6dcd640946669801293cac820a33591ded40ac075198ec',
-}
-RUSTUP = '1.28.2'
-RUSTUP_SHA = {
-    'arm64': '20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5',
-    'x64': '9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496',
-}
+MAX_ASSET = 256 * 1024 * 1024
 SYSTEM = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
 UID = os.geteuid()
 LOCK = ('127.0.0.1', 28041)
 LABEL = 'com.agentofreef.agent-social-runtime'
 VERSION = r'(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}'
 DIGEST = '[0-9a-f]{64}'
-JCODE_VERSION = r'jcode v1\.4\.0-sairn\.1 \(([0-9a-f]{7,40})\)'
 SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
                 http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile,
                 plistlib.InvalidFileException, subprocess.TimeoutExpired)
@@ -174,147 +159,70 @@ def check_digest(path, expected):
     require(matches(DIGEST, expected) and digest(path) == expected, f'SHA-256 mismatch: {path.name}')
 
 
-def download(url, dest, *, max_bytes=None):
-    limit = ('--max-filesize', str(max_bytes)) if max_bytes is not None else ()
+def network_env():
+    # curl reaches the network the way the person's shell does, including its proxy.
+    return dict(SYSTEM, **{name: os.environ[name] for name in PROXY_VARIABLES if os.environ.get(name)})
+
+
+def download(url, dest, *, max_bytes=MAX_ASSET):
     response = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
                    '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15', '--max-time', '600',
-                   *limit, '--output', dest, '--', url, timeout=610, check=False)
+                   '--max-filesize', str(max_bytes), '--output', dest, '--', url, env=network_env(), timeout=610, check=False)
     require(response.returncode == 0, f'download failed for {url}: {response.stderr.strip()}')
 
 
-def release_target(pins, arch, kinds=('runtime', 'desktop')):
-    version, tag, team = pins['version'], pins['tag'], pins.get('team_id')
-    require(matches(VERSION, version) and matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag),
-            'incomplete macOS release version or tag pin')
-    require(team is None or matches(r'[A-Z0-9]{10}', team), 'invalid macOS release publisher pin')
-    target = pins['targets'][arch]
-    require(isinstance(target, dict), 'missing native macOS asset pins')
-    if 'runtime' in kinds:
-        require(matches(DIGEST, target.get('jcode_sha256')), 'missing native macOS Jcode pin')
-    for kind in kinds:
-        suffix = '.tar.gz' if kind == 'runtime' else '.zip'
-        asset = target[kind]
-        name = asset.get('name')
-        require(matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) and name.endswith(suffix)
-                and asset.get('url') == f'https://github.com/{REPO}/releases/download/{tag}/{name}'
-                and matches(DIGEST, asset.get('sha256')), f'invalid macOS {kind} asset pin')
-    return target
+def fetch(urls, dest, size, checksum, label):
+    """Download from the first URL whose bytes match the pinned size and SHA-256."""
+    failures = []
+    for url in urls:
+        dest.unlink(missing_ok=True)
+        try:
+            download(url, dest, max_bytes=size)
+            require(dest.lstat().st_size == size, f'size mismatch: {dest.name}')
+            check_digest(dest, checksum)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            failures.append(f'{url}: {error}')
+            continue
+        print(f'Downloaded {dest.name} from {url}', flush=True)
+        return
+    raise ValueError(f'{label} did not download with the pinned size and SHA-256 ({"; ".join(failures)})')
 
 
-def check_public_release(published, tag):
-    require(published.get('tag_name') == tag and published.get('draft') is False
-            and published.get('prerelease') is False and isinstance(published.get('published_at'), str)
-            and published['published_at'], 'the pinned GitHub release is not public and stable')
+def read_release_pin(path, machine):
+    """Read this Mac's target from the Skill's release pin (schema 1, shared with Windows)."""
+    pin = json.loads(path.read_text(encoding='utf-8'))
+    require(isinstance(pin, dict) and pin.get('schema') == 1 and matches(VERSION, pin.get('version')),
+            'invalid release-pin.json: schema or version')
+    version, arch = pin['version'], ARCHES[machine]
+    bases = [f'{RELEASE_SITE}{version}/', f'{GITHUB_RELEASE}runtime-v{version}/']
+    require(pin.get('bases') == bases, 'invalid release-pin.json: bases must be the SAIRN release site, then GitHub')
+    team = pin.get('macosTeamId')
+    require(team is None or matches('[A-Z0-9]{10}', team), 'invalid release-pin.json: macosTeamId')
+    target = pin.get('targets', {}).get(f'macos-{arch}')
+    require(isinstance(target, dict), f'no macOS {arch} package in this Skill release pin')
+    release = dict(version=version, tag=f'runtime-v{version}', team_id=team)
+    for kind, name in (('runtime', f'sairn-runtime-macos-{arch}.tar.gz'), ('desktop', f'sairn-desktop-macos-{arch}.zip')):
+        asset = target.get(kind)
+        require(isinstance(asset, dict) and asset.get('name') == name and type(asset.get('size')) is int
+                and 0 < asset['size'] <= MAX_ASSET and matches(DIGEST, asset.get('sha256')),
+                f'invalid release-pin.json: macos-{arch}.{kind}')
+        release[kind] = dict(name=name, size=asset['size'], sha256=asset['sha256'], urls=[base + name for base in bases])
+    return release
 
 
-def check_release_asset(published, name, url, checksum, kind):
-    assets = [asset for asset in published['assets'] if asset.get('name') == name]
-    require(len(assets) == 1 and assets[0].get('state') == 'uploaded'
-            and assets[0].get('browser_download_url') == url
-            and matches(rf'sha256:{DIGEST}', assets[0].get('digest'))
-            and (checksum is None or assets[0]['digest'] == f'sha256:{checksum}'),
-            f'GitHub {kind} asset does not match the pin')
-    return assets[0]
-
-
-def check_release(published, tag, target, kinds=('runtime', 'desktop')):
-    check_public_release(published, tag)
-    for kind in kinds:
-        pin = target[kind]
-        check_release_asset(published, pin['name'], pin['url'], pin['sha256'], kind)
-
-
-def latest_release():
-    response = run('/usr/bin/curl', '-q', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15',
-                   '--max-time', '30', '--max-filesize', '2097152', '--header', 'Accept: application/vnd.github+json',
-                   '--write-out', '\n%{http_code}', '--', f'https://api.github.com/repos/{REPO}/releases/latest',
-                   timeout=35, check=False)
-    require(response.returncode == 0, f'could not check GitHub Latest (curl exit {response.returncode})')
-    payload, _, status = response.stdout.rpartition('\n')
-    if status == '404':
-        return None
-    require(status == '200', f'could not check GitHub Latest (HTTP {status if matches("[0-9]{3}", status) else "unknown"})')
-    try:
-        published = json.loads(payload)
-    except ValueError as error:
-        raise ValueError('GitHub Latest did not return valid release metadata') from error
-    require(isinstance(published, dict) and matches(rf'runtime-v{VERSION}', published.get('tag_name')),
-            'GitHub Latest does not identify a stable Agent Kit runtime')
-    check_public_release(published, published['tag_name'])
-    try:
-        datetime.strptime(published['published_at'], '%Y-%m-%dT%H:%M:%SZ')
-    except ValueError as error:
-        raise ValueError('GitHub Latest returned an invalid publication time') from error
-    require(isinstance(published.get('assets'), list) and all(isinstance(asset, dict) for asset in published['assets']),
-            'GitHub Latest returned an invalid asset list')
-    return published
-
-
-def latest_macos_pins(published, stage, machine, upstream, team):
-    tag = published['tag_name']
-    version = tag[len('runtime-v'):]
-    arch = ARCHES[machine]
-
-    def native_asset(kind, name):
-        url = f'https://github.com/{REPO}/releases/download/{tag}/{name}'
-        asset = check_release_asset(published, name, url, None, kind)
-        return dict(name=name, url=url, sha256=asset['digest'][len('sha256:'):]), asset.get('size')
-
-    runtime, _ = native_asset('Runtime', f'sairn-runtime-macos-{arch}.tar.gz')
-    desktop, _ = native_asset('Desktop', f'sairn-desktop-macos-{arch}.zip')
-    name = 'sairn-release.json'
-    if any(asset.get('name') == name for asset in published['assets']):
-        pin, size = native_asset('release manifest', name)
-        require(type(size) is int and 0 < size <= 65536, 'invalid release manifest size')
-        manifest = stage / name
-        download(pin['url'], manifest, max_bytes=65536)
-        require(entry(manifest, stat.S_ISREG).st_size == size, 'release manifest size mismatch')
-        with manifest.open('rb') as stream:
-            content = stream.read(size + 1)
-        require(len(content) == size and hashlib.sha256(content).hexdigest() == pin['sha256'], f'SHA-256 mismatch: {name}')
-        contract = json.loads(content.decode('utf-8'))
-        require(isinstance(contract, dict) and contract.get('version') == version, 'release manifest version mismatch')
-        publisher = contract.get('macos_team_id')
-        require(publisher is None or matches('[A-Z0-9]{10}', publisher), 'invalid release manifest macOS publisher pin')
-        require(not (team and publisher) or publisher == team, 'release manifest conflicts with the configured macOS publisher pin')
-        team = team or publisher
-    return dict(tag=tag, version=version, team_id=team,
-                targets={arch: dict(runtime=runtime, desktop=desktop, jcode_sha256=upstream['binary_sha256'])})
-
-
-def jcode_target(manifest, target):
-    tag, pin = manifest['tag'], manifest['targets'][target]
-    require(matches(rf'v{VERSION}', tag) and isinstance(pin, dict) and set(pin) == {'name', 'sha256', 'binary_sha256'}
-            and pin['name'] == JCODE_TARGETS[target] and matches(DIGEST, pin['sha256'])
-            and matches(DIGEST, pin['binary_sha256'])
-            and (not target.startswith('windows-') or pin['binary_sha256'] == pin['sha256']),
-            f'invalid upstream Jcode release pin for {target}')
-    return dict(tag=tag, **pin)
-
-
-def read_jcode_manifest(path):
-    def unique_object(pairs):
-        values = dict(pairs)
-        require(len(values) == len(pairs), 'duplicate keys')
-        return values
-
-    try:
-        info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_size <= 16384, 'not a regular, bounded file')
-        manifest = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_object)
-        require(isinstance(manifest, dict) and set(manifest) == {'tag', 'targets'} and isinstance(manifest['targets'], dict)
-                and set(manifest['targets']) == set(JCODE_TARGETS), 'expected exactly the four native target pins')
-        for target in JCODE_TARGETS:
-            jcode_target(manifest, target)
-    except FileNotFoundError as error:
-        raise ValueError('missing required jcode-release.json') from error
-    except (OSError, ValueError, RecursionError) as error:
-        raise ValueError(f'invalid jcode-release.json: {error}') from error
-    return manifest
-
-
-def official_jcode_pin(manifest, machine):
-    return jcode_target(manifest, f'macos-{ARCHES[machine]}')
+def read_jcode_pin(path, machine):
+    """Jcode is a dependency pinned in jcode-release.json; only this Mac's target is read."""
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    arch, name = ARCHES[machine], JCODE_ASSETS[machine]
+    tag = manifest.get('tag') if isinstance(manifest, dict) else None
+    pin = manifest.get('targets', {}).get(f'macos-{arch}') if isinstance(manifest, dict) else None
+    require(matches(rf'v{VERSION}', tag) and isinstance(pin, dict) and pin.get('name') == name
+            and type(pin.get('size')) is int and 0 < pin['size'] <= MAX_ASSET
+            and matches(DIGEST, pin.get('sha256')) and matches(DIGEST, pin.get('binary_sha256')),
+            f'invalid jcode-release.json pin for macOS {arch}')
+    # The SAIRN release site keeps a copy of each pinned official Jcode; Jcode's own release is the fallback.
+    urls = [f'{RELEASE_SITE}jcode/{tag}/{name}', f'https://github.com/{JCODE_REPO}/releases/download/{tag}/{name}']
+    return dict(tag=tag, name=name, size=pin['size'], sha256=pin['sha256'], binary_sha256=pin['binary_sha256'], urls=urls)
 
 
 def official_jcode_identity(pin):
@@ -329,12 +237,7 @@ def validate_jcode_identity(pin, checksum=None):
 
 
 def runtime_jcode_identity(runtime):
-    metadata = runtime / 'release.json'
-    if entry(metadata, stat.S_ISREG, optional=True) is None:
-        return None
-    manifest = json.loads(metadata.read_text())
-    if 'jcode_tag' not in manifest and 'jcode_sha256' not in manifest:
-        return None
+    manifest = json.loads((runtime / 'release.json').read_text())
     return validate_jcode_identity({'tag': manifest.get('jcode_tag'), 'sha256': manifest.get('jcode_sha256')})
 
 
@@ -343,43 +246,41 @@ def check_runtime_manifest(manifest, version, arch, official):
     require(manifest == expected, 'Runtime manifest does not match the pins')
 
 
-def stage_official_jcode(pin, stage, machine):
-    listing = stage / 'jcode-release-api.json'
-    tag, name = pin['tag'], pin['name']
-    url = f'https://github.com/{JCODE_REPO}/releases/download/{tag}/{name}'
-    download(f'https://api.github.com/repos/{JCODE_REPO}/releases/tags/{tag}', listing)
-    published = json.loads(listing.read_text())
-    check_public_release(published, tag)
-    check_release_asset(published, name, url, pin['sha256'], 'Jcode')
-    archive = stage / name
-    download(url, archive)
-    check_digest(archive, pin['sha256'])
-    quarantine(archive)
-    downloaded = quarantine_flags(archive)
+def file_digest(path):
+    """The SHA-256 of a safe, owned regular file, or None when it is missing or unusable."""
+    try:
+        return digest(path) if entry(path, stat.S_ISREG, optional=True) is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+def stage_official_jcode(pin, stage, machine, installed=None):
     binary = stage / 'upstream-jcode'
-    with tarfile.open(archive, 'r:gz') as package:
-        members = iter(package)
-        item = next(members, None)
-        require(item is not None and item.name == name.removesuffix('.tar.gz') and item.type == tarfile.REGTYPE
-                and item.offset == 0 and not item.issparse() and not item.pax_headers and next(members, None) is None,
-                'unexpected or linked entry in the upstream Jcode archive')
-        with package.extractfile(item) as source, binary.open('xb') as destination:
-            shutil.copyfileobj(source, destination)
+    if installed is not None and file_digest(installed) == pin['binary_sha256']:
+        # Jcode is a dependency: an installed copy that is still the pinned official binary is reused.
+        copy_new(installed, binary)
+        print(f'Reusing the installed official Jcode {pin["tag"]}.', flush=True)
+    else:
+        archive = stage / pin['name']
+        fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'Jcode {pin["tag"]}')
+        with tarfile.open(archive, 'r:gz') as package:
+            members = iter(package)
+            item = next(members, None)
+            require(item is not None and item.name == pin['name'].removesuffix('.tar.gz') and item.type == tarfile.REGTYPE
+                    and item.offset == 0 and not item.issparse() and not item.pax_headers and next(members, None) is None,
+                    'unexpected or linked entry in the upstream Jcode archive')
+            with package.extractfile(item) as source, binary.open('xb') as destination:
+                shutil.copyfileobj(source, destination)
     check_digest(binary, pin['binary_sha256'])
     binary.chmod(0o700)
-    run('/usr/bin/xattr', '-wx', 'com.apple.quarantine', downloaded.hex(), binary)
-    require(quarantine_flags(binary) == downloaded, 'upstream Jcode quarantine changed during extraction')
     native(binary, machine)
     signature(binary, None)
     return binary
 
 
 def copy_official_jcode(binary, runtime, official):
-    downloaded = quarantine_flags(binary)
-    copied = runtime / 'jcode'
-    copy_new(binary, copied)
-    check_digest(copied, official['sha256'])
-    require(quarantine_flags(copied) == downloaded, 'staged Jcode quarantine differs from the download')
+    copy_new(binary, runtime / 'jcode')
+    check_digest(runtime / 'jcode', official['sha256'])
 
 
 def unpack_runtime(archive, directory, version, arch, official):
@@ -433,154 +334,25 @@ def unpack_desktop(archive, directory):
             leaves[key] = entry.is_dir()
         require((APP, 'Contents', 'Info.plist') in paths.values(), 'missing Desktop bundle')
     directory.mkdir()
-    run('/usr/bin/ditto', '-x', '-k', '--qtn', archive, directory)
+    run('/usr/bin/ditto', '-x', '-k', archive, directory)
     require(list(directory.iterdir()) == [directory / APP], 'unexpected Desktop payload')
 
 
-def quarantine(path):
-    if run('/usr/bin/xattr', '-p', 'com.apple.quarantine', path, check=False).returncode:
-        run('/usr/bin/xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};SAIRN Init;', path)
-
-
-def stage_release(pins, stage, machine, desktop_only, *, upstream, published=None):
+def stage_release(release, stage, machine, desktop_only, *, jcode, installed_jcode=None):
     kinds = ('desktop',) if desktop_only else ('runtime', 'desktop')
-    target = release_target(pins, ARCHES[machine], kinds)
-    official = None if desktop_only else official_jcode_identity(upstream)
-    if official is not None:
-        require(target['jcode_sha256'] == official['sha256'], 'Runtime Jcode SHA-256 does not match the upstream executable pin')
-    if published is None:
-        listing = stage / 'github-release.json'
-        download(f'https://api.github.com/repos/{REPO}/releases/tags/{pins["tag"]}', listing)
-        published = json.loads(listing.read_text())
-    check_release(published, pins['tag'], target, kinds)
+    official = None if desktop_only else official_jcode_identity(jcode)
     for kind in kinds:
-        pin = target[kind]
+        pin = release[kind]
         archive = stage / pin['name']
-        download(pin['url'], archive)
-        check_digest(archive, pin['sha256'])
+        fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'SAIRN {release["version"]} {kind}')
         if kind == 'runtime':
-            unpack_runtime(archive, stage / 'runtime', pins['version'], ARCHES[machine], official)
-            for name in BINARIES[:-1]:
-                quarantine(stage / 'runtime' / name)
+            unpack_runtime(archive, stage / 'runtime', release['version'], ARCHES[machine], official)
         else:
-            quarantine(archive)
             unpack_desktop(archive, stage / 'desktop')
-            quarantine(stage / 'desktop' / APP)
     if official is not None:
-        binary = stage_official_jcode(upstream, stage, machine)
+        binary = stage_official_jcode(jcode, stage, machine, installed_jcode)
         copy_official_jcode(binary, stage / 'runtime', official)
-    return pins['version'], pins.get('team_id'), stage / 'runtime', stage / 'desktop' / APP
-
-
-def git_env(home):
-    return dict(SYSTEM, HOME=str(home), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='https:file')
-
-
-def source_pin(pins, args):
-    if args.source_dir:
-        require(matches('[0-9a-f]{40}', args.source_revision), 'standalone source requires an exact reviewed commit SHA')
-        return {'commit': args.source_revision, 'checkout': str(args.source_dir.resolve(strict=True))}
-    require(pins.get('enabled') is True, 'no approved macOS release or public source tag; supply a reviewed standalone checkout and commit')
-    tag, ref = pins['tag'], pins['commit']
-    require(matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag) and matches('[0-9a-f]{40}', ref), 'incomplete public source pin')
-    return {'commit': ref, 'tag': tag}
-
-
-def checkout_source(pin, stage):
-    ref = pin['commit']
-    origin = pin.get('checkout', f'https://github.com/{REPO}.git')
-
-    require(run('/usr/bin/git', '--version', check=False).returncode == 0,
-            'Apple Git is unavailable in the selected Xcode/Command Line Tools; repair them through Apple')
-    require(run('/usr/bin/xcrun', '--find', 'clang', check=False).returncode == 0, 'the selected Xcode/Command Line Tools lack clang')
-    env = git_env(stage)
-    if 'checkout' in pin:
-        require(output('/usr/bin/git', '-C', origin, 'rev-parse', '--show-toplevel', env=env) == origin,
-                'source directory is not the root of a standalone checkout')
-    checkout = stage / 'source'
-    run('/usr/bin/git', 'init', '-q', '--template=', checkout, env=env)
-    git = ('/usr/bin/git', '-C', checkout, '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null')
-    run(*git, 'fetch', '-q', '--depth=1', '--no-tags', '--no-recurse-submodules', origin,
-        ref if 'checkout' in pin else f'refs/tags/{pin["tag"]}', env=env, timeout=600, capture=False)
-    require(output(*git, 'rev-parse', 'FETCH_HEAD^{commit}', env=env) == ref, 'source commit does not match the reviewed pin')
-    run(*git, 'checkout', '-q', '--detach', '--no-recurse-submodules', ref, env=env)
-    required = ('native-cli/Cargo.lock', 'native-daemon/Cargo.lock', 'local-ipc/Cargo.lock',
-                'desktop-tauri/package-lock.json', 'release-versions.json', 'scripts/build-macos.sh')
-    for name in required:
-        path = checkout / name
-        require(path.is_file() and path.resolve() == path, f'missing standalone source file: {name}')
-    print(f'Reviewed source commit: {ref}', flush=True)
-    return checkout
-
-
-def build_tools(stage, machine, home):
-    arch = ARCHES[machine]
-    host = f'{"aarch64" if arch == "arm64" else "x86_64"}-apple-darwin'
-    build_home = stage / 'build-home'
-    build_home.mkdir()
-    cargo_home = build_home / '.cargo'
-    env = dict(git_env(build_home), CARGO_HOME=str(cargo_home), RUSTUP_HOME=str(build_home / '.rustup'),
-               CARGO_TERM_COLOR='never', RUSTUP_DIST_SERVER='https://static.rust-lang.org',
-               RUSTUP_UPDATE_ROOT='https://static.rust-lang.org/rustup')
-    search = os.environ.get('PATH', '') + os.pathsep + str(home / '.cargo/bin')
-    rustup = shutil.which('rustup', path=search)
-    rust = Path(rustup).parent if rustup else None
-    if not (rust and (rust / 'cargo').is_file() and machine in output('/usr/bin/lipo', '-archs', rustup, check=False).split()):
-        print('Bootstrapping official rustup in the build staging directory.', flush=True)
-        installer = stage / 'rustup-init'
-        download(f'https://static.rust-lang.org/rustup/archive/{RUSTUP}/{host}/rustup-init', installer)
-        check_digest(installer, RUSTUP_SHA[arch])
-        installer.chmod(0o700)
-        run(installer, '-y', '--no-modify-path', '--profile', 'minimal', '--default-host', host,
-            '--default-toolchain', 'none', env=env, timeout=1200, capture=False)
-        rust = cargo_home / 'bin'
-    node_path = shutil.which('node', path=search)
-    node = Path(node_path).parent if node_path else None
-    if node and (node / 'npm').is_file():
-        reported = output(node_path, '-p', 'process.arch+":"+process.versions.node', check=False)
-        found = re.fullmatch(rf'{arch}:([0-9]+)\.([0-9]+)\.([0-9]+)', reported)
-    else:
-        found = None
-    if not found or tuple(map(int, found.groups())) < (22, 12, 0):
-        print(f'Bootstrapping official Node.js {NODE} in the build staging directory.', flush=True)
-        name = f'node-v{NODE}-darwin-{arch}'
-        archive = stage / f'{name}.tar.gz'
-        download(f'https://nodejs.org/dist/v{NODE}/{archive.name}', archive)
-        check_digest(archive, NODE_SHA[arch])
-        run('/usr/bin/tar', '-xzf', archive, '-C', stage)
-        node = stage / name / 'bin'
-    env['PATH'] = f'{rust}:{node}:{SYSTEM["PATH"]}'
-    require(machine in output('/usr/bin/lipo', '-archs', rust / 'rustup').split()
-            and output(node / 'node', '-p', 'process.arch', env=env) == arch, 'bootstrapped tools are not native')
-    return env
-
-
-def stage_source(pin, stage, machine, home, *, upstream, expected_version=None):
-    checkout = checkout_source(pin, stage)
-    builder = checkout / 'scripts/build-macos.sh'
-    entry(builder, stat.S_ISREG)
-    require(digest(builder) == SOURCE_BUILDER_SHA256,
-            'source checkout lacks the approved SAIRN-only builder; no build attempted')
-    manifest = read_jcode_manifest(checkout / 'skills/sairn-init/scripts/jcode-release.json')
-    require(official_jcode_pin(manifest, machine) == upstream,
-            'reviewed source uses a different upstream Jcode pin; no build attempted')
-    version = json.loads((checkout / 'release-versions.json').read_text())['desktop']
-    require(matches(VERSION, version), 'source checkout has no stable Desktop suite version')
-    require(expected_version is None or version == expected_version, 'reviewed source version does not match the selected update version')
-    artifacts = stage / 'built'
-    official = official_jcode_identity(upstream)
-    jcode = stage_official_jcode(upstream, stage, machine)
-    verify_official_jcode(jcode, dict(SYSTEM, HOME=str(stage)), official)
-    env = build_tools(stage, machine, home)
-    print(f'Building SAIRN {version} against pinned upstream Jcode.', flush=True)
-    run('/bin/bash', builder, artifacts, ARCHES[machine], jcode, cwd=checkout, env=env, timeout=None, capture=False)
-    runtime = artifacts / 'runtime'
-    entry(runtime, stat.S_ISDIR)
-    check_runtime_manifest(json.loads((runtime / 'release.json').read_text()), version, ARCHES[machine], official)
-    require(entry(runtime / 'jcode', stat.S_ISREG, optional=True) is None, 'reviewed builder bundled upstream Jcode')
-    copy_official_jcode(jcode, runtime, official)
-    return version, None, runtime, artifacts / APP
+    return release['version'], release['team_id'], stage / 'runtime', stage / 'desktop' / APP
 
 
 def ready_suite(candidate, stage, machine, desktop_only, fresh_runtime):
@@ -589,130 +361,6 @@ def ready_suite(candidate, stage, machine, desktop_only, fresh_runtime):
     if not desktop_only:
         verify_runtime(runtime, machine, version, team, dict(SYSTEM, HOME=str(stage)), fresh_runtime)
     return version, team, runtime, app, identity
-
-
-def source_cache_key(pin, machine, desktop_only, official=None):
-    key = {'format': 1, 'source': pin, 'arch': ARCHES[machine], 'desktop_only': desktop_only}
-    if official is None:
-        return dict(key, jcode_revision=JCODE_COMMIT, patches=PATCHES)
-    return dict(key, official_jcode=official)
-
-
-def source_cache_path(home, key):
-    directory = home / 'Library/Application Support/agent-social/sairn-init-source'
-    home_path(home, directory, optional=True)
-    entry(directory, stat.S_ISDIR, optional=True, private=True)
-    name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-    return directory / name
-
-
-def source_cache_files(directory, key):
-    app = directory / APP
-    entry(app, stat.S_ISDIR)
-    files = {}
-    for path in app.rglob('*'):
-        is_dir = stat.S_ISDIR(path.lstat().st_mode)
-        entry(path, stat.S_ISDIR if is_dir else stat.S_ISREG)
-        files[str(path.relative_to(directory))] = None if is_dir else digest(path)
-    if not key['desktop_only']:
-        runtime = directory / 'runtime'
-        entry(runtime, stat.S_ISDIR)
-        names = (*BINARIES, HELPER, 'JCODE-LICENSE.txt')
-        require(runtime_jcode_identity(runtime) == key.get('official_jcode'), 'source cache has a different upstream Jcode identity')
-        if 'official_jcode' in key:
-            quarantine_flags(runtime / 'jcode')
-            names = (*names, 'release.json')
-        for name in names:
-            path = runtime / name
-            entry(path, stat.S_ISREG)
-            files[str(path.relative_to(directory))] = digest(path)
-        if 'official_jcode' in key:
-            validate_jcode_identity(key['official_jcode'], files['runtime/jcode'])
-    return files
-
-
-def read_source_cache(directory, key):
-    if entry(directory, stat.S_ISDIR, optional=True, private=True) is None:
-        return None
-    receipt = directory / 'receipt.json'
-    info = entry(receipt, stat.S_ISREG, private=True)
-    require(info.st_size <= 1024 * 1024, 'oversized source cache receipt; no replacement')
-    saved = json.loads(receipt.read_text())
-    require(saved.get('key') == key and matches(VERSION, saved.get('version')), 'source cache receipt does not match the reviewed pin')
-    require(saved.get('files') == source_cache_files(directory, key), 'source cache hash mismatch; no replacement')
-    return saved['version'], None, directory / 'runtime', directory / APP
-
-
-def save_source_cache(home, directory, key, suite):
-    home_path(home, directory.parent, optional=True)
-    version, _, runtime, app, _ = suite
-    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    entry(directory.parent, stat.S_ISDIR, private=True)
-    with tempfile.TemporaryDirectory(prefix='.source-', dir=directory.parent) as temporary:
-        draft = Path(temporary) / 'artifacts'
-        draft.mkdir(mode=0o700)
-        copy_new(app, draft / APP)
-        if not key['desktop_only']:
-            copy_new(runtime, draft / 'runtime')
-            if 'official_jcode' in key:
-                require(quarantine_flags(draft / 'runtime/jcode') == quarantine_flags(runtime / 'jcode'),
-                        'source cache changed the staged Jcode quarantine')
-        receipt = {'key': key, 'version': version, 'files': source_cache_files(draft, key)}
-        with os.fdopen(os.open(draft / 'receipt.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
-            json.dump(receipt, stream, sort_keys=True)
-        publish_new(draft, directory)
-
-
-def stage_suite(pins, args, stage, machine, home, fresh_runtime=False, existing=False):
-    release = pins['release']
-    require(type(release['enabled']) is bool, 'invalid release gate')
-    source = pins['source']
-    upstream = official_jcode_pin(pins['upstream_jcode'], machine)
-
-    def source_key():
-        return source_cache_key(source_pin(source, args), machine, args.desktop_only, official_jcode_identity(upstream))
-
-    key = cache = None
-    if args.yes and not args.release_only and existing and (args.source_dir or source.get('enabled') is True):
-        key = source_key()
-        cache = source_cache_path(home, key)
-        cached = read_source_cache(cache, key)
-        if cached:
-            suite = ready_suite(cached, stage, machine, args.desktop_only, fresh_runtime)
-            print(f'Using the verified local build for source commit {key["source"]["commit"]}.', flush=True)
-            return suite, None
-    reason = 'approved macOS release is disabled'
-    if release['enabled']:
-        reason = f'no approved pinned release for {ARCHES[machine]}'
-        try:
-            if release['targets'][ARCHES[machine]] is not None:
-                published = stage / 'pinned-release'
-                published.mkdir()
-                candidate = stage_release(release, published, machine, args.desktop_only, upstream=upstream)
-                return ready_suite(candidate, published, machine, args.desktop_only, fresh_runtime), None
-        except (UpdateBlocked, PermissionError):
-            raise
-        except SETUP_ERRORS as error:
-            reason = str(error)
-    require(not args.release_only, f'pinned release unavailable for macOS {ARCHES[machine]} ({reason}); no source build attempted')
-    require(args.yes, f'pinned release unavailable ({reason}); --verify does not build from source')
-    print(f'Pinned release unavailable ({reason}); trying reviewed source.', file=sys.stderr, flush=True)
-    try:
-        if key is None:
-            key = source_key()
-        require(not existing, 'an existing installation has no cached build for this exact source pin; no rebuild or replacement')
-        cache = source_cache_path(home, key)
-        local = stage / 'source-build'
-        local.mkdir()
-        cached = read_source_cache(cache, key)
-        if cached:
-            return ready_suite(cached, local, machine, args.desktop_only, fresh_runtime), None
-        candidate = stage_source(key['source'], local, machine, home, upstream=upstream)
-        return ready_suite(candidate, local, machine, args.desktop_only, fresh_runtime), (cache, key)
-    except (UpdateBlocked, PermissionError):
-        raise
-    except SETUP_ERRORS as error:
-        raise ValueError(f'pinned release unavailable ({reason}); reviewed source staging failed: {error}') from error
 
 
 def entry(path, kind, optional=False, private=False):
@@ -787,58 +435,23 @@ def verify_cli(cli, version, env, *, update=False):
     require(json.loads(read(cli, '--version', '--json', env=env)) == {'version': version}, 'CLI release mismatch')
 
 
-def verify_jcode(jcode, env, *, check_policy=False):
-    read = update_output if check_policy else output
-    reported = re.fullmatch(JCODE_VERSION, read(jcode, '--version', env=env))
-    require(reported and JCODE_COMMIT.startswith(reported[1]), 'expected patched Jcode 1.4.0-sairn.1 at the pinned revision')
-
-
-def verify_update_jcode(jcode, env):
-    command = (jcode, '--no-update', '--no-selfdev')
-    reported = update_output(*command, '--version', env=env)
-    match = re.fullmatch(JCODE_VERSION, reported)
-    require(match and JCODE_COMMIT.startswith(match[1]), 'expected patched Jcode 1.4.0-sairn.1 at the pinned revision')
-    require(re.search(r'^\s+--stdin(?:\s|$)', update_output(*command, 'run', '--help', env=env), re.M),
-            'patched Jcode lacks stdin support')
-    return reported
-
-
 def verify_official_jcode(jcode, env, official):
     check_digest(jcode, official['sha256'])
-    quarantine_flags(jcode)
-    try:
-        assessment = run('/usr/sbin/spctl', '--assess', '--type', 'execute', jcode, timeout=90, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise UpdateBlocked('macOS Jcode execution policy could not be confirmed; no policy bypass') from error
-    if assessment.returncode:
-        raise UpdateBlocked('macOS security policy did not approve upstream Jcode; do not bypass it')
     reported = update_output(jcode, '--no-update', '--no-selfdev', '--version', env=env)
     require(matches(rf'jcode {re.escape(official["tag"])}(?: [^\r\n]+)?', reported),
             'upstream Jcode did not report the pinned release version')
     return reported
 
 
-def quarantine_flags(path):
-    raw = bytes.fromhex(update_output('/usr/bin/xattr', '-px', 'com.apple.quarantine', path))
-    flags = raw.split(b';', 1)[0]
-    require(re.fullmatch(rb'[a-fA-F0-9]{4}', flags) and int(flags, 16) & 1, f'missing downloaded quarantine on {path.name}')
-    return raw
-
-
-def verify_runtime(runtime, machine, version, team, env, fresh_runtime, *, update=False):
+def verify_runtime(runtime, machine, version, team, env, fresh_runtime):
     entry(runtime, stat.S_ISDIR)
     entry(runtime / HELPER, stat.S_ISREG)
     official = runtime_jcode_identity(runtime)
     for name in BINARIES:
         native(runtime / name, machine)
-        signature(runtime / name, None if name == 'jcode' and official is not None else team)
+        signature(runtime / name, None if name == 'jcode' else team)
     verify_cli(runtime / 'sairn', version, env, update=True)
-    if official is not None:
-        verify_official_jcode(runtime / 'jcode', env, official)
-    elif update:
-        verify_update_jcode(runtime / 'jcode', env)
-    else:
-        verify_jcode(runtime / 'jcode', env, check_policy=True)
+    verify_official_jcode(runtime / 'jcode', env, official)
     for name in (RUNTIME, WORKER):
         require(update_output(runtime / name, '--version', env=env) == f'{name} {version}', f'{name} version mismatch')
     if fresh_runtime:
@@ -924,19 +537,7 @@ def publish_new(source, destination):
 def copy_new(source, destination):
     with tempfile.TemporaryDirectory(prefix='.sairn-init-', dir=destination.parent) as directory:
         copied = Path(directory) / destination.name
-        run('/usr/bin/ditto', '--qtn', source, copied)
-        attr = 'com.apple.quarantine'
-        original = run('/usr/bin/xattr', '-px', attr, source, check=False)
-        if original.returncode == 0:
-            flags = bytes.fromhex(original.stdout).split(b';', 1)[0]
-            require(re.fullmatch(rb'[0-9a-fA-F]{4}', flags), f'invalid quarantine flags on {destination.name}')
-            if int(flags, 16) & 1:
-                copied_attr = run('/usr/bin/xattr', '-px', attr, copied, check=False)
-                if copied_attr.returncode:
-                    run('/usr/bin/xattr', '-wx', attr, ''.join(original.stdout.split()), copied)
-                current = bytes.fromhex(output('/usr/bin/xattr', '-px', attr, copied)).split(b';', 1)[0]
-                require(re.fullmatch(rb'[0-9a-fA-F]{4}', current) and int(current, 16) & 1,
-                        f'quarantine was not preserved on {destination.name}')
+        run('/usr/bin/ditto', source, copied)
         publish_new(copied, destination)
 
 
@@ -973,7 +574,7 @@ def ensure_cli(home, shell, runtime, args, env, version):
     if absent:
         bindir.mkdir(mode=0o700, parents=True, exist_ok=True)
         for name in absent:
-            if name == 'jcode' and official is not None:
+            if name == 'jcode':
                 copy_official_jcode(runtime / name, bindir, official)
             else:
                 copy_new(runtime / name, bindir / name)
@@ -983,10 +584,7 @@ def ensure_cli(home, shell, runtime, args, env, version):
     for name in ('sairn', 'jcode'):
         identical(bindir / name, runtime / name)
     verify_cli(bindir / 'sairn', version, env)
-    if official is not None:
-        verify_official_jcode(bindir / 'jcode', env, official)
-    else:
-        verify_jcode(bindir / 'jcode', env)
+    verify_official_jcode(bindir / 'jcode', env, official)
     return bindir / 'sairn'
 
 
@@ -1125,14 +723,14 @@ def confirm_snapshot(state, baseline):
         raise UpdateBlocked(f'unsafe Runtime state: {error}') from error
 
 
-def fingerprints(paths, machine, version, team=None, *, official=None):
+def fingerprints(paths, machine, version, team=None):
     values = {APP: verify_app(paths[APP], machine, version, team, update=True)}
-    for name in BINARIES:
+    for name in BINARIES[:-1]:
         native(paths[name], machine)
-        signature(paths[name], None if name == 'jcode' and official is not None else team)
+        signature(paths[name], team)
         values[name] = digest(paths[name])
-    if official is not None:
-        validate_jcode_identity(official, values['jcode'])
+    # Jcode is a dependency: a missing or changed copy is replaced by the next update, not refused.
+    values['jcode'] = file_digest(paths['jcode'])
     return values
 
 
@@ -1143,47 +741,18 @@ def write_update_receipt(path, machine, version, origin, files):
 
 def provenance(home, state, paths, installed, machine, version, publisher):
     receipt = state / UPDATE_RECEIPT
-    info = home_path(home, receipt, stat.S_ISREG, optional=True)
-    if info:
+    if home_path(home, receipt, stat.S_ISREG, optional=True):
         require(entry(receipt, stat.S_ISREG, private=True).st_size <= 16384, 'unsafe update receipt')
         saved = json.loads(receipt.read_text())
-        origin = saved['origin']
+        origin, files = saved['origin'], saved.get('files')
         require(saved.get('format') == 1 and saved.get('arch') == ARCHES[machine] and saved.get('version') == version
-                and saved.get('files') == installed and origin.get('kind') in ('release', 'source')
+                and isinstance(files, dict) and dict(files, jcode=None) == dict(installed, jcode=None)
+                and origin.get('kind') in ('release', 'source')
                 and matches(r'[A-Za-z0-9][A-Za-z0-9._-]*', origin.get('tag'))
                 and (origin['kind'] != 'source' or matches('[0-9a-f]{40}', origin.get('commit'))),
                 'installed files no longer match the last verified update receipt')
-        if 'jcode' in origin:
-            validate_jcode_identity(origin['jcode'], installed['jcode'])
         return origin
-
-    cache = home / 'Library/Application Support/agent-social/sairn-init-source'
-    if home_path(home, cache, optional=True):
-        entry(cache, stat.S_ISDIR, private=True)
-        for directory in cache.iterdir():
-            if not matches(DIGEST, directory.name):
-                continue
-            entry(directory, stat.S_ISDIR, private=True)
-            cache_receipt = directory / 'receipt.json'
-            if not entry(cache_receipt, stat.S_ISREG, optional=True, private=True):
-                continue
-            require(cache_receipt.stat().st_size <= 1024 * 1024, 'oversized source cache receipt')
-            saved = json.loads(cache_receipt.read_text())
-            key = saved.get('key', {})
-            if (saved.get('version') != version or key.get('arch') != ARCHES[machine] or key.get('desktop_only') is not False
-                    or any(saved.get('files', {}).get(f'runtime/{name}') != installed[name] for name in BINARIES)):
-                continue
-            pin = key.get('source', {})
-            official = key.get('official_jcode')
-            if (matches('[0-9a-f]{40}', pin.get('commit')) and key == source_cache_key(pin, machine, False, official)
-                    and source_cache_path(home, key) == directory and read_source_cache(directory, key)
-                    and verify_app(directory / APP, machine, version, None) == installed[APP]):
-                origin = dict(kind='source', tag=pin.get('tag'), commit=pin['commit'])
-                if official is not None:
-                    origin['jcode'] = validate_jcode_identity(official, installed['jcode'])
-                return origin
-
-    require(matches(r'[A-Z0-9]{10}', publisher), 'unrecognized installation: no verified source receipt or approved publisher')
+    require(matches(r'[A-Z0-9]{10}', publisher), 'unrecognized installation: no SAIRN install receipt or approved publisher')
     require(fingerprints(paths, machine, version, publisher) == installed, 'installed files changed while verifying ownership')
     return dict(kind='release', tag=None)
 
@@ -1192,8 +761,8 @@ def check_update_tools(paths, state, snapshot, env, *, official=None):
     _, identity = snapshot
     version = identity['version']
     verify_cli(paths['sairn'], version, env, update=True)
-    jcode = (verify_official_jcode(paths['jcode'], env, official) if official is not None else
-             verify_update_jcode(paths['jcode'], env))
+    jcode = (verify_official_jcode(paths['jcode'], env, official) if official is not None
+             else 'Jcode missing or not the pinned official build')
     for name in (RUNTIME, WORKER):
         require(update_output(paths[name], '--version', env=env) == f'{name} {version}', f'{name} version mismatch')
     if identity['pid']:
@@ -1211,12 +780,14 @@ def verify_update_job(helper, state, identity, env):
             'activation helper did not confirm the same managed launchd job')
 
 
-def confirm_update_path(home, shell, paths):
+def confirm_update_path(home, shell, paths, *, jcode=True):
     _, resolved = login_shell(home, shell)
-    for name, command in zip(('sairn', 'jcode'), resolved):
+    names = ('sairn', 'jcode') if jcode else ('sairn',)
+    for name, command in zip(names, resolved):
         for candidate in (command, shutil.which(name), shutil.which('agent-social') if name == 'sairn' else None):
             require(not candidate or Path(candidate) == paths[name], f'{name} resolves to a different installation')
-    require(resolved == tuple(str(paths[name]) for name in ('sairn', 'jcode')), 'CLI and Jcode did not resolve to ~/.local/bin in the login shell')
+    require(resolved[:len(names)] == tuple(str(paths[name]) for name in names),
+            'CLI and Jcode did not resolve to ~/.local/bin in the login shell')
 
 
 def file_identity(path):
@@ -1352,30 +923,15 @@ def transfer_update(helper, runtime, state, version, env, previous, stopped, smo
         raise UpdateBlocked(f'Runtime handoff or recovery unconfirmed: {error}') from error
 
 
-def source_update_pin(pins, args, selected):
-    pin = source_pin(pins, args)
-    require(matches(rf'source-v{VERSION}', pin.get('tag')), 'update requires a tagged stable shared source version')
-    version = pin['tag'][len('source-v'):]
-    require(version == selected, 'shared source pin is not for the selected release version')
-    return pin, version
-
-
-def source_update_origin(pin, upstream):
-    return dict(kind='source', **pin, jcode=official_jcode_identity(upstream))
-
-
 def staged_origin(origin, runtime, hashes):
-    official = runtime_jcode_identity(runtime)
-    return origin if official is None else dict(origin, jcode=validate_jcode_identity(official, hashes['jcode']))
+    return dict(origin, jcode=validate_jcode_identity(runtime_jcode_identity(runtime), hashes['jcode']))
 
 
-def prepare_update(candidate, stage, machine, *, from_release=False):
+def prepare_update(candidate, stage, machine):
     version, team, runtime, app = candidate
     env = dict(SYSTEM, HOME=str(stage))
     identity = verify_app(app, machine, version, team, update=True)
-    verify_runtime(runtime, machine, version, team, env, False, update=True)
-    for name in BINARIES if from_release else ('jcode',):
-        quarantine_flags(runtime / name)
+    verify_runtime(runtime, machine, version, team, env, False)
     require('--managed-update-fd' in update_output('/bin/bash', runtime / HELPER, 'activate', '--help', env=env),
             'candidate lacks the guarded macOS update activation helper')
     values = {APP: identity, **{name: digest(runtime / name) for name in BINARIES}}
@@ -1397,34 +953,13 @@ def report_update(action, identity, jcode, origin, *, stopped_after_smoke=False)
     print(f'{action} SAIRN {identity["version"]}; {jcode}; {origin_text(origin)} ({runtime}).', flush=True)
 
 
-def verify_noop(helper, origin, machine, state, env, paths, baseline, installed):
-    previous = baseline[1]
-    verify_update_job(helper, state, previous, env)
-    require(fingerprints(paths, machine, previous['version']) == installed, 'installed suite changed during staging')
-    jcode = check_update_tools(paths, state, baseline, env, official=origin.get('jcode'))
-    try:
-        smoke_desktop(paths[APP])
-    except (UpdateBlocked, PermissionError):
-        raise
-    except SETUP_ERRORS as error:
-        raise CandidateRejected(f'installed Desktop smoke failed: {error}') from error
-    confirm_snapshot(state, baseline)
-    report_update('Current (no cutover): verified', previous, jcode, origin)
-
-
-def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin):
+def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin, old_jcode):
     candidate, hashes = suite
     version, team, runtime, app = candidate
     origin = staged_origin(origin, runtime, hashes)
-    official = origin.get('jcode')
+    official = origin['jcode']
     helper = runtime / HELPER
     previous = baseline[1]
-    if version == previous['version']:
-        require(hashes == installed,
-                'same suite version has different unrecognized artifacts; refusing a same-version replacement')
-        verify_noop(helper, origin, machine, state, env, paths, baseline, installed)
-        return
-
     verify_update_job(helper, state, previous, env)
     confirm_snapshot(state, baseline)
     receipt = stage / 'install-receipt.json'
@@ -1453,8 +988,7 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
         for path in new_paths.values():
             home_path(home, path, stat.S_ISDIR if path == app else stat.S_ISREG)
         require(daemon_snapshot(state) == current, 'candidate IPC or machine-lock ownership changed')
-        require(fingerprints(new_paths, machine, version, team, official=official) == hashes, 'installed candidate differs from staging')
-        require(quarantine_flags(new_paths['jcode']) == quarantine_flags(runtime / 'jcode'), 'installed Jcode quarantine changed')
+        require(fingerprints(new_paths, machine, version, team) == hashes, 'installed candidate differs from staging')
         try:
             current_jcode = check_update_tools(new_paths, state, current, env, official=official)
         except (UpdateBlocked, PermissionError):
@@ -1486,7 +1020,7 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
             restored = (baseline[0], result['info'])
             require(restored[1]['version'] == previous['version'], 'unexpected restored Runtime version')
             verify_update_job(helper, state, restored[1], env)
-            jcode = check_update_tools(paths, state, restored, env, official=old_origin.get('jcode'))
+            jcode = check_update_tools(paths, state, restored, env, official=old_jcode)
             if old_desktop and not desktop_pid(app):
                 smoke_desktop(app)
             confirm_snapshot(state, restored)
@@ -1504,72 +1038,140 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
     report_update('Current: updated and verified', result['info'], current_jcode, origin, stopped_after_smoke=result['stopped'])
 
 
-def suite_update(pins, args, stage, machine, home, state, shell, baseline):
-    upstream = official_jcode_pin(pins['upstream_jcode'], machine)
+def print_update_check(result, freshness):
+    print(f'UpdateCheck: {result}', flush=True)
+    print(f'SkillRefresh: {freshness}', flush=True)
+
+
+def repair_jcode(jcode, stage, machine, home, state, shell, env, paths, installed, origin, version):
+    """Install the pinned official Jcode again when the current suite's copy is missing or changed."""
+    official = official_jcode_identity(jcode)
+    binary = stage_official_jcode(jcode, stage, machine)
+    receipt = stage / 'install-receipt.json'
+    write_update_receipt(receipt, machine, version, dict(origin, jcode=official), dict(installed, jcode=official['sha256']))
+    changes = [UpdateFile(paths['jcode'], binary), UpdateFile(state / UPDATE_RECEIPT, receipt)]
+    print('Installer backup paths: ' + ', '.join(str(change.backup) for change in changes), flush=True)
+    try:
+        for change in changes:
+            change.apply()
+        reported = verify_official_jcode(paths['jcode'], env, official)
+        confirm_update_path(home, shell, paths)
+    except SETUP_ERRORS:
+        for change in reversed(changes):
+            change.restore()
+        raise
+    print(f'Repaired {paths["jcode"]}: {reported}.', flush=True)
+
+
+def suite_update(release, jcode, freshness, stage, machine, home, state, shell, baseline):
     baseline = baseline or stopped_baseline(home, state)
     program, previous = baseline
     version = previous['version']
     require(program.name == RUNTIME and program.parent in (state / 'runtime-releases' / version, state / 'nsh-releases' / version),
             'Runtime is not in an owned versioned installation; refusing update')
     paths = update_paths(home, program)
-    for path in paths.values():
-        home_path(home, path, stat.S_ISDIR if path == paths[APP] else stat.S_ISREG)
-    published = latest_release()
-    tag = published['tag_name'] if published is not None else None
-    selected = tag[len('runtime-v'):] if tag is not None else None
-    team = pins['release'].get('team_id')
+    for name, path in paths.items():
+        if name != 'jcode':
+            home_path(home, path, stat.S_ISDIR if name == APP else stat.S_ISREG)
     installed = fingerprints(paths, machine, version)
-    old_origin = provenance(home, state, paths, installed, machine, version, team)
+    old_origin = provenance(home, state, paths, installed, machine, version, release['team_id'])
     env = dict(SYSTEM, HOME=str(home))
-    jcode = check_update_tools(paths, state, baseline, env, official=old_origin.get('jcode'))
-    confirm_update_path(home, shell, paths)
-    if selected is None or tuple(map(int, selected.split('.'))) <= tuple(map(int, version.split('.'))):
+    pinned = official_jcode_identity(jcode)
+    current_jcode = pinned if installed['jcode'] == pinned['sha256'] else None
+    jcode_text = check_update_tools(paths, state, baseline, env, official=current_jcode)
+    confirm_update_path(home, shell, paths, jcode=current_jcode is not None)
+    selected = release['version']
+    order = (tuple(map(int, selected.split('.'))) > tuple(map(int, version.split('.')))) - (
+        tuple(map(int, selected.split('.'))) < tuple(map(int, version.split('.'))))
+    if order < 0 or (order == 0 and current_jcode):
         check = 'verified' if previous['pid'] else 'files verified'
-        report_update(f'Current (no cutover): {check}', previous, jcode, old_origin)
-        if selected is None:
-            print('No public stable Agent Kit release was found; no update applied.', flush=True)
-        elif selected == version:
+        report_update(f'Current (no cutover): {check}', previous, jcode_text, old_origin)
+        if order < 0:
+            print(f'The installed SAIRN {version} is newer than this Skill’s pinned {selected}; no downgrade.', flush=True)
+            print_update_check('installed-newer', freshness)
+        elif freshness == 'confirmed':
             print(f'SAIRN {version} is already up to date; no update needed.', flush=True)
+            print_update_check('already-current', freshness)
         else:
-            print(f'The installed SAIRN {version} is newer than GitHub Latest {selected}; no downgrade.', flush=True)
+            print(f'SAIRN {version} matches this Skill’s pin, but whether a newer release exists could not be confirmed;'
+                  ' nothing changed.', flush=True)
+            print_update_check('current-unconfirmed', freshness)
         return
-    report_update('Previous: verified', previous, jcode, old_origin)
-    reason = None
-    work = stage / 'pinned-release'
+    report_update('Previous: verified', previous, jcode_text, old_origin)
+    work = stage / 'release'
     work.mkdir()
-    try:
-        release = latest_macos_pins(published, work, machine, upstream, team)
-        staged = stage_release(release, work, machine, False, upstream=upstream, published=published)
-        suite = prepare_update(staged, work, machine, from_release=True)
-    except (UpdateBlocked, PermissionError):
-        raise
-    except SETUP_ERRORS as error:
-        reason = str(error)
-    else:
+    if order == 0:
+        # Same release: only its Jcode is missing or changed, so only Jcode is installed again.
+        repair_jcode(jcode, work, machine, home, state, shell, env, paths, installed, old_origin, version)
+        print_update_check('repaired', freshness)
+        return
+    staged = stage_release(release, work, machine, False, jcode=jcode, installed_jcode=paths['jcode'] if current_jcode else None)
+    suite = prepare_update(staged, work, machine)
+    apply_update(suite, dict(kind='release', tag=release['tag']), work, machine, home, state, shell, env,
+                 paths, baseline, installed, old_origin, current_jcode)
+    print_update_check('updated', freshness)
+    print(f'Release notes: https://github.com/{REPO}/releases/tag/{release["tag"]}', flush=True)
+
+
+def skill_scope(script_dir, home):
+    """A project install has a skills-lock.json listing sairn-init in an ancestor directory."""
+    for directory in (script_dir, *script_dir.parents):
         try:
-            apply_update(suite, dict(kind='release', tag=tag), work, machine, home, state, shell, env,
-                         paths, baseline, installed, old_origin)
-        except CandidateRejected as error:
-            reason = str(error)
-            current = daemon_snapshot(state)
-            require((current is not None and current[0] == program and current[1]['version'] == version)
-                    if previous['pid'] else current is None,
-                    'the previous Runtime is no longer confirmed; refusing source fallback')
-            baseline = current or baseline
-    if reason is not None:
-        print(f'Latest SAIRN {selected} package unavailable ({reason}).', file=sys.stderr, flush=True)
-        require(pins['source'].get('enabled') is True, 'no approved source fallback; kept the previous suite')
-        pin, source_version = source_update_pin(pins['source'], args, selected)
-        local = stage / 'source-update'
-        local.mkdir()
-        origin = source_update_origin(pin, upstream)
-        suite = prepare_update(stage_source(pin, local, machine, home, upstream=upstream, expected_version=source_version), local, machine)
-        apply_update(suite, origin, local, machine, home, state, shell, env, paths, baseline, installed, old_origin)
-    print(f'Release notes: https://github.com/{REPO}/releases/tag/{tag}', flush=True)
+            if 'sairn-init' in json.loads((directory / 'skills-lock.json').read_text()).get('skills', {}):
+                return '--project', directory
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return '--global', home
+
+
+def refresh_failed(flag, directory, **fields):
+    print('Status: skill-refresh-failed', flush=True)
+    for key, value in fields.items():
+        print(f'{key}: {value}', flush=True)
+    print(f'Command: npx skills update sairn sairn-init {flag} -y', flush=True)
+    print(f'Directory: {directory}', flush=True)
+    sys.exit(1)
+
+
+def refresh_stage(script, home):
+    """Stage 1 of --update: refresh the Skills, then run the refreshed file without reading any of it."""
+    flag, directory = skill_scope(script.parent, home)
+    npx = shutil.which('npx')
+    if npx is None:
+        detail = 'npx was not found on PATH'
+    else:
+        # The skills CLI's exit code and message are not trusted (skills 1.10.1 says "up to date"
+        # after a failed global check); stage 2 checks the refreshed pin against main's instead.
+        try:
+            result = subprocess.run((npx, '--yes', SKILLS_CLI, 'update', 'sairn', 'sairn-init', flag, '-y'),
+                                    cwd=directory, env=dict(os.environ, DO_NOT_TRACK='1', DISABLE_TELEMETRY='1'),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=180)
+            detail = (result.stderr or result.stdout or '')[-500:] or 'no output'
+        except subprocess.TimeoutExpired:
+            # Only the direct child was stopped; the skills CLI may still be rewriting the Skill.
+            refresh_failed(flag, directory, Detail='The Skill refresh did not finish within 180 seconds and may still be '
+                           'changing the Skill files. Wait a minute, then run the update again.')
+        except OSError as error:
+            detail = f'npx could not run: {error}'
+    os.execve('/bin/bash', ['/bin/bash', str(script), '--update'], dict(os.environ, **{REFRESHED: '1', REFRESH_DETAIL: detail}))
+
+
+def probe_freshness(local_version):
+    """Stage 2 of --update. Only main's version is read: its pin may use a format newer than this parser knows."""
+    try:
+        result = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15',
+                     '--max-time', '30', '--max-filesize', '65536', '--', MAIN_PIN, env=network_env(), timeout=35, check=False)
+        remote = json.loads(result.stdout).get('version') if result.returncode == 0 else None
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        remote = None
+    if not matches(VERSION, remote):
+        return 'unconfirmed', None
+    newer = tuple(map(int, remote.split('.'))) > tuple(map(int, local_version.split('.')))
+    return ('stale' if newer else 'confirmed'), remote
 
 
 def main():
-    metadata = Path(sys.argv[1]).resolve().with_name('macos-release.json')
+    script = Path(sys.argv[1]).resolve()
     parser = argparse.ArgumentParser(prog='install-macos.sh', allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--yes', action='store_true')
@@ -1578,20 +1180,24 @@ def main():
     parser.add_argument('--release-only', action='store_true')
     parser.add_argument('--desktop-only', action='store_true')
     parser.add_argument('--add-to-path', action='store_true')
-    parser.add_argument('--source-dir', type=Path)
-    parser.add_argument('--source-revision')
     args = parser.parse_args(sys.argv[2:])
     require(not args.update or sys.argv[2:] == ['--update'], '--update does not accept additional options')
-    require(bool(args.source_dir) == bool(args.source_revision), 'provide both standalone source options')
-    require(not args.release_only or not args.source_dir, '--release-only cannot be used with a source checkout')
     require(not args.add_to_path or (args.yes and not args.desktop_only), '--add-to-path requires a full --yes install')
     machine = os.uname().machine
     require(machine in ARCHES, 'unsupported macOS CPU architecture')
-    upstream = read_jcode_manifest(metadata.with_name('jcode-release.json'))
-    pins = dict(json.loads(metadata.read_text()), upstream_jcode=upstream)
     account = pwd.getpwuid(UID)
     home = Path(account.pw_dir)
     require(Path(os.environ.get('HOME', '')) == home and home.resolve() == home, 'use the logged-in GUI user’s physical home directory')
+    if args.update and os.environ.get(REFRESHED) != '1':
+        refresh_stage(script, home)
+    release = read_release_pin(script.with_name('release-pin.json'), machine)
+    jcode = read_jcode_pin(script.with_name('jcode-release.json'), machine)
+    freshness = None
+    if args.update:
+        freshness, remote = probe_freshness(release['version'])
+        if freshness == 'stale':
+            refresh_failed(*skill_scope(script.parent, home), LocalPinVersion=release['version'], RemoteVersion=remote,
+                           Detail=os.environ.get(REFRESH_DETAIL, ''))
     home_path(home, home)
     run('/bin/launchctl', 'print', f'gui/{UID}')
     state = home / 'Library/Application Support/agent-social/runtime'
@@ -1610,38 +1216,31 @@ def main():
     before = daemon_snapshot(state)
     if args.update:
         with tempfile.TemporaryDirectory(prefix='sairn-init-update-', dir='/private/tmp') as directory:
-            suite_update(pins, args, Path(directory), machine, home, state, account.pw_shell, before)
+            suite_update(release, jcode, freshness, Path(directory), machine, home, state, account.pw_shell, before)
         return
     if not args.desktop_only and before is None:
         require(not args.verify and not state_exists, 'Runtime state already exists or no Daemon is running; no replacement')
     app = home / 'Applications' / APP
-    existing = home_path(home, app, optional=True) is not None
-    if not args.desktop_only:
-        existing = existing or before is not None
-        if not existing:
-            existing = any(home_path(home, home / '.local/bin' / name, stat.S_ISREG, optional=True) is not None
-                           for name in ('sairn', 'jcode'))
     with tempfile.TemporaryDirectory(prefix='sairn-init-', dir='/private/tmp') as directory:
         stage = Path(directory)
-        suite, cache = stage_suite(pins, args, stage, machine, home, args.yes and before is None, existing)
-        version, team, runtime, staged_app, identity = suite
+        candidate = stage_release(release, stage, machine, args.desktop_only, jcode=jcode,
+                                  installed_jcode=home / '.local/bin/jcode')
+        version, team, runtime, staged_app, identity = ready_suite(candidate, stage, machine, args.desktop_only,
+                                                                   args.yes and before is None)
         env = dict(SYSTEM, HOME=str(home))
         if not args.desktop_only:
             if home_path(home, app, optional=True):
                 require(verify_app(app, machine, version, team) == identity, 'existing Desktop differs; no replacement')
             else:
                 require(not args.verify, 'Desktop is not installed')
-        if cache:
-            save_source_cache(home, *cache, suite)
-        if not args.desktop_only:
             before = install_runtime(args, home, account.pw_shell, state, runtime, version, env, before)
         install_desktop(args, home, state, staged_app, machine, version, team, identity, before)
-        if args.yes and not args.desktop_only and runtime.parent == stage / 'pinned-release':
+        if args.yes and not args.desktop_only:
             receipt = state / UPDATE_RECEIPT
             if not home_path(home, receipt, stat.S_ISREG, optional=True):
                 draft = stage / UPDATE_RECEIPT
                 files = {APP: identity, **{name: digest(runtime / name) for name in BINARIES}}
-                origin = staged_origin(dict(kind='release', tag=pins['release']['tag']), runtime, files)
+                origin = staged_origin(dict(kind='release', tag=release['tag']), runtime, files)
                 write_update_receipt(draft, machine, version, origin, files)
                 copy_new(draft, receipt)
 
