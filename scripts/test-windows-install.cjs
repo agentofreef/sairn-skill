@@ -48,9 +48,9 @@ test('release-only stops before prerequisites when no release is usable', async 
   const build = { ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run') };
   const initial = { runtime: false, desktop: false };
 
-  await assert.rejects(install(ctx, release, build, initial, null, { rejected: 'No complete suite is published.' }),
+  await assert.rejects(install(ctx, release, build, initial, { rejected: 'No complete suite is published.' }),
     /Windows arm64.*No complete suite is published/);
-  await assert.rejects(install(ctx, release, build, initial, null, { plan: { tag: 'runtime-v1.2.3' } }),
+  await assert.rejects(install(ctx, release, build, initial, { plan: { tag: 'runtime-v1.2.3' } }),
     /Windows arm64 \(runtime-v1\.2\.3\).*SHA-256 mismatch: jcode\.exe/);
 });
 

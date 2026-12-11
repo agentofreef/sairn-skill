@@ -121,11 +121,9 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     release: true, releaseVersion: same ? oldVersion : nextVersion, nextDesktopWindow: true, installing: withoutReceipt,
   };
   ctx.ps = (command, vars = {}) => {
-    if (vars.SAIRN_PATH_NEW) {
-      if (config.pathError) throw config.pathError;
-      assert.deepEqual(JSON.parse(Buffer.from(vars.SAIRN_PATH_OLD, 'base64').toString()),
-        { value: config.userPath.raw, machine: config.userPath.machine });
-      config.userPath.raw = config.userPath.expanded = vars.SAIRN_PATH_NEW;
+    if (vars.SAIRN_PATH_BIN) {
+      const rest = (config.userPath.raw ?? '').split(';').filter(part => part.toLowerCase() !== vars.SAIRN_PATH_BIN.toLowerCase()).join(';');
+      config.userPath.raw = config.userPath.expanded = rest ? `${vars.SAIRN_PATH_BIN};${rest}` : vars.SAIRN_PATH_BIN;
       events.push(['path-write', config.userPath.raw]);
       return '';
     }
@@ -139,15 +137,9 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       return JSON.stringify(commands);
     }
     if (vars.SAIRN_DESKTOP_PID) return entries.get(Number(vars.SAIRN_DESKTOP_PID)).owner;
-    if ('SAIRN_DESKTOP_VERSION_FILE' in vars) return version(vars.SAIRN_DESKTOP_VERSION_FILE);
     if (command.includes('Get-Process -Name')) return JSON.stringify([...entries.values()]);
-    if (command.includes('An existing Desktop is registered')) {
-      assert.equal(config.registry.uninstall, null);
-      return '';
-    }
     if (command.includes('function Snapshot')) {
-      if (vars.SAIRN_REGISTRY_BEFORE) {
-        assert.equal(Buffer.from(vars.SAIRN_REGISTRY_BEFORE, 'base64').toString(), JSON.stringify(config.registry));
+      if (vars.SAIRN_REGISTRY_AFTER) {
         config.registry = JSON.parse(Buffer.from(vars.SAIRN_REGISTRY_AFTER, 'base64').toString());
         events.push(['registry-write', config.registry.uninstall?.values.find(entry => entry.name === 'DisplayVersion').value]);
       }
@@ -155,7 +147,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     }
     if ('SAIRN_MOVE_FROM' in vars) {
       if (vars.SAIRN_MOVE_FROM === win32.join(ctx.stage, 'runtime-install') && vars.SAIRN_MOVE_TO === ctx.runtimeDir) config.beforePromote?.();
-      assert.ok(!exists(vars.SAIRN_MOVE_TO));
+      if (exists(vars.SAIRN_MOVE_TO)) throw new Error('Cannot create a file when that file already exists.');
       fs.renameSync(vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO);
       events.push(['move', vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO]);
       return '';
@@ -266,7 +258,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     },
   };
   const build = {
-    ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); config.afterPrerequisites?.(); },
+    ensureRuntimeTools(_, options) { assert.deepEqual(options, config.installing ? undefined : { update: true }); events.push(['prerequisites']); },
   };
   function uninstall({ keepDesktop = false } = {}) {
     fs.renameSync(ctx.runtimeDir, path('fixture-unused-runtime'));
@@ -283,7 +275,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     fs.renameSync(ctx.stateDir, savedState);
     config.installing = true;
     try {
-      return await install(ctx, release, build, { runtime: false, desktop: false }, userPath,
+      return await install(ctx, release, build, { runtime: false },
         config.release ? { plan: { version: config.releaseVersion } } : { rejected: 'public release metadata unavailable' });
     } finally {
       config.installing = false;
@@ -293,8 +285,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   function quitDesktop() {
     for (const [pid, item] of entries) if (item.name === desktop) entries.delete(pid);
   }
-  const run = (freshness = 'confirmed') => update(ctx, release, build, { runtime: exists(ctx.runtimeDir), desktop: exists(ctx.desktopDir) },
-    { ...config.userPath }, { freshness });
+  const run = (freshness = 'confirmed') => update(ctx, release, build, { runtime: exists(ctx.runtimeDir) }, { freshness });
   function previousIntact() {
     assert.deepEqual(config.registry, originalRegistry);
     assert.equal(fs.readFileSync(oldReceiptFile, 'utf8'), JSON.stringify(oldReceipt));
@@ -312,7 +303,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     assert.deepEqual(config.userPath, userPath);
   };
   return { ctx, config, events, checks, run, put, exists, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
-    freshInstall, uninstall, quitDesktop, release, stageOptions };
+    freshInstall, uninstall, quitDesktop, release, stageOptions, userPath };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
@@ -333,7 +324,7 @@ test('updates a running signed suite and records the actual Jcode and exact vers
   assert.ok(config.registry.uninstall);
   assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 1 });
   assert.deepEqual(events.filter(([action]) => action !== 'move').map(([action]) => action),
-    ['probe-console', 'prerequisites', 'probe-console', 'stop-daemon', 'registry-write', 'nsis', 'start', 'start']);
+    ['probe-console', 'prerequisites', 'stop-daemon', 'registry-write', 'nsis', 'start', 'start']);
 });
 
 test('a fresh install produces a release receipt that supports no-op and cutover', async testContext => {
@@ -465,40 +456,44 @@ for (const running of [false, true]) {
   });
 }
 
-for (const change of ['registry', 'path']) {
-  test(`a refused NSIS launch preserves unexpected Desktop ${change} changes`, async t => {
-    const { ctx, config, events, exists, put, run } = fixture(t, { running: false });
-    config.installError = () => {
-      if (change === 'registry') config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
-      else put(ctx.desktopExe, 'not the new installer');
-      throw Object.assign(new Error('Windows refused to launch NSIS.'), { installerNotStarted: true });
+test('a failed update restores SAIRN registry values that changed meanwhile', async t => {
+  for (const when of ['nsis', 'promotion']) {
+    const { config, run, recovered } = fixture(t, { running: false });
+    const fail = () => {
+      config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
+      throw Object.assign(new Error(`The ${when} step failed.`), { installerNotStarted: true });
     };
-    await assert.rejects(run(), /Recovery is unconfirmed.*Desktop path or registry changed/);
-    assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
-    if (change === 'path') assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), 'not the new installer');
-    assert.equal(events.filter(([action]) => action === 'registry-write').length, 1);
-    assert.ok(!events.some(([action, , to]) => action === 'move' && to.includes('candidate-')));
-  });
-}
+    if (when === 'nsis') config.installError = fail;
+    else config.beforePromote = fail;
+    await assert.rejects(run(), new RegExp(`${when} step failed.*Previous suite verified; Daemon still stopped`));
+    recovered();
+  }
+});
 
-for (const change of ['registry', 'runtime']) {
-  test(`failed Runtime promotion leaves unexpected ${change} untouched before NSIS`, async t => {
-    const { ctx, config, events, exists, put, run } = fixture(t, { running: false });
-    const unrelated = win32.join(ctx.runtimeDir, 'unrelated.txt');
-    config.beforePromote = () => {
-      if (change === 'registry') config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
-      else put(unrelated, 'keep');
-      throw new Error('Runtime promotion failed.');
-    };
-    await assert.rejects(run(), /Recovery is unconfirmed.*(?:Desktop path or registry changed|Runtime restore path is occupied)/);
-    if (change === 'registry') assert.equal(config.registry.product.values.at(-1).value, '1033');
-    else assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
-    assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
-    assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
-    assert.equal(events.filter(([action]) => action === 'registry-write').length, 1);
-    assert.ok(!events.some(([action]) => action === 'nsis'));
-  });
-}
+test('rollback never overwrites a Desktop that appeared during the update', async t => {
+  const { ctx, config, exists, put, run } = fixture(t, { running: false });
+  config.installError = () => {
+    put(ctx.desktopExe, 'not the new installer');
+    throw Object.assign(new Error('Windows refused to launch NSIS.'), { installerNotStarted: true });
+  };
+  await assert.rejects(run(), /Recovery is unconfirmed.*Do not retry automatically/);
+  assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), 'not the new installer');
+  assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
+});
+
+test('rollback never overwrites a Runtime path that appeared during the update', async t => {
+  const { ctx, config, events, exists, put, run } = fixture(t, { running: false });
+  const unrelated = win32.join(ctx.runtimeDir, 'unrelated.txt');
+  config.beforePromote = () => {
+    put(unrelated, 'keep');
+    throw new Error('Runtime promotion failed.');
+  };
+  await assert.rejects(run(), /Recovery is unconfirmed.*Runtime restore path is occupied/);
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
+  assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
+  assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
+  assert.ok(!events.some(([action]) => action === 'nsis'));
+});
 
 test('a rejected signed payload is reported after the previous stopped suite was verified', async t => {
   const { ctx, config, events, put, run, recovered } = fixture(t, { running: false });
@@ -587,6 +582,20 @@ test('an update without a SAIRN receipt is the same fresh setup as --install', a
   assert.deepEqual(events.filter(([action]) => ['stop-daemon', 'registry-write'].includes(action)), []);
 });
 
+test('setup keeps a user PATH that changed while it ran and puts the SAIRN bin first', async t => {
+  const { ctx, config, events, run, uninstall, userPath } = fixture(t, { withoutReceipt: true, running: false });
+  uninstall();
+  config.userPath.raw = config.userPath.expanded = 'C:\\Tools';
+  config.startOutcome = item => {
+    if (item.name === desktop) config.userPath.raw = config.userPath.expanded = 'C:\\Tools;C:\\Added';
+  };
+  await run();
+  const expected = `${ctx.binDir};C:\\Tools;C:\\Added`;
+  assert.deepEqual(events.filter(([action]) => action === 'path-write'), [['path-write', expected]]);
+  assert.equal(config.userPath.kind, 'ExpandString');
+  Object.assign(userPath, config.userPath);
+});
+
 test('an update without a SAIRN receipt does not start a Daemon beside an unknown Runtime', async t => {
   const { createProcess, events, run, uninstall } = fixture(t, { withoutReceipt: true, running: false });
   uninstall();
@@ -625,13 +634,6 @@ for (const defect of ['shared console', 'other Desktop', 'unknown Worker', 'bad 
     assert.ok(checks.stages <= 1);
   });
 }
-
-test('rechecks the registry and Daemon immediately before cutover', async t => {
-  const { config, events, run } = fixture(t);
-  config.afterPrerequisites = () => config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' });
-  await assert.rejects(run(), /registry or Daemon changed while preparing/);
-  assert.deepEqual(events.map(([action]) => action), ['probe-console', 'prerequisites']);
-});
 
 test('offers the installed jcode.exe to staging, which keeps it only if it is the pinned binary', async t => {
   const { ctx, run, stageOptions } = fixture(t, { stockInstalled: true });
