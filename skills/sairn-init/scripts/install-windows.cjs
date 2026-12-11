@@ -508,6 +508,37 @@ async function install(ctx, release, build, initial, ready) {
   };
 }
 
+// A process's creation time (FILETIME UTC), or null when it is gone or not this user's to read.
+function processStart(ctx, pid) {
+  return ctx.ps(String.raw`
+    $p=Get-Process -Id ([int]$env:SAIRN_LOCK_PID) -ErrorAction SilentlyContinue
+    if ($p) { try { [string]$p.StartTime.ToFileTimeUtc() } catch { } finally { $p.Dispose() } }
+  `, { SAIRN_LOCK_PID: String(pid) }) || null;
+}
+
+// The setup lock file records its owner. When that process is gone (or its PID now belongs to
+// another process) the lock is stale and is replaced; a lock left after an unconfirmed rollback
+// (`recovery`) is never replaced.
+function acquireLock(ctx, lock) {
+  const owner = () => JSON.stringify({ pid: process.pid, born: processStart(ctx, process.pid) });
+  try { fs.writeFileSync(lock, owner(), { flag: 'wx' }); return; }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  let held;
+  try { held = JSON.parse(fs.readFileSync(lock, 'utf8')); } catch {}
+  if (held?.recovery) throw new Error(`A previous update could not confirm its recovery. Restore it from ${held.recovery}, then delete ${lock}.`);
+  if (!Number.isInteger(held?.pid)) throw new Error(`A setup lock without a readable owner exists at ${lock}. If no setup is running, delete it and retry. No existing state was changed.`);
+  const start = processStart(ctx, held.pid);
+  if (start !== null && start === held.born) throw new Error(`Another SAIRN setup is running (${lock}). No existing state was changed.`);
+  // ponytail: replacing a stale lock is not atomic; two setups started in the same instant could both proceed.
+  fs.rmSync(lock);
+  fs.writeFileSync(lock, owner(), { flag: 'wx' });
+}
+
+function releaseLock(lock, recovery) {
+  if (recovery) fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, recovery }));
+  else fs.rmSync(lock, { force: true });
+}
+
 function parseArgs(args) {
   if (!args.length) return { mode: 'preview' };
   if (args.length === 1 && args[0] === '--update') return { mode: 'update' };
@@ -562,8 +593,7 @@ async function main(args) {
   if (!updating && !ready.plan) throw releaseOnlyError(ctx, ready);
 
   const lock = join(localAppData, 'sairn-install.lock');
-  if (ctx.checkPath(lock, { missing: true })) throw new Error('A setup lock already exists. No existing state was changed.');
-  fs.mkdirSync(lock);
+  acquireLock(ctx, lock);
   try {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     fs.mkdirSync(ctx.stage);
@@ -577,7 +607,7 @@ async function main(args) {
         catch { console.error(`Could not remove the private stage at ${ctx.stage}.`); }
       }
     }
-  } finally { if (!ctx.recoveryDirectory) fs.rmdirSync(lock); }
+  } finally { releaseLock(lock, ctx.recoveryDirectory); }
 }
 
 if (require.main === module) {
@@ -587,4 +617,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { install, update, parseArgs, startProgram, verifyVersions };
+module.exports = { install, update, parseArgs, startProgram, verifyVersions, acquireLock, releaseLock };
