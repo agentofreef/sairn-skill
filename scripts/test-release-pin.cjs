@@ -15,7 +15,6 @@ function validPin() {
   for (const target of ['windows-arm64', 'windows-x64', 'macos-arm64', 'macos-x64']) {
     const names = expectedAssetNames(target);
     targets[target] = {
-      fresh: false,
       runtime: { name: names.runtime, size: 1024, sha256: hash('1') },
       desktop: { name: names.desktop, size: 2048, sha256: hash('2') },
     };
@@ -72,13 +71,13 @@ test('rejects unsafe or mismatched asset names', () => {
   }
 });
 
-test('rejects bad sizes, digests and flags', () => {
+test('rejects bad sizes, digests and the retired fresh flag', () => {
   for (const change of [
     pin => { pin.targets['windows-arm64'].runtime.size = 0; },
     pin => { pin.targets['windows-arm64'].runtime.size = 268435457; },
     pin => { pin.targets['windows-arm64'].runtime.sha256 = 'A'.repeat(64); },
     pin => { pin.targets['windows-arm64'].runtime.sha256 = '1'.repeat(63); },
-    pin => { pin.targets['windows-arm64'].fresh = 'yes'; },
+    pin => { pin.targets['windows-arm64'].fresh = true; },
   ]) {
     const pin = validPin();
     change(pin);

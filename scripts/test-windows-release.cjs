@@ -28,7 +28,7 @@ const uninstallerHash = '9'.repeat(64);
 const uninstallerSigner = 'a'.repeat(64);
 const noticeHash = 'b'.repeat(64);
 
-function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
+function fixture(arch = 'arm64', { hashOnly = false } = {}) {
   const jcodeName = `jcode-windows-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.exe`;
   const jcodeUrl = `https://github.com/1jehuang/jcode/releases/download/${jcodeTag}/${jcodeName}`;
   const jcodeTarget = { name: jcodeName, size: jcodeSize, sha256: jcodeHash, binary_sha256: jcodeHash };
@@ -45,7 +45,6 @@ function fixture(arch = 'arm64', { hashOnly = false, fresh = true } = {}) {
   const pin = parsePin({
     schema: 1, version, bases: releaseBases(version), macosTeamId: null,
     targets: { [`windows-${arch}`]: {
-      fresh,
       runtime: { name: runtimeName, size: runtimeSize, sha256: runtimeHash, ...(hashOnly ? {} : { signerSha256: runtimeSigner }) },
       desktop: {
         name: desktopName, size: desktopSize, sha256: installerHash, uninstallKey: 'SAIRN', appSha256: appHash,
@@ -247,11 +246,11 @@ test('rejects when no location serves the pinned bytes', () => {
   });
 });
 
-test('fresh setup requires an enabled target', () => {
-  const { ctx, pin } = fixture('arm64', { fresh: false });
-  assert.throws(() => releasePlan(ctx, pin), /Fresh setup is not enabled for Windows arm64/);
-  assert.equal(pinnedRelease(ctx, pin).fresh, false);
+test('any target in the pin can be set up, and a missing one is refused', () => {
+  const { ctx, pin } = fixture('arm64');
+  assert.equal(releasePlan(ctx, pin).tag, tag);
   const x64 = fixture('x64');
+  assert.throws(() => releasePlan({ ...x64.ctx, arch: 'arm64' }, x64.pin), /No Windows arm64 package/);
   assert.throws(() => pinnedRelease({ ...x64.ctx, arch: 'arm64' }, x64.pin), /No Windows arm64 package/);
 });
 

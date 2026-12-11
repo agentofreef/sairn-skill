@@ -38,7 +38,7 @@ function addWindowsPins(runtime, desktop, entry = {}) {
   optional(runtime, 'signerSha256', entry.Runtime?.SignerSha256);
 }
 
-export async function buildPin({ version, dir, previous = null, fetchBytes }) {
+export async function buildPin({ version, dir, fetchBytes }) {
   const manifest = JSON.parse(fs.readFileSync(join(dir, 'sairn-release.json'), 'utf8'));
   if (manifest.version !== version) throw new Error(`sairn-release.json describes ${manifest.version}, not ${version}.`);
   const draft = { schema: 1, version, bases: releaseBases(version), macosTeamId: manifest.macos_team_id ?? null, targets: {} };
@@ -47,7 +47,7 @@ export async function buildPin({ version, dir, previous = null, fetchBytes }) {
     const runtime = localAsset(dir, names.runtime);
     const desktop = localAsset(dir, names.desktop);
     if (target.startsWith('windows-')) addWindowsPins(runtime, desktop, manifest.windows?.[target.slice('windows-'.length)]);
-    draft.targets[target] = { fresh: previous?.targets?.[target]?.fresh === true, runtime, desktop };
+    draft.targets[target] = { runtime, desktop };
   }
   const pin = parsePin(draft);
   const mismatches = [];
@@ -77,9 +77,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [version, dir] = process.argv.slice(2);
   try {
     if (!version || !dir) throw new Error('usage: node scripts/write-release-pin.mjs <version> <dir>');
-    let previous = null;
-    try { previous = JSON.parse(fs.readFileSync(pinFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const pin = await buildPin({ version, dir, previous, fetchBytes });
+    const pin = await buildPin({ version, dir, fetchBytes });
     fs.writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`);
     console.log(`Wrote ${pinFile} for ${version}.`);
   } catch (error) {

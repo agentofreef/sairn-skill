@@ -251,20 +251,15 @@ function pinnedPlan(ctx, pin, target) {
   return plan;
 }
 
-// The update target: the version this Skill pins, whatever its fresh-setup state.
+// The version this Skill pins. Any target in the pin can be set up fresh or updated.
 function pinnedRelease(ctx, pin = readPin()) {
   const target = windowsTarget(ctx, pin);
   const tag = `runtime-v${pin.version}`;
-  return { version: pin.version, tag, notes: `${releasePage}/tag/${tag}`, fresh: target.fresh, plan: () => pinnedPlan(ctx, pin, target) };
+  return { version: pin.version, tag, notes: `${releasePage}/tag/${tag}`, plan: () => pinnedPlan(ctx, pin, target) };
 }
 
-// Fresh setup: only targets that passed native acceptance.
 function releasePlan(ctx, pin = readPin()) {
-  const target = windowsTarget(ctx, pin);
-  if (target.fresh !== true) {
-    throw rejected(`Fresh setup is not enabled for Windows ${ctx.arch} in this release pin; native acceptance is pending.`);
-  }
-  return pinnedPlan(ctx, pin, target);
+  return pinnedPlan(ctx, pin, windowsTarget(ctx, pin));
 }
 
 function assertHash(ctx, file, expected) {

@@ -2,7 +2,7 @@
 
 | Platform | Release pin |
 | --- | --- |
-| [Windows 11 ARM64 and x64](setup-windows.md) | [`release-pin.json`](../scripts/release-pin.json). Each target's `fresh` flag enables fresh setup. |
+| [Windows 11 ARM64 and x64](setup-windows.md) | [`release-pin.json`](../scripts/release-pin.json) |
 | [macOS 14+ Apple Silicon and Intel](setup-macos.md) | [macOS setup status](../scripts/macos-release.json) |
 
 ## Windows
@@ -12,7 +12,7 @@ The Skill's `release-pin.json` is the only install input for fresh setup and upd
 - **Downloads.** Packages download from `https://social.foundry-router.online/release/<version>/`. If that fails, they download from `https://github.com/agentofreef/sairn-skill/releases/download/runtime-v<version>/`. Neither location involves the GitHub API.
 - **Updates.** `sairn-init update` refreshes the Skills first, so the pin it reads is the newest one published on `main`. It then checks that against the pin on `main`.
 - **Jcode.** Jcode comes from its own pinned official GitHub release ([`jcode-release.json`](../scripts/jcode-release.json)), and only when no official Jcode is installed.
-- **Fresh setup.** A target that is missing from the pin, or has `fresh: false`, cannot be set up fresh. It can still be updated.
+- **Targets.** Every target in the pin can be set up fresh or updated. A target missing from the pin cannot be installed.
 
 ## macOS
 

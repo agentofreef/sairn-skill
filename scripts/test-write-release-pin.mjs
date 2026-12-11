@@ -53,15 +53,6 @@ test('writes sizes, digests, bases and receipt hashes', async () => {
   assert.equal(pin.macosTeamId, null);
 });
 
-test('keeps fresh flags from the previous pin', async () => {
-  const { dir, files } = releaseDir();
-  const previous = structuredClone(await buildPin({ version, dir, fetchBytes: served(files) }));
-  previous.targets['windows-arm64'].fresh = true;
-  const pin = await buildPin({ version, dir, previous, fetchBytes: served(files) });
-  assert.equal(pin.targets['windows-arm64'].fresh, true);
-  for (const target of targets.slice(1)) assert.equal(pin.targets[target].fresh, false);
-});
-
 test('refuses when a base serves different bytes', async () => {
   const { dir, files } = releaseDir();
   const githubUrl = releaseBases(version)[1] + expectedAssetNames('windows-arm64').runtime;

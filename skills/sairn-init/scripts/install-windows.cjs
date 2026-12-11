@@ -717,13 +717,9 @@ async function update(ctx, release, build, initial, userPath, { freshness = 'unc
   const previous = initial.runtime ? installedSuite(ctx, release) : null;
   const selected = release.pinnedRelease(ctx);
   if (!previous) {
-    const { portable } = checkReleaseInstallPath(ctx, userPath, selected.version);
+    checkReleaseInstallPath(ctx, userPath, selected.version);
     if (!initial.runtime) {
       const baseline = legacyPreflight(ctx, selected.version);
-      // With no portable copy and no registered Desktop there is nothing to update: this is fresh setup.
-      if (!portable && !baseline.digests && !selected.fresh) {
-        throw new Error(`No SAIRN installation was found to update, and fresh setup is not enabled for Windows ${ctx.arch} in this release pin; native acceptance is pending.`);
-      }
       const candidate = stageVerifiedRelease(ctx, release, selected.plan());
       build.ensureRuntimeTools(ctx);
       userPath = registryPath(ctx);
