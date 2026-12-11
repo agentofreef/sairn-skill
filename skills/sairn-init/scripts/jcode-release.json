@@ -3,11 +3,13 @@
   "targets": {
     "macos-arm64": {
       "name": "jcode-macos-aarch64.tar.gz",
+      "size": 60392518,
       "sha256": "678d6e3a8de6c94cbf5cd455520918f6d176c45212ee540e52bb1d5cf1117d9c",
       "binary_sha256": "594bfc4e17c5adde843b2b34809949bed59c84393a8a70b6f8bb139733495e86"
     },
     "macos-x64": {
       "name": "jcode-macos-x86_64.tar.gz",
+      "size": 65459494,
       "sha256": "8c95d6610b92cce1c31dbfd0747ae0c4d1c7da8377f28e1cc1bcbacd4d7a1f81",
       "binary_sha256": "e1e301e0f8027a82ac8c6d4a91b028626cbc1b422f963aef68f7b11ba084dc49"
     },
