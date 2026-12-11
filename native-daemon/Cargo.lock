@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "agent-social-runtime"
-version = "0.2.58"
+version = "0.2.59"
 dependencies = [
  "agent-social-local-ipc",
  "axum",
