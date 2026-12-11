@@ -374,9 +374,12 @@ class InstallerTest(unittest.TestCase):
             with self.subTest(detail=detail), patch.dict(installer.os.environ, environment, clear=True), \
                     patch.object(installer.shutil, 'which', return_value=npx), \
                     patch.object(installer.subprocess, 'run', return_value=result, side_effect=outcome if isinstance(outcome, Exception) else None) as cli, \
+                    patch.object(installer.os, 'chdir') as chdir, \
                     patch.object(installer.os, 'execve', side_effect=SystemExit(0)) as rerun:
                 with self.assertRaises(SystemExit):
                     installer.refresh_stage(script, self.home)
+                # The refresh can replace the Skill directory this run started in, so the re-run starts in home.
+                chdir.assert_called_once_with(self.home)
                 if npx:
                     self.assertEqual(cli.call_args.args[0], (npx, '--yes', 'skills@1.10.1', 'update', 'sairn', 'sairn-init', '--global', '-y'))
                     self.assertEqual((cli.call_args.kwargs['cwd'], cli.call_args.kwargs['timeout']), (self.home, 180))
