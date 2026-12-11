@@ -31,13 +31,13 @@ function assertNative(file, arch) {
   try {
     const header = Buffer.alloc(64);
     if (readSync(handle, header, 0, 64, 0) !== 64 || header.readUInt16LE(0) !== 0x5a4d) {
-      throw Object.assign(new Error(`Not a Windows executable: ${file}`), { candidateRejected: true });
+      throw new Error(`Not a Windows executable: ${file}`);
     }
     const offset = header.readUInt32LE(60);
     if (offset < 64 || offset > fstatSync(handle).size - 6 ||
         readSync(handle, header, 0, 6, offset) !== 6 ||
         header.readUInt32LE(0) !== 0x4550 || header.readUInt16LE(4) !== machines[arch]) {
-      throw Object.assign(new Error(`Not a native Windows ${arch} executable: ${file}`), { candidateRejected: true });
+      throw new Error(`Not a native Windows ${arch} executable: ${file}`);
     }
   } finally { closeSync(handle); }
 }

@@ -142,7 +142,7 @@ function registry(ctx, before, after) {
   });
 }
 
-function verifyRegistry(ctx, snapshot, version, { fromRelease = false, partial = false } = {}) {
+function verifyRegistry(ctx, snapshot, version, { partial = false } = {}) {
   const { uninstall, product } = JSON.parse(snapshot);
   const quoted = file => `"${file}"`;
   const exact = {
@@ -150,7 +150,7 @@ function verifyRegistry(ctx, snapshot, version, { fromRelease = false, partial =
     UninstallString: quoted(join(ctx.desktopDir, 'uninstall.exe')), DisplayIcon: quoted(ctx.desktopExe),
     Publisher: 'agentofreef', MainBinaryName: 'sairn-desktop.exe',
   };
-  if ((fromRelease && !partial && (!Array.isArray(uninstall?.values) || !Array.isArray(product?.values))) || (!fromRelease && uninstall !== null)) {
+  if (!partial && (!Array.isArray(uninstall?.values) || !Array.isArray(product?.values))) {
     throw new Error('The existing Desktop registry is not the supported per-user SAIRN installation.');
   }
   for (const { name, kind, value } of uninstall?.values ?? []) {
@@ -158,7 +158,7 @@ function verifyRegistry(ctx, snapshot, version, { fromRelease = false, partial =
       ['NoModify', 'NoRepair', 'EstimatedSize'].includes(name) && kind === 'DWord' && Number.isInteger(value);
     if (!known) throw new Error('Unexpected value in the SAIRN Desktop uninstall receipt.');
   }
-  if (fromRelease && !partial && !Object.keys(exact).every(name => uninstall.values.some(entry => entry.name === name))) {
+  if (!partial && !Object.keys(exact).every(name => uninstall.values.some(entry => entry.name === name))) {
     throw new Error('The SAIRN Desktop uninstall receipt is incomplete.');
   }
   for (const { name, kind, value } of product?.values ?? []) {
@@ -167,7 +167,7 @@ function verifyRegistry(ctx, snapshot, version, { fromRelease = false, partial =
       throw new Error('The SAIRN Desktop product registry is not the fixed per-user installation.');
     }
   }
-  if (fromRelease && !partial && !product.values.some(entry => entry.name === '')) throw new Error('The SAIRN Desktop product registry is incomplete.');
+  if (!partial && !product.values.some(entry => entry.name === '')) throw new Error('The SAIRN Desktop product registry is incomplete.');
 }
 
 module.exports = { processIdentity, registry, verifyRegistry };
