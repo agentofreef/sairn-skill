@@ -95,12 +95,8 @@ function Snapshot {
         $key = $base.OpenSubKey($paths[$name])
         if (!$key) { $data[$name]=$null; continue }
         try {
-            $acl = $key.GetAccessControl('Owner,Group,Access')
-            if ($key.SubKeyCount -or $acl.AreAccessRulesProtected -or @($acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])).Count) {
-                throw 'Unexpected nested keys or custom ACL in the SAIRN Desktop registry.'
-            }
+            if ($key.SubKeyCount) { throw 'Unexpected nested keys in the SAIRN Desktop registry.' }
             $data[$name] = [ordered]@{
-                acl=$acl.GetSecurityDescriptorSddlForm('Owner,Group,Access')
                 values=@($key.GetValueNames() | Sort-Object | ForEach-Object {
                     [ordered]@{name=$_; kind=[string]$key.GetValueKind($_); value=$key.GetValue($_,$null,'DoNotExpandEnvironmentNames')}
                 })

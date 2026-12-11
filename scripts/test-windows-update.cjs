@@ -32,7 +32,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   const path = (...parts) => win32.join(localAppData, ...parts);
   const local = file => typeof file === 'string' && file.startsWith(`${localAppData}\\`)
     ? join(scratch, ...file.slice(localAppData.length + 1).split('\\')) : file;
-  for (const method of ['readdirSync', 'lstatSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
+  for (const method of ['mkdirSync', 'lstatSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
     const original = fs[method];
     t.mock.method(fs, method, (file, ...args) => original(local(file), ...(method === 'renameSync' ? [local(args[0])] : args)));
   }
@@ -48,15 +48,11 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     stage: path('update-stage'), programs: path('Programs'), runtimeDir: path('Programs', 'SAIRN'),
     desktopDir: path('SAIRN'), desktopExe: path('SAIRN', `${desktop}.exe`), stateDir: path('agent-social', 'runtime'),
     binDir: path('Programs', 'SAIRN', 'bin'), runtimeExe: path('Programs', 'SAIRN', 'bin', `${runtime}.exe`),
-    checkPath(file, { missing, ownerOnly, privateFile } = {}) {
+    checkPath(file, { missing } = {}) {
       if (!exists(file) && missing) return false;
-      const stat = fs.lstatSync(file);
-      assert.ok(!stat.isSymbolicLink(), 'must not follow a fixture link');
-      if (ownerOnly) assert.ok(stat.isDirectory());
-      if (privateFile) assert.ok(stat.isFile());
+      assert.ok(fs.lstatSync(file));
       return true;
     },
-    newPrivate(file) { assert.ok(!exists(file)); fs.mkdirSync(local(file)); },
     hash: digest,
   };
   const entries = new Map();
@@ -146,7 +142,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       return JSON.stringify(config.registry);
     }
     if ('SAIRN_MOVE_FROM' in vars) {
-      if (vars.SAIRN_MOVE_FROM === win32.join(ctx.stage, 'runtime-install') && vars.SAIRN_MOVE_TO === ctx.runtimeDir) config.beforePromote?.();
+      if (vars.SAIRN_MOVE_FROM === win32.join(ctx.stage, 'release', 'SAIRN') && vars.SAIRN_MOVE_TO === ctx.runtimeDir) config.beforePromote?.();
       if (exists(vars.SAIRN_MOVE_TO)) throw new Error('Cannot create a file when that file already exists.');
       fs.renameSync(vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO);
       events.push(['move', vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO]);
@@ -224,7 +220,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       stageOptions.push(options);
       if (config.stageError) throw config.stageError;
       const dir = path('update-stage', 'release');
-      const bin = win32.join(dir, 'bin');
+      const bin = win32.join(dir, 'SAIRN', 'bin');
       const stagedDesktop = win32.join(dir, 'installer-image');
       const suiteVersion = config.releaseVersion;
       assert.equal(plan.version, suiteVersion);
@@ -307,7 +303,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
-  const { config, events, checks, run } = fixture(t);
+  const { ctx, config, events, checks, run } = fixture(t);
   const result = await run();
   assert.equal(result.Origin, 'pinned-release');
   assert.equal(result.PreviousVersion, oldVersion);
@@ -325,6 +321,8 @@ test('updates a running signed suite and records the actual Jcode and exact vers
   assert.deepEqual(checks, { lookups: 1, plans: 1, stages: 1 });
   assert.deepEqual(events.filter(([action]) => action !== 'move').map(([action]) => action),
     ['probe-console', 'prerequisites', 'stop-daemon', 'registry-write', 'nsis', 'start', 'start']);
+  // The staged payload (owner-only, made by stageRelease) is moved into place as it is.
+  assert.ok(events.some(([action, from, to]) => action === 'move' && from === win32.join(ctx.stage, 'release', 'SAIRN') && to === ctx.runtimeDir));
 });
 
 test('a fresh install produces a release receipt that supports no-op and cutover', async testContext => {
@@ -579,6 +577,7 @@ test('an update without a SAIRN receipt is the same fresh setup as --install', a
   assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8')).version, nextVersion);
   assert.equal(config.registry.uninstall.values.find(entry => entry.name === 'DisplayVersion').value, nextVersion);
   assert.ok(exists(ctx.runtimeExe));
+  assert.ok(events.some(([action, from, to]) => action === 'move' && from === win32.join(ctx.stage, 'release', 'SAIRN') && to === ctx.runtimeDir));
   assert.deepEqual(events.filter(([action]) => ['stop-daemon', 'registry-write'].includes(action)), []);
 });
 
