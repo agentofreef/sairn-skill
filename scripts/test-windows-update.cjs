@@ -228,7 +228,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       if (config.latestError) throw config.latestError;
       const version = config.selectedVersion ?? config.releaseVersion;
       const tag = `runtime-v${version}`;
-      return { version, tag, notes: `${notesBase}/${tag}`, fresh: config.fresh === true, plan() {
+      return { version, tag, notes: `${notesBase}/${tag}`, plan() {
         checks.plans++;
         if (config.planError) throw config.planError;
         if (!config.release) throw rejected('Incomplete published platform package.');
@@ -776,14 +776,10 @@ test('an unconfirmed NSIS wait retains the previous install and registry evidenc
     (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-')))));
 });
 
-test('an update with nothing installed is fresh setup, which the pin must enable', async t => {
-  const { config, checks, events, run, preparePortable } = fixture(t, { withoutReceipt: true, running: false });
+test('an update with nothing installed is fresh setup for the pinned target', async t => {
+  const { config, run, preparePortable } = fixture(t, { withoutReceipt: true, running: false });
   preparePortable();
   config.userPath.raw = config.userPath.expanded = config.userPath.raw.split(';').slice(1).join(';');
-  await assert.rejects(run(), /fresh setup is not enabled for Windows x64/);
-  assert.equal(checks.stages, 0);
-  assert.deepEqual(events, []);
-  config.fresh = true;
   assert.equal((await run()).UpdateCheck, 'installed-from-release');
 });
 

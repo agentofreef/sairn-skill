@@ -11,7 +11,6 @@ function pinJson(version) {
   return JSON.stringify({
     schema: 1, version, bases: releaseBases(version), macosTeamId: null,
     targets: { 'windows-arm64': {
-      fresh: false,
       runtime: { name: names.runtime, size: 10, sha256: '1'.repeat(64) },
       desktop: { name: names.desktop, size: 10, sha256: '2'.repeat(64), uninstallKey: 'SAIRN',
         appSha256: '3'.repeat(64), uninstallerSha256: '4'.repeat(64), noticeSha256: '5'.repeat(64) },

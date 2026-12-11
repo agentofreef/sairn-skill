@@ -46,9 +46,9 @@ Windows setup and updates install only the version in `skills/sairn-init/scripts
 1. Build the packages as above.
 2. Upload them to the SAIRN release site with `deploy/release-worker/publish.sh <version> <dir>` from the agent-social repository. It writes `release/<version>/` first, checks every public URL, and only then updates `release/latest/`, which is for people; updaters never use it.
 3. Publish the GitHub Release as above. It is the fallback download location.
-4. On a candidate branch, run `node scripts/write-release-pin.mjs <version> <dir>`. It refuses to write the pin unless both locations serve every package byte for byte. It keeps each target's `fresh` flag.
+4. On a candidate branch, run `node scripts/write-release-pin.mjs <version> <dir>`. It refuses to write the pin unless both locations serve every package byte for byte.
 5. Accept natively: on each Parallels VM, install the Skills from the branch with `npx.cmd skills add https://github.com/agentofreef/sairn-skill/tree/<branch>`, then run setup and `--update`. Apple Silicon hosts run ARM guests, so x64 targets need other hardware.
-6. Set `"fresh": true` for each accepted target, then merge to `main`. Merging is the release: `sairn-init update` refreshes the Skills from `main`, so anything merged there reaches every Windows client at its next update.
+6. After acceptance, merge to `main`. Merging is the release: `sairn-init update` refreshes the Skills from `main`, so anything merged there reaches every Windows client at its next update.
 
 ## Release assets
 

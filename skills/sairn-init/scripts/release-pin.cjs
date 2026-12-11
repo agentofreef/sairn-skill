@@ -79,8 +79,7 @@ function parsePin(value) {
   only(pin.targets, 'targets', targets);
   if (!Object.keys(pin.targets).length) fail('targets must not be empty');
   for (const [target, entry] of Object.entries(pin.targets)) {
-    only(entry, target, ['fresh', 'runtime', 'desktop']);
-    if (typeof entry.fresh !== 'boolean') fail(`${target}.fresh must be true or false`);
+    only(entry, target, ['runtime', 'desktop']);
     const names = expectedAssetNames(target);
     const windows = target.startsWith('windows-');
     asset(entry.runtime, names.runtime, `${target}.runtime`, { windows, receipt: false });

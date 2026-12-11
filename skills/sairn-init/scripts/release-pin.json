@@ -8,7 +8,6 @@
   "macosTeamId": null,
   "targets": {
     "windows-arm64": {
-      "fresh": true,
       "runtime": {
         "name": "sairn-runtime-windows-arm64.zip",
         "size": 6730115,
@@ -25,7 +24,6 @@
       }
     },
     "windows-x64": {
-      "fresh": false,
       "runtime": {
         "name": "sairn-runtime-windows-x64.zip",
         "size": 7081155,
@@ -42,7 +40,6 @@
       }
     },
     "macos-arm64": {
-      "fresh": false,
       "runtime": {
         "name": "sairn-runtime-macos-arm64.tar.gz",
         "size": 7661394,
@@ -55,7 +52,6 @@
       }
     },
     "macos-x64": {
-      "fresh": false,
       "runtime": {
         "name": "sairn-runtime-macos-x64.tar.gz",
         "size": 8110801,
