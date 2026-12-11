@@ -28,7 +28,7 @@ After signing in, open **Devices → Local model** in Desktop to see the provide
 
 ## Upgrade Agent Kit
 
-Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command, and it runs only when asked. On Windows it first refreshes the sairn and sairn-init Skills, then installs the version they pin from SAIRN's release site, with GitHub as the fallback, and keeps your installed Jcode. On macOS it checks the latest public stable GitHub Release in `agentofreef/sairn-skill`. Either way it reports the verified previous and installed versions and what changed in that release, or why nothing changed. A failed check or unusable package is not “already up to date.”
+Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command, and it runs only when asked. On Windows it first refreshes the sairn and sairn-init Skills, then installs the version they pin from SAIRN's release site, with GitHub as the fallback, and keeps your installed Jcode while it is the pinned official build. On macOS it checks the latest public stable GitHub Release in `agentofreef/sairn-skill`. Either way it reports the verified previous and installed versions and what changed in that release, or why nothing changed. A failed check or unusable package is not “already up to date.”
 
 **Older Skill only:** Refresh the Skills once to get the current updater. On Windows you never need to refresh them again; the update does it.
 
