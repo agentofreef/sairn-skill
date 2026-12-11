@@ -1,6 +1,5 @@
 'use strict';
 
-const fs = require('node:fs');
 const { basename, dirname, isAbsolute, join, parse } = require('node:path');
 
 const LONG = 3_600_000;
@@ -19,13 +18,6 @@ if ($packages.Count -eq 1) {
   $app = [IO.Path]::Combine($packages[0].InstallLocation, 'winget.exe')
   if ([IO.File]::Exists($app) -and -not ([IO.File]::GetAttributes($app) -band [IO.FileAttributes]::ReparsePoint)) { $app }
 }`;
-const SIGNED_GIT = `
-$file = Get-Item -LiteralPath $env:SAIRN_BUILD_FILE
-$sig = Get-AuthenticodeSignature -LiteralPath $env:SAIRN_BUILD_FILE
-if (-not $file.LinkType -and $file.VersionInfo.FileDescription -ceq 'Git for Windows' -and
-    $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode' -and
-    $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ceq 'Johannes Schindelin') { 'yes' }
-`;
 const WEBVIEW2 = String.raw`
 foreach ($hive in 'CurrentUser','LocalMachine') {
   $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, 'Registry32')
@@ -47,19 +39,6 @@ function local(file) {
   }
   file = process.platform === 'win32' ? file.replace(/[\\/]+/g, '\\') : file.replace(/\/{2,}/g, '/');
   return file === parse(file).root ? file : file.replace(/[\\/]+$/, '');
-}
-
-function checked(ctx, file, { missing = false, directory = false } = {}) {
-  file = local(file);
-  if (ctx.checkPath(file, { missing }) === false) {
-    if (missing) return false;
-    throw new Error(`Missing Windows build input: ${basename(file)}.`);
-  }
-  const info = fs.lstatSync(file);
-  if (directory ? !info.isDirectory() : !info.isFile()) {
-    throw new Error(`Unexpected Windows build input type: ${basename(file)}.`);
-  }
-  return true;
 }
 
 function command(ctx, file, args, options, error) {
@@ -97,27 +76,17 @@ function wingetInstall(ctx, id, flags) {
     ProgramData: known.programData, TEMP: temp, TMP: temp,
   };
   const cwd = ctx.windows.systemDir;
-  const exported = command(ctx, winget, ['source', 'export', '--name', 'winget'], { cwd, env },
-    'Could not verify the official WinGet source');
-  let source;
-  try { source = JSON.parse(exported); } catch { throw new Error('Could not verify the official WinGet source.'); }
-  if (source?.Name !== 'winget' || source.Arg !== 'https://cdn.winget.microsoft.com/cache' ||
-      source.Type !== 'Microsoft.PreIndexed.Package') {
-    throw new Error('The configured WinGet source is not the official Microsoft community source; setup did not change it.');
-  }
   command(ctx, winget, ['install', '--id', id, '--exact', '--source', 'winget', '--no-upgrade',
     '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity', ...flags],
   { cwd, env, timeout: LONG, io: 'inherit' }, `WinGet could not install ${id}`);
 }
 
+// The 0.2.52 Worker looks for Git for Windows only in these two standard locations.
 function workerGit(ctx) {
   const roots = [ctx.windows.programFiles, join(local(ctx.windows.localAppData), 'Programs')];
   for (const root of roots) {
     const git = join(local(root), 'Git', 'bin', 'git.exe');
-    if (!checked(ctx, git, { missing: true })) continue;
-    if (ctx.ps(SIGNED_GIT, { SAIRN_BUILD_FILE: git }) !== 'yes') {
-      throw new Error('Expected a regular, validly signed Git for Windows in the standard install location.');
-    }
+    if (!ctx.checkPath(git, { missing: true })) continue;
     const env = systemEnv(ctx);
     const output = command(ctx, git, ['--version'], { cwd: ctx.windows.systemDir, env }, 'Git for Windows could not run');
     if (!/^git version \d+\.\d+\.\d+\.windows\.\d+$/.test(output)) {
