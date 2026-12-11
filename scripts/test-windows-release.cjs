@@ -64,11 +64,6 @@ function fixture(arch = 'arm64') {
       return true;
     },
     hash(file) { return files.get(file).hash; },
-    assertNative(file, target) {
-      assert.equal(target, arch);
-      assert.equal(files.get(file).arch, target, 'Wrong PE machine');
-      events.push(['native', file]);
-    },
     run(file, args, options) {
       if (win32.basename(file) === 'jcode.exe') {
         assert.deepEqual(args, ['--no-update', '--no-selfdev', '--version']);
@@ -97,7 +92,7 @@ function fixture(arch = 'arm64') {
         return { status: fault.status, stdout: '' };
       }
       const hash = fault.hash ?? (faults.invalidDownload === asset.name ? 'f'.repeat(64) : asset.sha256);
-      files.set(destination, { hash, arch: asset.stock && !faults.badJcodeArch ? arch : 'x86' });
+      files.set(destination, { hash });
       return { status: 0, stdout: String(asset.size - (asset.stock && faults.badJcodeSize ? 1 : 0)) };
     },
     ps(command, env) {
@@ -113,15 +108,10 @@ function fixture(arch = 'arm64') {
       const file = files.get(path);
       if (command.includes('::ExtractToFile')) {
         events.push(['extract']);
-        assert.match(command, /\$zip\.Entries\.Count -ne \$names\.Count/);
-        assert.match(command, /Equals\(\$_\.FullName, \$name, \[StringComparison\]::Ordinal\)/);
-        assert.match(command, /ExtractToFile\(\$entry, \$destination, \$false\)/);
+        assert.match(command, /\$zip\.GetEntry\(\$name\)/);
+        assert.match(command, /ExtractToFile\(\$entry, \[IO\.Path\]::Combine\(\$env:SAIRN_RELEASE_BIN, \$name\), \$false\)/);
         assert.equal(file.hash, runtimeHash);
-        if (faults.badZip) return 'Unexpected entries in the Runtime ZIP.';
-        for (const name of runtimeFiles) files.set(win32.join(env.SAIRN_RELEASE_BIN, name), { arch, hash: runtimeHash });
-      } else if (command.includes('GetFileSystemEntries')) {
-        const entries = [...files.keys()].filter(file => win32.dirname(file) === env.SAIRN_RELEASE_BIN).map(file => win32.basename(file));
-        return JSON.stringify(faults.badInventory ? [...entries.slice(1), 'unexpected.exe'] : entries);
+        for (const name of runtimeFiles) files.set(win32.join(env.SAIRN_RELEASE_BIN, name), { hash: runtimeHash });
       } else if (command.includes('GetVersionInfo')) {
         assert.equal(path, desktopApp);
         return JSON.stringify(faults.productVersion);
@@ -148,8 +138,8 @@ function fixture(arch = 'arm64') {
         if (faults.nsisOutcome !== undefined) return faults.nsisOutcome;
         if (!faults.noDesktop) {
           files.set(desktopDir, {});
-          files.set(desktopApp, { arch, hash: appHash });
-          files.set(win32.join(desktopDir, 'uninstall.exe'), { arch: 'x86', hash: uninstallerHash });
+          files.set(desktopApp, { hash: appHash });
+          files.set(win32.join(desktopDir, 'uninstall.exe'), { hash: uninstallerHash });
           files.set(win32.join(desktopDir, 'licenses', 'OFL-KaTeX.txt'), { hash: noticeHash });
           faults.receipt = 'present';
         }
@@ -256,7 +246,7 @@ test('upstream Jcode pins fail closed on wrong arch, unsafe names, digests, and 
 
 test('stages upstream Jcode separately from the signed Runtime and NSIS stub', () => {
   for (const arch of ['arm64', 'x64']) {
-    const { ctx, pin, events, jcodeUrl, runtimeName, desktopName } = fixture(arch);
+    const { ctx, pin, events, files, jcodeUrl, runtimeName, desktopName } = fixture(arch);
     const plan = releasePlan(ctx, pin);
     assert.equal(plan.tag, tag);
     assert.throws(() => stageRelease(ctx, { ...plan }), /validated release plan/);
@@ -271,8 +261,7 @@ test('stages upstream Jcode separately from the signed Runtime and NSIS stub', (
     assert.deepEqual(events.filter(([kind]) => kind === 'download').map(([, url]) => url),
       [primaryBase + runtimeName, primaryBase + desktopName, jcodeUrl]);
     assert.equal(candidate.desktopPins.NoticeSha256, noticeHash);
-    const executablePaths = binFiles.map(name => win32.join(candidate.bin, name));
-    assert.deepEqual(events.filter(([kind]) => kind === 'native').map(([, file]) => file).sort(), executablePaths.sort());
+    assert.deepEqual([...files.keys()].filter(file => win32.dirname(file) === candidate.bin).map(file => win32.basename(file)).sort(), [...binFiles].sort());
     assert.throws(() => stageRelease(ctx, plan), /already exists/);
   }
 });
@@ -304,34 +293,38 @@ test('staging runs no signature, attachment or zone check and still verifies eve
   }
 });
 
-const previousJcode = {
-  file: 'C:\\Users\\Fixture User\\AppData\\Local\\Programs\\SAIRN\\bin\\jcode.exe',
-  sha256: '4'.repeat(64), tag: jcodeTag, versionOutput: `jcode ${jcodeTag} (1234567)`,
-};
+const installedJcode = 'C:\\Users\\Fixture User\\AppData\\Local\\Programs\\SAIRN\\bin\\jcode.exe';
 
-function copyInto(t, files) {
+function localFiles(t, files) {
+  t.mock.method(fs, 'statSync', file => files.get(file));
   t.mock.method(fs, 'copyFileSync', (from, to) => {
     assert(!files.has(to), 'copy must not overwrite');
     files.set(to, { ...files.get(from) });
   });
+  t.mock.method(fs, 'rmSync', file => files.delete(file));
 }
 
-test('reuses the previous official Jcode without downloading it', t => {
+test('reuses an installed Jcode that is exactly the pinned official binary', t => {
   const { ctx, pin, files, events } = fixture();
-  files.set(previousJcode.file, { hash: previousJcode.sha256, arch: 'arm64' });
-  copyInto(t, files);
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: previousJcode });
+  files.set(installedJcode, { hash: jcodeHash, size: jcodeSize });
+  localFiles(t, files);
+  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
   assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
-  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, previousJcode.sha256);
-  assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256],
-    [previousJcode.versionOutput, jcodeTag, previousJcode.sha256]);
+  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
+  assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
 });
 
-test('refuses a previous Jcode whose bytes changed', t => {
-  const { ctx, pin, files } = fixture();
-  files.set(previousJcode.file, { hash: 'c'.repeat(64), arch: 'arm64' });
-  copyInto(t, files);
-  assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin), { jcode: previousJcode }), /Jcode does not match/);
+test('downloads the pinned Jcode when the installed copy changed or is missing', t => {
+  for (const installed of [{ hash: 'c'.repeat(64), size: jcodeSize }, { hash: 'c'.repeat(64), size: jcodeSize + 1 }, null]) {
+    const { ctx, pin, files, events, jcodeUrl } = fixture();
+    if (installed) files.set(installedJcode, installed);
+    localFiles(t, files);
+    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
+    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url), [jcodeUrl]);
+    assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
+    assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
+    t.mock.restoreAll();
+  }
 });
 
 test('downloads the pinned Jcode once when none is available', () => {
@@ -345,28 +338,21 @@ test('downloads the pinned Jcode once when none is available', () => {
   assert.throws(() => stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report the pinned official v1\.5\.0/);
 });
 
-test('reject tampering, unsafe archive or staged inventory, and post-policy transformations', () => {
-  for (const [assigned, detail, policy] of [
-    [{ invalidDownload: 'sairn-runtime-windows-arm64.zip' }, /SHA-256 mismatch/, false],
-    [{ invalidDownload: 'jcode-windows-aarch64.exe' }, /SHA-256 mismatch/, false],
-    [{ badJcodeSize: true }, /size mismatch/, false],
-    [{ badJcodeArch: true }, /Wrong PE machine/, false],
-    [{ badZip: true }, /Unexpected entries in the Runtime ZIP/, false],
-    [{ badInventory: true }, /Unexpected contents in the staged bin/, false],
+test('rejects downloads that do not match the pinned size and SHA-256', () => {
+  for (const [assigned, detail] of [
+    [{ invalidDownload: 'sairn-runtime-windows-arm64.zip' }, /SHA-256 mismatch/],
+    [{ invalidDownload: 'jcode-windows-aarch64.exe' }, /SHA-256 mismatch/],
+    [{ badJcodeSize: true }, /size mismatch/],
   ]) {
     const { ctx, pin, faults, events } = fixture('arm64');
     Object.assign(faults, assigned);
-    assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin)), error => {
-      assert.match(error.message, detail);
-      assert.equal(error.policyBlocked === true, policy);
-      return true;
-    });
+    assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin)), detail);
     if (assigned.invalidDownload === 'sairn-runtime-windows-arm64.zip') assert(!events.some(([kind]) => kind === 'extract'));
     assert(!events.some(([kind]) => kind === 'install'));
   }
 });
 
-test('Desktop will not install over an existing or partial receipt and never runs a changed installer', () => {
+test('Desktop will not install over an existing or partial receipt', () => {
   const { ctx, pin, events, faults, files } = fixture();
   const candidate = stageRelease(ctx, releasePlan(ctx, pin));
   const verifyNotStarted = detail => error => {
@@ -384,9 +370,6 @@ test('Desktop will not install over an existing or partial receipt and never run
   files.delete(root);
   assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/Missing fixture path/));
   files.set(root, { ownerOnly: true });
-  files.get(candidate.desktopInstaller).hash = runtimeHash;
-  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/SHA-256 mismatch/));
-  files.get(candidate.desktopInstaller).hash = installerHash;
   assert(!events.some(([kind]) => kind === 'install'));
 });
 

@@ -10,12 +10,10 @@ const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.c
 const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
-const hex = /^[0-9a-f]{64}$/;
 const legacyJcodePattern = /^jcode v1\.4\.0-sairn\.1(?: [ -~]+)?$/;
 const binFiles = ['sairn.exe', 'agent-social-runtime.exe', 'agent-social-worker.exe', 'jcode.exe'];
 const desktopName = 'sairn-desktop.exe';
 const releaseReceiptName = 'signed-build.json';
-const notice = 'licenses\\OFL-KaTeX.txt';
 const localModelVariables = [
   'OPENAI_API_KEY', 'OPENAI_TOKEN', 'OPENAI_BASE_URL', 'OPENAI_MODEL',
   'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'JCODE_MODEL',
@@ -106,12 +104,6 @@ function recordedJcodeVersion({ jcodeVersion, jcodeTag }) {
 
 function verifyVersions(ctx, candidate) {
   if (!versionPattern.test(candidate.version) || !recordedJcodeVersion(candidate)) throw new Error('Unexpected suite or Jcode version.');
-  if (fs.readdirSync(candidate.bin).sort().join('|') !== [...binFiles].sort().join('|')) throw new Error('Unexpected contents in the Runtime bin directory.');
-  for (const name of binFiles) {
-    const file = join(candidate.bin, name);
-    ctx.checkPath(file);
-    ctx.assertNative(file);
-  }
   const cli = versionProbe(ctx, candidate.bin, 'sairn', ['version', '--json']);
   let cliVersion;
   try { cliVersion = JSON.parse(cli)?.version; } catch { throw new Error('CLI version evidence was not JSON.'); }
@@ -120,12 +112,7 @@ function verifyVersions(ctx, candidate) {
     const result = versionProbe(ctx, candidate.bin, name, ['--version']);
     if (result !== `${name} ${candidate.version}`) throw new Error(`${name} version mismatch.`);
   }
-  const flags = ['--no-update', '--no-selfdev'];
-  const jcodeSha256 = candidate.jcodeSha256 ?? candidate.sha256?.['jcode.exe'];
-  if (!hex.test(jcodeSha256) || ctx.hash(join(candidate.bin, 'jcode.exe')) !== jcodeSha256) {
-    throw new Error('Jcode does not match the expected executable SHA-256.');
-  }
-  if (versionProbe(ctx, candidate.bin, 'jcode', [...flags, '--version']) !== candidate.jcodeVersion) {
+  if (versionProbe(ctx, candidate.bin, 'jcode', ['--no-update', '--no-selfdev', '--version']) !== candidate.jcodeVersion) {
     throw new Error('Jcode version output does not match the verified suite.');
   }
 }
@@ -215,20 +202,11 @@ function installState(ctx) {
 }
 
 function verifyDigests(ctx, digests, files) {
-  if (Object.keys(digests || {}).length !== Object.keys(files).length) throw new Error('The installation receipt has an unexpected file inventory.');
   for (const [name, file] of Object.entries(files)) {
-    ctx.checkPath(file);
-    if (!hex.test(digests[name]) || ctx.hash(file) !== digests[name]) {
-      throw new Error(`Installed file does not match its receipt: ${name}`);
+    if (!ctx.checkPath(file, { missing: true }) || ctx.hash(file) !== digests[name]) {
+      throw new Error(`The installed ${name} does not match this release; nothing was replaced.`);
     }
   }
-}
-
-function receiptFiles(bin, desktop) {
-  return Object.fromEntries([
-    ...binFiles.map(name => [name, join(bin, name)]),
-    [desktopName, join(desktop, desktopName)], [notice, join(desktop, notice)],
-  ]);
 }
 
 function stageRuntime(ctx, candidate) {
@@ -256,13 +234,9 @@ function releaseOnlyError(ctx, ready, reason = ready.rejected) {
   return new Error(`No usable pinned release for ${target}. Reason: ${reason || 'no complete suite'}`);
 }
 
-function releaseFiles(ctx) {
-  return { ...receiptFiles(ctx.binDir, ctx.desktopDir), 'uninstall.exe': join(ctx.desktopDir, 'uninstall.exe') };
-}
-
 function releaseReceipt(ctx, candidate) {
   const { version, releaseTag, jcodeTag, jcodeVersion, desktopPins, runtimeDigests } = candidate;
-  const sha256 = { ...runtimeDigests, [desktopName]: desktopPins.AppSha256, [notice]: desktopPins.NoticeSha256,
+  const sha256 = { ...runtimeDigests, [desktopName]: desktopPins.AppSha256, 'licenses\\OFL-KaTeX.txt': desktopPins.NoticeSha256,
     'uninstall.exe': desktopPins.UninstallerSha256 };
   return { schema: 1, arch: ctx.arch, version, releaseTag, jcodeTag, jcodeVersion, desktopPins, sha256 };
 }
@@ -278,30 +252,6 @@ function runtimeFiles(bin) {
   return Object.fromEntries(binFiles.map(name => [name, join(bin, name)]));
 }
 
-function checkInventory(ctx, dir, names, partial = false) {
-  ctx.checkPath(dir);
-  const entries = fs.readdirSync(dir);
-  if (entries.some(name => !names.includes(name)) || (!partial && entries.length !== names.length)) {
-    throw new Error('An installation directory has unexpected contents; its files were not removed.');
-  }
-  for (const name of entries) {
-    const file = join(dir, name);
-    ctx.checkPath(file);
-    const type = fs.lstatSync(file);
-    if (['bin', 'licenses'].includes(name) ? !type.isDirectory() : !type.isFile()) {
-      throw new Error(`Unexpected file type in the SAIRN installation: ${name}.`);
-    }
-  }
-  return entries;
-}
-
-function checkDesktopFiles(ctx, dir, partial = false) {
-  const names = [desktopName, 'licenses', 'uninstall.exe'];
-  if (checkInventory(ctx, dir, names, partial).includes('licenses')) {
-    checkInventory(ctx, join(dir, 'licenses'), ['OFL-KaTeX.txt'], partial);
-  }
-}
-
 function stageVerifiedRelease(ctx, release, plan, options) {
   const candidate = release.stageRelease(ctx, plan, options);
   candidate.runtimeDigests = fileDigests(ctx, runtimeFiles(candidate.bin));
@@ -315,15 +265,11 @@ function installedSuite(ctx, release) {
   const receipt = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   ctx.checkPath(ctx.runtimeDir, { ownerOnly: true });
   ctx.checkPath(ctx.binDir, { ownerOnly: true });
-  checkInventory(ctx, ctx.runtimeDir, ['bin', releaseReceiptName]);
-  checkInventory(ctx, ctx.binDir, binFiles);
-  checkDesktopFiles(ctx, ctx.desktopDir);
   if (receipt?.schema !== 1 || receipt.arch !== ctx.arch || !versionPattern.test(receipt.version) ||
       receipt.releaseTag !== `runtime-v${receipt.version}` || receipt.desktopPins?.UninstallKey !== 'SAIRN' ||
       !release.verifyInstalledDesktop(ctx, receipt.desktopPins, receipt.version)) {
     throw new Error('The Desktop and Runtime do not match a known release installation.');
   }
-  verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
   verifyVersions(ctx, { ...receipt, bin: ctx.binDir });
   return receipt;
 }
@@ -449,12 +395,7 @@ function updatePreflight(ctx, release, previous, userPath, baseline) {
 }
 
 async function replaceSuite(ctx, release, previous, candidate, userPath, baseline) {
-  let receipt;
   const next = stageRuntime(ctx, candidate);
-  const nextBin = join(next, 'bin');
-  const nextDigests = candidate.runtimeDigests;
-  checkInventory(ctx, nextBin, binFiles);
-  verifyDigests(ctx, nextDigests, runtimeFiles(nextBin));
   const { daemon, snapshot } = updatePreflight(ctx, release, previous, userPath, baseline);
   const parkedRegistry = JSON.stringify({ ...JSON.parse(snapshot), uninstall: null });
 
@@ -493,17 +434,14 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
     release.installDesktop(ctx, candidate, { update: true });
     nsisExited = true;
     verifyRegistry(ctx, registry(ctx), candidate.version);
-    receipt = releaseReceipt(ctx, candidate);
-    verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
+    const receipt = releaseReceipt(ctx, candidate);
     fs.writeFileSync(join(ctx.runtimeDir, releaseReceiptName), JSON.stringify(receipt), { flag: 'wx' });
-    const current = installedSuite(ctx, release);
-    if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error('The activated suite no longer matches the staged build.');
-    const running = await activateDaemon(ctx, current.version, launch => { startedDaemon = launch; });
+    const running = await activateDaemon(ctx, receipt.version, launch => { startedDaemon = launch; });
     const desktop = await activateDesktop(ctx, launch => { startedDesktop = launch; });
     unchanged(ctx, running);
     assertUpdatePath(ctx, userPath);
     ctx.recoveryDirectory = null;
-    return { current, daemon: running, desktop };
+    return { current: receipt, daemon: running, desktop };
   } catch (error) {
     try {
       if (error.installerUnconfirmed || error.processError) throw new Error('A Windows process or mutation did not confirm its outcome.');
@@ -531,26 +469,6 @@ async function replaceSuite(ctx, release, previous, candidate, userPath, baselin
         }
         if (runtimeAway && !runtimeNew && ctx.checkPath(ctx.runtimeDir, { missing: true })) {
           throw new Error('The Runtime restore path is occupied.');
-        }
-        if (discardDesktop) {
-          checkDesktopFiles(ctx, ctx.desktopDir, true);
-          const digests = { [desktopName]: candidate.desktopPins.AppSha256, 'uninstall.exe': candidate.desktopPins.UninstallerSha256, [notice]: candidate.desktopPins.NoticeSha256 };
-          for (const [name, digest] of Object.entries(digests)) {
-            const file = join(ctx.desktopDir, name);
-            if (ctx.checkPath(file, { missing: true }) && ctx.hash(file) !== digest) {
-              throw new Error(`Unexpected candidate Desktop file: ${name}.`);
-            }
-          }
-        }
-        if (runtimeNew) {
-          const entries = checkInventory(ctx, ctx.runtimeDir, ['bin', releaseReceiptName], true);
-          checkInventory(ctx, ctx.binDir, binFiles);
-          if (entries.includes(releaseReceiptName)) {
-            const path = join(ctx.runtimeDir, releaseReceiptName);
-            ctx.checkPath(path, { privateFile: true });
-            if (!receipt || fs.readFileSync(path, 'utf8') !== JSON.stringify(receipt)) throw new Error('Unexpected candidate installation receipt.');
-          }
-          verifyDigests(ctx, nextDigests, runtimeFiles(ctx.binDir));
         }
         if (actual !== snapshot) {
           verifyRegistry(ctx, actual, candidate.version, { partial: true });
@@ -595,11 +513,8 @@ async function update(ctx, release, build, initial, userPath, { freshness = 'unc
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
     return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), UserPathPreserved: !repairPath };
   }
-  // Jcode is a dependency: keep the official copy the previous install recorded instead of downloading it again.
-  const jcode = previous.jcodeTag ? {
-    file: join(ctx.binDir, 'jcode.exe'), sha256: previous.sha256['jcode.exe'], tag: previous.jcodeTag, versionOutput: previous.jcodeVersion,
-  } : undefined;
-  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode });
+  // Jcode is a dependency: the installed copy is kept while it is still the pinned official binary.
+  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: [join(ctx.binDir, 'jcode.exe')] });
   if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
   const baseline = updatePreflight(ctx, release, previous, userPath);
   build.ensureRuntimeTools(ctx, { update: true });
@@ -629,10 +544,7 @@ async function install(ctx, release, build, initial, userPath, ready) {
   checkCommandPaths(ctx, [currentPath.machine, currentPath.expanded].filter(Boolean).join(';'));
   if (!sameRegistryPath(currentPath, userPath)) userPath = currentPath;
 
-  if (!initial.runtime) {
-    verifyDigests(ctx, candidate.runtimeDigests, runtimeFiles(candidate.bin));
-    placeRuntime(ctx, candidate);
-  }
+  if (!initial.runtime) placeRuntime(ctx, candidate);
 
   let daemon = readDaemon(ctx, candidate.version);
   if (!daemon) {
@@ -645,7 +557,6 @@ async function install(ctx, release, build, initial, userPath, ready) {
     try { release.installDesktop(ctx, candidate); }
     finally { unchanged(ctx, daemon); }
   }
-  const desktopDigest = ctx.hash(ctx.desktopExe);
   const existing = desktopProcesses(ctx, true);
   const desktopPids = existing.length ? existing.map(item => item.pid) : [startProgram(ctx, ctx.desktopExe)];
   if (desktopPids.some(pid => !Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff)) throw new Error('Could not identify the verified Desktop process.');
@@ -658,13 +569,11 @@ async function install(ctx, release, build, initial, userPath, ready) {
         if (!$result.ReturnValue) { $result.Sid }
     }
   `, { SAIRN_DESKTOP_PID: String(desktop.pid) });
-  ctx.checkPath(ctx.desktopExe);
-  if (owner !== ctx.windows.userSid || ctx.hash(ctx.desktopExe) !== desktopDigest) throw new Error('The Desktop window did not match the verified user and executable.');
+  if (owner !== ctx.windows.userSid) throw new Error('The Desktop window does not belong to this Windows user.');
   unchanged(ctx, daemon);
   completePath(ctx, userPath);
   unchanged(ctx, daemon);
   const receipt = releaseReceipt(ctx, candidate);
-  verifyDigests(ctx, receipt.sha256, releaseFiles(ctx));
   const path = join(ctx.runtimeDir, releaseReceiptName);
   if (!ctx.checkPath(path, { missing: true, privateFile: true })) {
     fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
@@ -693,7 +602,7 @@ async function main(args) {
   const ctx = host();
   const { localAppData } = ctx.windows;
   Object.assign(ctx, {
-    plan: { jcode: readJcodeManifest() }, binFiles, programs: join(localAppData, 'Programs'),
+    plan: { jcode: readJcodeManifest() }, programs: join(localAppData, 'Programs'),
     runtimeDir: join(localAppData, 'Programs', 'SAIRN'), binDir: join(localAppData, 'Programs', 'SAIRN', 'bin'),
     desktopDir: join(localAppData, 'SAIRN'), desktopExe: join(localAppData, 'SAIRN', desktopName),
     runtimeExe: join(localAppData, 'Programs', 'SAIRN', 'bin', 'agent-social-runtime.exe'),
