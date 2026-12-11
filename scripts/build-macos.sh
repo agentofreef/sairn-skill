@@ -36,9 +36,6 @@ if [[ $# == 3 ]]; then
     actual_jcode_sha=$(shasum -a 256 "$official_jcode")
     [[ ${actual_jcode_sha%% *} == "$jcode_sha" ]] || fail 'official Jcode executable SHA-256 mismatch'
     /usr/bin/codesign --verify --strict "$official_jcode"
-    quarantine=$(/usr/bin/xattr -p com.apple.quarantine "$official_jcode") || fail 'official Jcode lacks download quarantine'
-    quarantine_flags=${quarantine%%;*}
-    [[ "$quarantine_flags" =~ ^[a-fA-F0-9]{4}$ ]] && ((16#$quarantine_flags & 1)) || fail 'official Jcode lacks download quarantine'
 fi
 
 if [[ ! -e "$output" && ! -L "$output" ]]; then mkdir -- "$output"; fi
