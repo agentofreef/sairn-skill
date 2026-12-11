@@ -30,35 +30,33 @@ function registryPath(ctx) {
   `));
 }
 
-function commandPaths(ctx, shellPath) {
-  return JSON.parse(ctx.ps(String.raw`
+// The sairn and jcode a new terminal finds: Machine PATH first, then the user PATH. This is only
+// reported; the Worker always runs the jcode.exe beside it in the SAIRN bin.
+function pathCommands(ctx, { machine, expanded } = registryPath(ctx)) {
+  const { sairn = null, jcode = null } = JSON.parse(ctx.ps(String.raw`
     $commands=@{}
     foreach ($name in 'sairn','jcode') {
-        $command=Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($command) { $commands[$name]=if ($command.CommandType -eq 'Application') { $command.Path } else { 'not-an-application' } }
+        $command=Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) { $commands[$name]=$command.Path }
     }
     $commands | ConvertTo-Json -Compress
-  `, { Path: shellPath }));
+  `, { Path: [machine, expanded].filter(Boolean).join(';') }));
+  return { sairn, jcode };
 }
 
-function checkCommandPaths(ctx, shellPath, required = false) {
-  const resolved = commandPaths(ctx, shellPath);
-  for (const name of ['sairn', 'jcode']) {
-    if ((required || resolved[name]) && !samePath(resolved[name], join(ctx.binDir, `${name}.exe`))) {
-      throw new Error(`PATH does not resolve the expected ${name}; setup will not shadow another command.`);
-    }
-  }
+// Local jcode.exe files that staging copies instead of downloading when one is the pinned binary.
+function localJcode(ctx) {
+  const installed = join(ctx.binDir, 'jcode.exe');
+  const onPath = pathCommands(ctx).jcode;
+  return onPath && !samePath(onPath, installed) ? [installed, onPath] : [installed];
 }
 
 // Put the SAIRN bin first on the user PATH. The value is read again in the same PowerShell call
 // that writes it, so entries added while setup ran are kept, and it keeps its registry value kind.
+// Returns what a new terminal then finds (pathCommands); another command may still come first there.
 function completePath(ctx) {
   const before = registryPath(ctx);
-  if (samePath(before.expanded?.split(';')[0], ctx.binDir)) {
-    checkCommandPaths(ctx, [before.machine, before.expanded].filter(Boolean).join(';'), true);
-    return;
-  }
-  checkCommandPaths(ctx, [before.machine, ctx.binDir, before.expanded].filter(Boolean).join(';'), true);
+  if (samePath(before.expanded?.split(';')[0], ctx.binDir)) return pathCommands(ctx, before);
   ctx.ps(String.raw`
     $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     try {
@@ -81,7 +79,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr wp,st
   `, { SAIRN_PATH_BIN: ctx.binDir });
   const stored = registryPath(ctx);
   if (!samePath(stored.expanded?.split(';')[0], ctx.binDir)) throw new Error('The saved user PATH does not start with the SAIRN bin.');
-  checkCommandPaths(ctx, [stored.machine, stored.expanded].filter(Boolean).join(';'), true);
+  return pathCommands(ctx, stored);
 }
 
 function versionProbe(ctx, bin, name, args) {
@@ -256,17 +254,6 @@ function compareVersions(left, right) {
   return 0;
 }
 
-function checkReleaseInstallPath(ctx) {
-  const userPath = registryPath(ctx);
-  checkCommandPaths(ctx, userPath.machine || '');
-  const { sairn, jcode } = commandPaths(ctx, [userPath.machine, userPath.expanded].filter(Boolean).join(';'));
-  const sairnReady = samePath(sairn, join(ctx.binDir, 'sairn.exe'));
-  const jcodeReady = samePath(jcode, join(ctx.binDir, 'jcode.exe'));
-  if (sairn && !sairnReady) throw new Error('An unrelated sairn command is already on PATH; setup did not shadow it.');
-  if (jcode && !jcodeReady) throw new Error('An unrelated jcode command is already on PATH; setup did not shadow it.');
-  return { repair: !sairnReady || !jcodeReady };
-}
-
 function runningDaemon(ctx, version) {
   const daemon = readDaemon(ctx, version);
   const items = processes(ctx).filter(item => item.name !== 'sairn-desktop');
@@ -287,11 +274,6 @@ function runningDaemon(ctx, version) {
 
 function assertIdle(ctx) {
   if (processes(ctx).length) throw new Error('Quit SAIRN Desktop from the tray and stop any other Runtime or Worker before retrying.');
-}
-
-function assertUpdatePath(ctx) {
-  const current = registryPath(ctx);
-  checkCommandPaths(ctx, [current.machine, current.expanded].filter(Boolean).join(';'), true);
 }
 
 function startCandidate(ctx, file, runtime, remember) {
@@ -343,12 +325,11 @@ function updateResult(ctx, previous, current, { daemon, desktop = null, selected
     Version: current.version, Jcode: current.jcodeVersion, JcodeSha256: current.sha256['jcode.exe'],
     ReleaseTag: current.releaseTag, SkillRefresh: freshness,
     UpdateCheck: updateCheck, LatestReleaseTag: selected?.tag ?? null, ReleaseNotes: noOp ? null : selected.notes,
-    Bin: ctx.binDir, Daemon: daemon, Desktop: desktop, ManagedWorker: Boolean(daemon), UserPathPreserved: true,
+    Bin: ctx.binDir, Daemon: daemon, Desktop: desktop, ManagedWorker: Boolean(daemon),
   };
 }
 
 function updatePreflight(ctx, previous) {
-  assertUpdatePath(ctx);
   if (processes(ctx).some(item => item.name === 'sairn-desktop')) {
     throw new Error('Quit SAIRN Desktop from the tray before updating. No Desktop process was stopped.');
   }
@@ -401,7 +382,6 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
     fs.writeFileSync(join(ctx.runtimeDir, releaseReceiptName), JSON.stringify(receipt), { flag: 'wx' });
     const running = await activateDaemon(ctx, receipt.version, launch => { startedDaemon = launch; });
     const desktop = await activateDesktop(ctx, launch => { startedDesktop = launch; });
-    assertUpdatePath(ctx);
     ctx.recoveryDirectory = null;
     return { current: receipt, daemon: running, desktop };
   } catch (error) {
@@ -463,27 +443,25 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   }
   const order = compareVersions(selected.version, previous.version);
   if (order <= 0) {
-    const repairPath = order === 0 && checkReleaseInstallPath(ctx).repair;
-    if (!repairPath) assertUpdatePath(ctx);
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
-    if (repairPath) completePath(ctx);
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
-    return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), UserPathPreserved: !repairPath };
+    return { ...updateResult(ctx, previous, previous, { daemon, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
   }
-  // Jcode is a dependency: the installed copy is kept while it is still the pinned official binary.
-  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: [join(ctx.binDir, 'jcode.exe')] });
+  // Jcode is a dependency: a local copy is kept while it is still the pinned official binary.
+  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });
   if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
   const preflight = updatePreflight(ctx, previous);
   build.ensureRuntimeTools(ctx, { update: true });
   const result = await replaceSuite(ctx, release, previous, candidate, preflight);
-  return updateResult(ctx, previous, result.current, { ...result, selected, updateCheck: 'updated', freshness });
+  return { ...updateResult(ctx, previous, result.current, { ...result, selected, updateCheck: 'updated', freshness }), PathCommands: completePath(ctx) };
 }
 
 async function install(ctx, release, build, initial, ready) {
   if (!ready.plan) throw releaseOnlyError(ctx, ready);
+  const jcode = localJcode(ctx);
   let candidate;
-  try { candidate = stageVerifiedRelease(ctx, release, ready.plan); }
+  try { candidate = stageVerifiedRelease(ctx, release, ready.plan, { jcode }); }
   catch (error) {
     if (error.processError) throw error;
     throw releaseOnlyError(ctx, ready, error.message);
@@ -496,8 +474,6 @@ async function install(ctx, release, build, initial, ready) {
   }
   desktopProcesses(ctx, releaseDesktop);
   build.ensureRuntimeTools(ctx);
-  const currentPath = registryPath(ctx);
-  checkCommandPaths(ctx, [currentPath.machine, currentPath.expanded].filter(Boolean).join(';'));
 
   if (!initial.runtime) placeRuntime(ctx, candidate);
 
@@ -522,13 +498,13 @@ async function install(ctx, release, build, initial, ready) {
     }
   `, { SAIRN_DESKTOP_PID: String(desktop.pid) });
   if (owner !== ctx.windows.userSid) throw new Error('The Desktop window does not belong to this Windows user.');
-  completePath(ctx);
+  const pathFound = completePath(ctx);
   const receipt = releaseReceipt(ctx, candidate);
   const path = join(ctx.runtimeDir, releaseReceiptName);
   if (!ctx.checkPath(path, { missing: true })) fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
   return {
     Status: 'verified', Origin: 'pinned-release', Platform: ctx.arch, Version: candidate.version, ReleaseTag: candidate.releaseTag,
-    Bin: ctx.binDir, Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, UserPathPersisted: true,
+    Bin: ctx.binDir, Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, PathCommands: pathFound,
   };
 }
 
@@ -572,11 +548,6 @@ async function main(args) {
     const check = refresh.freshnessStage(ctx);
     if (check.report) return check.report;
     freshness = check.freshness;
-  }
-  const userPath = registryPath(ctx);
-  if (!updating) {
-    checkCommandPaths(ctx, ctx.env.Path || '');
-    checkCommandPaths(ctx, [userPath.machine, userPath.expanded].filter(Boolean).join(';'));
   }
   const initial = installState(ctx);
   const ready = {};
