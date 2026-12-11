@@ -43,7 +43,7 @@ test('hashes a complete staged file including its partial final chunk', t => {
 });
 
 test('release-only stops before prerequisites when no release is usable', async () => {
-  const ctx = { arch: 'arm64', runtimeDir: 'C:\\SAIRN', checkPath: () => false };
+  const ctx = { arch: 'arm64', runtimeDir: 'C:\\SAIRN', binDir: 'C:\\SAIRN\\bin', checkPath: () => false, ps: () => '{}' };
   const release = { stageRelease() { throw new Error('SHA-256 mismatch: jcode.exe'); } };
   const build = { ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run') };
   const initial = { runtime: false, desktop: false };

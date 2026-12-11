@@ -595,6 +595,45 @@ test('setup keeps a user PATH that changed while it ran and puts the SAIRN bin f
   Object.assign(userPath, config.userPath);
 });
 
+test('other sairn and jcode commands on PATH do not block setup, and PathCommands reports what a new terminal finds', async t => {
+  const { ctx, config, put, run, uninstall, userPath } = fixture(t, { withoutReceipt: true, running: false });
+  uninstall();
+  const machineTools = win32.join(ctx.windows.localAppData, 'Machine Tools');
+  const userTools = win32.join(ctx.windows.localAppData, 'User Tools');
+  for (const file of [win32.join(machineTools, 'sairn.exe'), win32.join(machineTools, 'jcode.exe'), win32.join(userTools, 'jcode.exe')]) put(file, 'other');
+  config.userPath.machine = machineTools;
+  config.userPath.raw = config.userPath.expanded = userTools;
+  const result = await run();
+  assert.equal(result.UpdateCheck, 'installed-from-release');
+  assert.equal(config.userPath.raw, `${ctx.binDir};${userTools}`);
+  assert.deepEqual(result.PathCommands, { sairn: win32.join(machineTools, 'sairn.exe'), jcode: win32.join(machineTools, 'jcode.exe') });
+  Object.assign(userPath, config.userPath);
+});
+
+for (const same of [false, true]) {
+  test(`a ${same ? 'no-op' : 'release'} update does not refuse another jcode first on the machine PATH`, async t => {
+    const { ctx, config, put, run, userPath } = fixture(t, { same });
+    const machineTools = win32.join(ctx.windows.localAppData, 'Machine Tools');
+    put(win32.join(machineTools, 'jcode.exe'), 'other');
+    config.userPath.machine = machineTools;
+    const result = await run();
+    assert.equal(result.UpdateCheck, same ? 'already-current' : 'updated');
+    assert.deepEqual(result.PathCommands, { sairn: win32.join(ctx.binDir, 'sairn.exe'), jcode: win32.join(machineTools, 'jcode.exe') });
+    Object.assign(userPath, config.userPath);
+  });
+}
+
+test('offers the installed jcode.exe and the jcode on PATH to staging', async t => {
+  const { ctx, config, put, run, stageOptions, uninstall, userPath } = fixture(t, { withoutReceipt: true, running: false });
+  uninstall();
+  const tools = win32.join(ctx.windows.localAppData, 'Tools');
+  put(win32.join(tools, 'jcode.exe'), 'a jcode on PATH');
+  config.userPath.raw = config.userPath.expanded = tools;
+  await run();
+  assert.deepEqual(stageOptions, [{ jcode: [win32.join(ctx.binDir, 'jcode.exe'), win32.join(tools, 'jcode.exe')] }]);
+  Object.assign(userPath, config.userPath);
+});
+
 test('an update without a SAIRN receipt does not start a Daemon beside an unknown Runtime', async t => {
   const { createProcess, events, run, uninstall } = fixture(t, { withoutReceipt: true, running: false });
   uninstall();

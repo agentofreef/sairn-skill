@@ -314,6 +314,18 @@ test('reuses an installed Jcode that is exactly the pinned official binary', t =
   assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
 });
 
+test('copies a jcode from PATH that is the pinned binary when the installed one is not', t => {
+  const { ctx, pin, files, events } = fixture();
+  const onPath = 'C:\\Tools\\jcode.exe';
+  files.set(installedJcode, { hash: 'c'.repeat(64), size: jcodeSize });
+  files.set(onPath, { hash: jcodeHash, size: jcodeSize });
+  localFiles(t, files);
+  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
+  assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
+  assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
+  assert.equal(candidate.jcodeSha256, jcodeHash);
+});
+
 test('downloads the pinned Jcode when the installed copy changed or is missing', t => {
   for (const installed of [{ hash: 'c'.repeat(64), size: jcodeSize }, { hash: 'c'.repeat(64), size: jcodeSize + 1 }, null]) {
     const { ctx, pin, files, events, jcodeUrl } = fixture();
