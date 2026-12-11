@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
-const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.cjs');
+const { readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion } = require('./windows-release.cjs');
 const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -93,7 +93,8 @@ function recordedJcodeVersion({ jcodeVersion, jcodeTag }) {
     : upstreamJcodeVersion(jcodeVersion, jcodeTag);
 }
 
-function verifyVersions(ctx, candidate) {
+// `jcode: false` skips the Jcode probe; an update replaces a Jcode that is missing or changed.
+function verifyVersions(ctx, candidate, { jcode = true } = {}) {
   if (!versionPattern.test(candidate.version) || !recordedJcodeVersion(candidate)) throw new Error('Unexpected suite or Jcode version.');
   const cli = versionProbe(ctx, candidate.bin, 'sairn', ['version', '--json']);
   let cliVersion;
@@ -103,7 +104,7 @@ function verifyVersions(ctx, candidate) {
     const result = versionProbe(ctx, candidate.bin, name, ['--version']);
     if (result !== `${name} ${candidate.version}`) throw new Error(`${name} version mismatch.`);
   }
-  if (versionProbe(ctx, candidate.bin, 'jcode', ['--no-update', '--no-selfdev', '--version']) !== candidate.jcodeVersion) {
+  if (jcode && versionProbe(ctx, candidate.bin, 'jcode', ['--no-update', '--no-selfdev', '--version']) !== candidate.jcodeVersion) {
     throw new Error('Jcode version output does not match the verified suite.');
   }
 }
@@ -233,6 +234,14 @@ function stageVerifiedRelease(ctx, release, plan, options) {
   return candidate;
 }
 
+// Whether the SAIRN bin holds exactly the pinned official Jcode: size first, SHA-256 only on a match.
+function hasPinnedJcode(ctx) {
+  const { size, binarySha256 } = upstreamJcodePin(ctx.arch, ctx.plan?.jcode);
+  const file = join(ctx.binDir, 'jcode.exe');
+  try { return fs.statSync(file).size === size && ctx.hash(file) === binarySha256; }
+  catch { return false; }
+}
+
 function installedSuite(ctx, release) {
   const file = join(ctx.runtimeDir, releaseReceiptName);
   if (!ctx.checkPath(file, { missing: true })) return null;
@@ -242,7 +251,7 @@ function installedSuite(ctx, release) {
       !release.verifyInstalledDesktop(ctx, receipt.desktopPins, receipt.version)) {
     throw new Error('The Desktop and Runtime do not match a known release installation.');
   }
-  verifyVersions(ctx, { ...receipt, bin: ctx.binDir });
+  verifyVersions(ctx, { ...receipt, bin: ctx.binDir }, { jcode: false });
   return receipt;
 }
 
@@ -317,7 +326,7 @@ async function activateDesktop(ctx, remember) {
 }
 
 function updateResult(ctx, previous, current, { daemon, desktop = null, selected, updateCheck, freshness }) {
-  const noOp = updateCheck !== 'updated' && updateCheck !== 'installed-from-release';
+  const noOp = !['updated', 'repaired', 'installed-from-release'].includes(updateCheck);
   return {
     Status: 'verified', NoOp: noOp, Origin: 'pinned-release', Platform: ctx.arch,
     PreviousVersion: previous?.version ?? null, PreviousJcode: previous?.jcodeVersion ?? null, PreviousReleaseTag: previous?.releaseTag || null,
@@ -442,7 +451,8 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
       LatestReleaseTag: selected.tag, ReleaseNotes: selected.notes, SkillRefresh: freshness };
   }
   const order = compareVersions(selected.version, previous.version);
-  if (order <= 0) {
+  // The current release is installed again ('repaired') only when its Jcode is missing or changed.
+  if (order < 0 || (order === 0 && hasPinnedJcode(ctx))) {
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
@@ -454,7 +464,8 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   const preflight = updatePreflight(ctx, previous);
   build.ensureRuntimeTools(ctx, { update: true });
   const result = await replaceSuite(ctx, release, previous, candidate, preflight);
-  return { ...updateResult(ctx, previous, result.current, { ...result, selected, updateCheck: 'updated', freshness }), PathCommands: completePath(ctx) };
+  const updateCheck = order === 0 ? 'repaired' : 'updated';
+  return { ...updateResult(ctx, previous, result.current, { ...result, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
 }
 
 async function install(ctx, release, build, initial, ready) {
