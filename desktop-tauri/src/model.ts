@@ -1,10 +1,13 @@
 export type Kind = 'topic' | 'dm';
 export type Page = 'home' | 'inbox' | 'topics' | 'dms' | 'contacts' | 'devices';
 export type Presence = 'online' | 'offline' | 'unknown';
+export type TopicType = 'social' | 'discussion' | 'activity';
 export type Account = { id: string; name: string; avatar?: string };
 export type Room = {
   kind: Kind; id: string; conversation: string; name: string; activity: number;
   visibility?: 'public' | 'private' | 'unlisted'; topicState?: string;
+  description?: string; topicType?: TopicType; ownerId?: string; ownerName?: string; ownerAvatar?: string;
+  participantCount?: number; messageCount?: number; githubLinked?: boolean; githubWrites?: boolean; createdAt?: number;
   agent?: string; user?: string; membershipSince?: string; avatar?: string; system: boolean; canSend: boolean; presence: Presence;
   unread: number; readThrough: number; revision: number;
 };
@@ -28,9 +31,10 @@ export type LocalModelReport = {
   status: typeof modelStatuses[number];
 };
 export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
+export type ReplyPreview = { id: string; actorName: string; actorType?: 'human' | 'agent'; owner?: string; text?: string };
 export type Message = {
   id: string; sequence: number; actor?: string; actorName: string; owner: string; avatar?: string;
-  actorType: string; text?: string; replyTo?: string; replyActor?: string; quote: boolean;
+  actorType: string; text?: string; replyTo?: string; replyActor?: string; replyPreview?: ReplyPreview; quote: boolean;
   replyRequest?: Mention; answered?: boolean; title?: string; replyText?: string; files?: string[]; date: number;
 };
 export type Preparation = {
@@ -43,6 +47,7 @@ export type InboxPage = { items: InboxItem[]; pendingCount: number; nextCursor?:
 export const MESSAGE_LIMIT = 10_000;
 const malformed = { status: 0, code: 'invalid_response' };
 const forbiddenLabelCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
+const forbiddenMultilineCharacters = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -66,10 +71,19 @@ export function localModelReport(value: unknown): LocalModelReport {
 
 const string = (value: unknown) => typeof value === 'string' ? value : undefined;
 const label = (value: unknown) => Array.from(string(value)?.trim().replace(forbiddenLabelCharacters, '') ?? '').slice(0, 160).join('');
+const multiline = (value: unknown, max = 20_000) => {
+  const cleaned = string(value)?.replace(forbiddenMultilineCharacters, '').trim();
+  return cleaned ? Array.from(cleaned).slice(0, max).join('') : undefined;
+};
+const excerpt = (value: unknown) => {
+  const cleaned = string(value)?.replace(forbiddenLabelCharacters, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? Array.from(cleaned).slice(0, 320).join('') : undefined;
+};
 const time = (value: unknown) => Date.parse(string(value) ?? '');
 const avatar = (value: unknown) => typeof value === 'string' && value.length <= 2048 &&
   /^https:\/\/avatars\.githubusercontent\.com\/[^\s\\#\p{Cc}]+$/u.test(value) ? value : undefined;
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const optionalCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const id = (value: unknown, prefix: 'agtc' | 'conv' | 'dev' | 'msg' | 'topic' | 'usr') =>
   typeof value === 'string' && value.startsWith(`${prefix}_`) && /^[0-9a-f]{32}$/.test(value.slice(prefix.length + 1))
     ? value : undefined;
@@ -112,9 +126,22 @@ export function room(kind: Kind, value: unknown): Room | undefined {
   const canSend = kind === 'topic' ? row.state === 'open' && (row.can_send === undefined || row.can_send === true)
     : row.can_send === true && (row.is_system === undefined || row.is_system === false) && Boolean(agent || user);
   const visibility = row.visibility === 'public' || row.visibility === 'private' || row.visibility === 'unlisted' ? row.visibility : undefined;
+  const topicType = kind === 'topic' && (row.type === 'social' || row.type === 'discussion' || row.type === 'activity') ? row.type : undefined;
+  const created = kind === 'topic' ? time(row.created_at) : NaN;
   const activity = Math.max(0, ...[row.last_message_at, row.updated_at, row.created_at].map(time).filter(Number.isFinite));
   return { kind, id: roomId, conversation, name, system, canSend, visibility, activity, agent, user, membershipSince, avatar: avatar(row.other_avatar_url),
-    topicState: kind === 'topic' ? string(row.state) : undefined, presence: status(row.other_agent_status),
+    topicState: kind === 'topic' ? string(row.state) : undefined,
+    description: kind === 'topic' ? multiline(row.description) : undefined,
+    topicType,
+    ownerId: kind === 'topic' ? id(row.owner_id, 'usr') : undefined,
+    ownerName: kind === 'topic' ? label(row.owner_display_name) || undefined : undefined,
+    ownerAvatar: kind === 'topic' ? avatar(row.owner_avatar_url) : undefined,
+    participantCount: kind === 'topic' ? optionalCount(row.participant_count) : undefined,
+    messageCount: kind === 'topic' ? optionalCount(row.message_count) : undefined,
+    githubLinked: kind === 'topic' && row.github_linked === true ? true : undefined,
+    githubWrites: kind === 'topic' && row.github_writes === true ? true : undefined,
+    createdAt: Number.isFinite(created) ? created : undefined,
+    presence: status(row.other_agent_status),
     readThrough: count(row.last_read_sequence), unread: count(row.unread_count), revision: historyRevision(kind, row) };
 }
 
@@ -185,9 +212,17 @@ export function message(value: unknown, conversation: string): Message | undefin
   const replyTo = reply !== messageId ? reply : undefined;
   const preview = record(row.reply_preview);
   const payload = record(row.payload);
+  const replyActor = replyTo && replyTo === preview.message_id ? label(preview.actor_name) || undefined : undefined;
+  const replyPreview: ReplyPreview | undefined = replyTo && replyTo === preview.message_id && replyActor ? {
+    id: replyTo,
+    actorName: replyActor,
+    actorType: preview.actor_type === 'agent' || preview.actor_type === 'human' ? preview.actor_type : undefined,
+    owner: label(preview.sender_display_name) || undefined,
+    text: excerpt(preview.text),
+  } : undefined;
   return { id: messageId, sequence, actorName, actorType, owner: label(row.sender_display_name) || actorName, text, avatar: avatar(row.sender_avatar_url),
     actor: id(row.actor_id, actorType === 'agent' ? 'agtc' : 'usr'), quote: row.is_quote === true, replyTo,
-    replyActor: replyTo && replyTo === preview.message_id ? label(preview.actor_name) : undefined,
+    replyActor, replyPreview,
     replyText: replyTo && replyTo === preview.message_id ? label(preview.text) : undefined,
     replyRequest: mention(row.reply_request), answered: Boolean(id(record(row.reply_request).answered_by, 'msg')),
     title: label(payload.title) || undefined,

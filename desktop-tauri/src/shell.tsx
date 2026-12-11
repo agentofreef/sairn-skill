@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
-import { Grid } from '@astryxdesign/core/Grid';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Layout, LayoutContent } from '@astryxdesign/core/Layout';
@@ -10,18 +9,19 @@ import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import { TopNav } from '@astryxdesign/core/TopNav';
 import {
-  ArrowPathIcon, ArrowRightEndOnRectangleIcon, ArrowRightOnRectangleIcon, ArrowTopRightOnSquareIcon, ChatBubbleLeftRightIcon,
-  BellIcon, CheckIcon, ChevronRightIcon, ClipboardDocumentIcon, CloudArrowDownIcon, ComputerDesktopIcon, InboxIcon, LanguageIcon, RectangleStackIcon,
+  ArrowPathIcon, ArrowRightEndOnRectangleIcon, ArrowTopRightOnSquareIcon, ChatBubbleLeftRightIcon,
+  BellIcon, CheckIcon, ClipboardDocumentIcon, CloudArrowDownIcon, ComputerDesktopIcon, InboxIcon, LanguageIcon, RectangleStackIcon,
   UserGroupIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { Conversations } from './conversation';
-import { Topics } from './topics';
 import { Contacts, Devices, type LeaveDevice } from './directory';
 import { Inbox } from './inbox';
 import { initialLocale, switchLocale, translator, type Locale, type Translate } from './locale';
-import { agentPresence, authorization, type Page } from './model';
+import type { Page } from './model';
+import { OverviewWorkspace } from './overview';
 import type { Desktop, View } from './state';
-import { Action, copyText, displayRoom, Identity, Mark, Notice, RowButton, Unread, Visibility } from './ui';
+import { TopicsWorkspace } from './topic';
+import { Action, copyText, Mark, Notice } from './ui';
 
 const pages = [
   ['topics', RectangleStackIcon], ['dms', ChatBubbleLeftRightIcon], ['contacts', UserGroupIcon], ['devices', ComputerDesktopIcon],
@@ -139,89 +139,6 @@ function SessionRecovery({ desktop, view, t, locale, chooseLocale }: PanelProps)
   </AccountPanel>;
 }
 
-function Dashboard({ desktop, view, t, locale, chooseLocale }: PanelProps) {
-  const active = view.devices.filter(agent => authorization(agent) === 'active');
-  const presence = active.map(agent => agentPresence(agent));
-  const onlineTotal = presence.filter(status => status === 'online').length;
-  const offlineAgent = active.find(agent => agentPresence(agent) === 'offline');
-  const latest = view.topics.filter(room => !view.denied.has(room.id)).sort((left, right) => right.activity - left.activity);
-  const unreadRooms = [...view.dms, ...latest].filter(room => room.unread > 0 && !view.denied.has(room.id))
-    .sort((left, right) => right.activity - left.activity);
-  const unreadFirst = unreadRooms.length > 0;
-  const unreadDM = unreadRooms.find(room => room.kind === 'dm');
-  const conversations = (unreadFirst ? unreadRooms : latest).slice(0, 5);
-  const signal = <VStack as="section" gap={2}>
-    <HStack align="center" justify="between" gap={2}>
-      <Heading level={3} accessibilityLevel={2}>{t('authorizedAgents')}</Heading>
-      <Action labeled label={t('viewDevices')} icon={ComputerDesktopIcon} onClick={() => desktop.navigate('devices')} />
-    </HStack>
-    <Grid columns={3} gap={0} className="signal-strip">
-      {(['online', 'offline', 'unknown'] as const).map(status => {
-        const count = presence.filter(item => item === status).length;
-        return <HStack key={status} className="signal" data-presence={count ? status : undefined} padding={3} gap={2} align="center">
-          <Text size="lg" weight="semibold">{view.loaded.devices ? count : '—'}</Text>
-          <Text color="secondary" size="sm">{t(status === 'unknown' ? 'presenceNotReported' : status)}</Text>
-        </HStack>;
-      })}
-    </Grid>
-    {!view.loaded.devices ? <Text as="p" color="secondary" size="sm">{t('listRecovery')}</Text> :
-      offlineAgent ? <HStack><Action label={`${t('reviewOfflineAgent')} ${view.settings?.items[offlineAgent.id]?.name ?? offlineAgent.name}`}
-        icon={ChevronRightIcon} labeled onClick={() => desktop.selectDevice(offlineAgent.id)} /></HStack> :
-      presence.includes('unknown') && <Text as="p" color="secondary" size="sm">{t('agentPresenceHelp')}</Text>}
-  </VStack>;
-  return <Layout content={<LayoutContent>
-    <VStack as="section" className="page dashboard" gap={4} padding={6}>
-      <HStack as="header" className="dashboard-hero" justify="between" align="center" gap={3}>
-        <VStack gap={2}>
-          <Heading level={1} type="display-3">{t('home')}</Heading>
-          <Text as="p" color="secondary">{!view.loaded.devices ? t('dashboardIntro') : active.length
-            ? t('dashboardAgentSummary').replace('{online}', onlineTotal.toLocaleString(locale)).replace('{total}', active.length.toLocaleString(locale))
-            : t('noAuthorizedAgents')}</Text>
-        </VStack>
-        <Mark className="dashboard-mark" />
-      </HStack>
-      <HStack as="section" className="account-band" wrap="wrap" gap={3} align="center" justify="between">
-        <HStack className="directory-name" gap={3} align="center">
-          {view.account && <Identity name={view.account.name} src={view.account.avatar} t={t} />}
-          <VStack className="directory-name" gap={0.5}>
-            <Text weight="semibold" maxLines={2}>{view.account?.name ?? t('checkingAccount')}</Text>
-            {view.version && <Text color="secondary" size="sm">{t('version')} <code>{view.version}</code></Text>}
-          </VStack>
-        </HStack>
-        <HStack align="center" gap={2}>
-          <Language locale={locale} chooseLocale={chooseLocale} t={t} />
-          <Action labeled label={t('logout')} icon={ArrowRightOnRectangleIcon} onClick={() => void desktop.logout()} />
-        </HStack>
-      </HStack>
-      {offlineAgent && signal}
-      <VStack as="section" className="latest-topics" gap={3}>
-        <HStack align="center" justify="between" wrap="wrap" gap={2}>
-          <Heading level={3} accessibilityLevel={2}>{t(unreadFirst ? 'unreadConversations' : 'latest')}</Heading>
-          <HStack gap={1}>
-            <Action labeled label={t('viewTopics')} icon={RectangleStackIcon} onClick={() => desktop.navigate('topics')} />
-            <Action labeled label={t(unreadDM ? 'openUnreadDM' : 'dms')} icon={ChatBubbleLeftRightIcon}
-              onClick={() => unreadDM ? desktop.select('dm', unreadDM.id) : desktop.navigate('dms')} />
-          </HStack>
-        </HStack>
-        {conversations.length ? <ul className="record-list">{conversations.map(room => <li key={room.id}>
-          <RowButton onClick={() => desktop.select(room.kind, room.id)}>
-            {room.kind === 'topic' ? <Visibility value={room.visibility} t={t} /> : <HStack as="span" className="inline-symbol" aria-label={t('dms')} role="img">
-              {room.system ? <BellIcon aria-hidden="true" /> : <ChatBubbleLeftRightIcon aria-hidden="true" />}
-            </HStack>}
-            <Text className="room-name" weight="semibold" maxLines={2}>{displayRoom(room, t)}</Text>
-            <HStack as="span" className="row-tail" align="center" gap={2}>
-              <Unread count={room.unread} t={t} />
-              {room.activity > 0 && <Text className="activity-date" size="sm" color="secondary">{new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(room.activity)}</Text>}
-              <ChevronRightIcon aria-hidden="true" />
-            </HStack>
-          </RowButton>
-        </li>)}</ul> : <Text color="secondary">{t(view.loaded.topics ? 'emptyTopics' : 'checkingList')}</Text>}
-      </VStack>
-      {!offlineAgent && signal}
-    </VStack>
-  </LayoutContent>} />;
-}
-
 export function Shell({ desktop }: { desktop: Desktop }) {
   const view = useSyncExternalStore(desktop.subscribe, desktop.get);
   const [locale, chooseLocale] = useState(initialLocale);
@@ -277,9 +194,9 @@ export function Shell({ desktop }: { desktop: Desktop }) {
     </HStack>}
     endContent={<Action labeled label={refreshLabel} icon={CloudArrowDownIcon} busy={view.syncing} onClick={() => void desktop.refresh(true)} />} />}
   >
-    {view.phase === 'signout' || view.phase === 'boot' ? <SessionRecovery {...panel} /> : !workspace ? <Login {...panel} /> : view.page === 'home' ? <Dashboard {...panel} /> :
+    {view.phase === 'signout' || view.phase === 'boot' ? <SessionRecovery {...panel} /> : !workspace ? <Login {...panel} /> : view.page === 'home' ? <OverviewWorkspace {...panel} /> :
       view.page === 'inbox' ? <Inbox desktop={desktop} inbox={view.inbox} t={t} locale={locale} /> :
       view.page === 'contacts' ? <Contacts {...panel} /> : view.page === 'devices' ? <Devices {...panel} leaveDevice={leaveDevice} /> :
-        view.page === 'topics' ? <Topics {...panel} /> : <Conversations {...panel} kind="dm" />}
+        view.page === 'topics' ? <TopicsWorkspace {...panel} /> : <Conversations {...panel} kind="dm" />}
   </AppShell>;
 }

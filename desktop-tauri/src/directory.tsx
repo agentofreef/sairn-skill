@@ -1,42 +1,50 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
-import { Heading } from '@astryxdesign/core/Heading';
 import { Icon } from '@astryxdesign/core/Icon';
-import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from '@astryxdesign/core/Layout';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
-import { HStack, StackItem, VStack } from '@astryxdesign/core/Stack';
+import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
-import { TextInput } from '@astryxdesign/core/TextInput';
-import { ArrowLeftIcon, ArrowPathIcon, ArrowTopRightOnSquareIcon, ChevronRightIcon, ClipboardDocumentIcon, ComputerDesktopIcon, EyeIcon, EyeSlashIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import {
+  ArrowLeftIcon, ArrowPathIcon, ArrowTopRightOnSquareIcon, ChevronDownIcon, ChevronRightIcon,
+  ClipboardDocumentIcon, ComputerDesktopIcon, EyeIcon, EyeSlashIcon, MagnifyingGlassIcon,
+  TrashIcon, XMarkIcon,
+} from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
 import { LocalModel } from './local-model';
 import { agentPresence, authorization, validSettings, type Agent, type Settings } from './model';
 import type { Desktop, View } from './state';
-import { Action, copyText, Identity, Notice, RowButton } from './ui';
+import { copyText, Identity, Notice } from './ui';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
 export type LeaveDevice = (leave: () => void, opener: HTMLButtonElement) => void;
-const contactFilters = ['all', 'people', 'myAgents'];
+const contactFilters = ['all', 'people', 'myAgents'] as const;
 
 function HelpButton({ desktop, t, target, context, primary }: Pick<Props, 'desktop' | 't'> & {
   target: Parameters<Desktop['openHelp']>[0]; context?: string; primary?: boolean;
 }) {
   const [status, setStatus] = useState<'opening' | 'failed'>();
   const label = t(target === 'contacts' ? 'openContactsWeb' : 'openSetupGuide');
-  return <VStack gap={1}>
-    <Button label={label} aria-label={context ? `${label} · ${context}` : label} icon={<Icon icon={ArrowTopRightOnSquareIcon} />}
-      variant={primary ? 'primary' : 'ghost'} size={primary ? 'md' : 'sm'} isLoading={status === 'opening'} onClick={() => {
+  return <div className="directory-help-wrap">
+    <button
+      type="button"
+      className={primary ? 'topic-btn topic-btn-primary' : 'topic-btn topic-btn-ghost'}
+      aria-label={context ? `${label} · ${context}` : label}
+      disabled={status === 'opening'}
+      onClick={() => {
         setStatus('opening');
         void desktop.openHelp(target).then(opened => setStatus(opened ? undefined : 'failed'));
-      }} />
+      }}
+    >
+      <ArrowTopRightOnSquareIcon aria-hidden="true" />
+      <span>{label}</span>
+    </button>
     {status === 'failed' && <Notice>{t('helpBrowserUnavailable')}</Notice>}
-  </VStack>;
+  </div>;
 }
 
 export function Contacts({ desktop, view, t, locale }: Props) {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState('all');
+  const [filter, setFilter] = useState<(typeof contactFilters)[number]>('all');
   const [notice, setNotice] = useState('');
   const [opening, setOpening] = useState<string>();
   const inFlight = useRef(false);
@@ -48,6 +56,7 @@ export function Contacts({ desktop, view, t, locale }: Props) {
     id: agent.id, name: view.settings?.items[agent.id]?.name ?? agent.name, agent,
   })).filter(entry => matches(entry.name));
   const checking = (filter !== 'myAgents' && !view.loaded.contacts) || (filter !== 'people' && !view.loaded.devices);
+  const totalVisible = contacts.length + agents.length;
   const openAgent = (id: string) => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -58,68 +67,126 @@ export function Contacts({ desktop, view, t, locale }: Props) {
     });
   };
 
-  return <Layout content={<LayoutContent>
-    <VStack as="section" className="page" gap={4} padding={6}>
-      <Heading level={1}>{t('contacts')}</Heading>
-      <HStack align="center" gap={2} className="directory-tools directory-search">
-        <StackItem size="static">
-          <SegmentedControl label={t('contactFilters')} value={filter} onChange={value => { setFilter(value); setNotice(''); }}>
-            {contactFilters.map(value => <SegmentedControlItem key={value} label={t(value)} value={value} />)}
-          </SegmentedControl>
-        </StackItem>
-        <TextInput ref={searchInput} label={t('searchContacts')} isLabelHidden type="search" size="sm" placeholder={t('searchContacts')} value={query}
-          onChange={setQuery} containerClassName="search-field" width="100%" />
-        {query && <Action label={t('clear')} icon={XMarkIcon} onClick={() => { setQuery(''); searchInput.current?.focus(); }} />}
-      </HStack>
+  return <main className="directory-page">
+    <section className="directory-container">
+      <header className="directory-header">
+        <div className="directory-header-copy">
+          <h1 className="directory-title">{t('contacts')}</h1>
+        </div>
+        <div className="directory-toolbar">
+          <div className="overview-tabs" role="group" aria-label={t('contactFilters')}>
+            {contactFilters.map(value => (
+              <button
+                key={value}
+                type="button"
+                className="overview-tab"
+                data-active={filter === value}
+                aria-pressed={filter === value}
+                onClick={() => { setFilter(value); setNotice(''); }}
+              >
+                {t(value)}
+              </button>
+            ))}
+          </div>
+          <label className="topic-search directory-search-box">
+            <MagnifyingGlassIcon className="topic-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInput}
+              type="search"
+              aria-label={t('searchContacts')}
+              placeholder={t('searchContacts')}
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+            />
+            {query && <button
+              type="button"
+              className="topic-search-clear"
+              aria-label={t('clear')}
+              onClick={() => { setQuery(''); searchInput.current?.focus(); }}
+            >
+              <XMarkIcon aria-hidden="true" />
+            </button>}
+          </label>
+        </div>
+      </header>
+
       <Notice>{notice && t(notice)}</Notice>
-      {checking && contacts.length + agents.length > 0 && <Notice>{t('contactsPartial')}</Notice>}
-      {contacts.length + agents.length > 0 ? <ul className="record-list" aria-label={t('contacts')}>
-        {contacts.map(contact => {
-          const room = view.dms.find(row => !row.agent && row.user === contact.id && !view.denied.has(row.id));
-          const friend = contact.detail === 'friends';
-          const dmStatus = friend && !room ? (view.loaded.dms ? 'noConversation' : 'checkingList') : undefined;
-          const hint = friend ? (room ? undefined : view.loaded.dms ? 'contactNoDmHint' : 'listRecovery')
-            : contact.detail === 'incoming' ? 'contactIncomingHint' : 'contactOutgoingHint';
-          return <li key={contact.id}>
-            <HStack gap={3} padding={3} align="center">
+      {checking && totalVisible > 0 && <Notice>{t('contactsPartial')}</Notice>}
+
+      {totalVisible > 0 ? <section className="directory-card">
+        <ul className="directory-list" aria-label={t('contacts')}>
+          {contacts.map(contact => {
+            const room = view.dms.find(row => !row.agent && row.user === contact.id && !view.denied.has(row.id));
+            const friend = contact.detail === 'friends';
+            const dmStatus = friend && !room ? (view.loaded.dms ? 'noConversation' : 'checkingList') : undefined;
+            const hint = friend ? (room ? undefined : view.loaded.dms ? 'contactNoDmHint' : 'listRecovery')
+              : contact.detail === 'incoming' ? 'contactIncomingHint' : 'contactOutgoingHint';
+            return <li key={contact.id} className="directory-row-static">
               <Identity name={contact.name} src={contact.avatar} t={t} />
-              <VStack gap={1} className="directory-name">
-                <Text weight="semibold">{contact.name}</Text>
-                <Text size="sm" color="secondary">{t(friend ? 'friend' : contact.detail)}{dmStatus && ` · ${t(dmStatus)}`}</Text>
-                {hint && <Text size="sm" color="secondary">{t(hint)}</Text>}
-              </VStack>
-              {room && <Button label={`${t('openConversation')} · ${contact.name}`} size="sm" variant="ghost" onClick={() => desktop.select('dm', room.id)}>
-                {t('openConversation')}
-              </Button>}
-              {!room && (!friend || view.loaded.dms) && <HelpButton desktop={desktop} t={t} target="contacts" context={contact.name} />}
-            </HStack>
-          </li>;
-        })}
-        {agents.map(({ id, name, agent }) => <li key={id}>
-          <HStack gap={3} padding={3} align="center">
-            <Identity name={view.account?.name ?? name} src={view.account?.avatar} presence={agentPresence(agent)} t={t} />
-            <VStack gap={1} className="directory-name">
-              <Text weight="semibold">{name}</Text>
-              <Text size="sm" color="secondary">{t('agentOf')} {view.account?.name}</Text>
-            </VStack>
-            <HStack className="directory-actions" gap={1} justify="end" wrap="wrap">
-              <Button label={`${t('openConversation')} · ${name}`} size="sm" variant="ghost" isLoading={opening === id}
-                isDisabled={opening !== undefined && opening !== id} onClick={() => openAgent(id)}>{t('openConversation')}</Button>
-              <Button label={`${t('viewAgent')} · ${name}`} size="sm" variant="ghost" onClick={() => desktop.selectDevice(id)}>{t('viewAgent')}</Button>
-            </HStack>
-          </HStack>
-        </li>)}
-      </ul> : <VStack gap={2}>
-        <VStack gap={1} role="status">
-          <Heading level={3} accessibilityLevel={2}>{t(checking ? 'checkingList' : term ? 'noMatches' : filter === 'myAgents' ? 'noAuthorizedAgents' : 'noContacts')}</Heading>
-          <Text as="p" color="secondary">{t(checking ? 'listRecovery' : term ? 'contactsSearchHint' : filter === 'myAgents' ? 'connectAgentHint' : 'contactsEmptyHint')}</Text>
-        </VStack>
-        {!checking && term && <HStack><Action label={t('resetFilters')} icon={ArrowPathIcon} labeled onClick={() => {
-          setFilter('all'); setQuery(''); searchInput.current?.focus();
-        }} /></HStack>}
-      </VStack>}
-    </VStack>
-  </LayoutContent>} />;
+              <div className="directory-row-copy">
+                <span className="directory-row-name">{contact.name}</span>
+                <span className="directory-row-sub">{t(friend ? 'friend' : contact.detail)}{dmStatus && ` · ${t(dmStatus)}`}</span>
+                {hint && <span className="directory-row-hint">{t(hint)}</span>}
+              </div>
+              <div className="directory-row-actions">
+                {room && <button
+                  type="button"
+                  className="topic-btn topic-btn-secondary"
+                  aria-label={`${t('openConversation')} · ${contact.name}`}
+                  onClick={() => desktop.select('dm', room.id)}
+                >
+                  {t('openConversation')}
+                </button>}
+                {!room && (!friend || view.loaded.dms) && <HelpButton desktop={desktop} t={t} target="contacts" context={contact.name} />}
+              </div>
+            </li>;
+          })}
+          {agents.map(({ id, name, agent }) => {
+            const presence = agentPresence(agent);
+            return <li key={id} className="directory-row-static">
+              <Identity name={view.account?.name ?? name} src={view.account?.avatar} presence={presence} t={t} />
+              <div className="directory-row-copy">
+                <span className="directory-row-name">{name}</span>
+                <span className="directory-row-sub">
+                  {t('agentOf')} {view.account?.name} · {t(presence)}
+                </span>
+              </div>
+              <div className="directory-row-actions">
+                <button
+                  type="button"
+                  className="topic-btn topic-btn-secondary"
+                  aria-label={`${t('openConversation')} · ${name}`}
+                  disabled={opening !== undefined}
+                  onClick={() => openAgent(id)}
+                >
+                  {t('openConversation')}
+                </button>
+                <button
+                  type="button"
+                  className="topic-btn topic-btn-ghost"
+                  aria-label={`${t('viewAgent')} · ${name}`}
+                  onClick={() => desktop.selectDevice(id)}
+                >
+                  {t('viewAgent')}
+                </button>
+              </div>
+            </li>;
+          })}
+        </ul>
+      </section> : <section className="directory-card directory-empty" role="status">
+        <h2 className="directory-empty-title">{t(checking ? 'checkingList' : term ? 'noMatches' : filter === 'myAgents' ? 'noAuthorizedAgents' : 'noContacts')}</h2>
+        <p className="directory-empty-copy">{t(checking ? 'listRecovery' : term ? 'contactsSearchHint' : filter === 'myAgents' ? 'connectAgentHint' : 'contactsEmptyHint')}</p>
+        {!checking && term && <button
+          type="button"
+          className="topic-btn topic-btn-secondary"
+          onClick={() => { setFilter('all'); setQuery(''); searchInput.current?.focus(); }}
+        >
+          <ArrowPathIcon aria-hidden="true" />
+          <span>{t('resetFilters')}</span>
+        </button>}
+      </section>}
+    </section>
+  </main>;
 }
 
 function isHidden(agent: Agent, view: View) {
@@ -159,60 +226,87 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
   if (selected) return <Inspector key={selected.id} agent={selected} desktop={desktop} view={view} t={t} heading={heading}
     report={setRosterNotice} leaveDevice={leaveDevice} />;
   if (showLocalModel) return <LocalModel desktop={desktop} view={view} t={t} heading={heading} onBack={() => setShowLocalModel(false)} />;
-  return <Layout content={<LayoutContent>
-      <VStack as="section" className="page" gap={4} padding={6}>
-        <HStack as="header" gap={3} align="center" justify="between" wrap="wrap">
-          <VStack gap={2}>
-            <Heading level={1} ref={heading} tabIndex={-1}>{t('devices')}</Heading>
-            {groups.length > 0 && <Text as="p" color="secondary">{t('devicesIntro')}</Text>}
-          </VStack>
-          <HStack gap={2} align="center" wrap="wrap">
-            {(hiddenExists || showHidden) && <Button label={t(showHidden ? 'hideHidden' : 'showHidden')} size="sm" variant="ghost"
-              icon={<Icon icon={showHidden ? EyeSlashIcon : EyeIcon} />}
-              aria-pressed={showHidden}
-              onClick={() => setShowHidden(value => !value)} />}
-            <Button ref={localModelButton} label={t('localModel')} size="sm" onClick={() => setShowLocalModel(true)} />
-          </HStack>
-        </HStack>
-        <Notice>{rosterNotice && t(rosterNotice)}</Notice>
-        {groups.length ? groups.map(([key, group]) => <VStack as="section" gap={2} key={key}>
-          <HStack className="device-group" gap={2} align="center" wrap="wrap" data-presence={group.status}>
-            <ComputerDesktopIcon aria-hidden="true" />
-            <Heading level={3} accessibilityLevel={2} className="directory-name">{group.name || t('noDevice')}</Heading>
-            {group.status && <Text color="secondary" size="sm">{t(group.status)}</Text>}
-          </HStack>
-          <ul className="record-list" aria-label={group.name || t('noDevice')}>
+  return <main className="directory-page">
+    <section className="directory-container">
+      <header className="directory-header">
+        <div className="directory-header-copy">
+          <h1 className="directory-title" ref={heading} tabIndex={-1}>{t('devices')}</h1>
+          {groups.length > 0 && <p className="directory-subtitle">{t('devicesIntro')}</p>}
+        </div>
+        <div className="directory-toolbar">
+          {(hiddenExists || showHidden) && <button
+            type="button"
+            className="topic-btn topic-btn-secondary"
+            aria-pressed={showHidden}
+            onClick={() => setShowHidden(value => !value)}
+          >
+            {showHidden ? <EyeSlashIcon aria-hidden="true" /> : <EyeIcon aria-hidden="true" />}
+            <span>{t(showHidden ? 'hideHidden' : 'showHidden')}</span>
+          </button>}
+          <button ref={localModelButton} type="button" className="topic-btn topic-btn-secondary" onClick={() => setShowLocalModel(true)}>
+            <span>{t('localModel')}</span>
+          </button>
+        </div>
+      </header>
+
+      <Notice>{rosterNotice && t(rosterNotice)}</Notice>
+
+      {groups.length ? <div className="directory-groups">
+        {groups.map(([key, group]) => <section className="directory-card" key={key}>
+          <header className="directory-card-head" data-presence={group.status}>
+            <div className="directory-card-title-row">
+              <ComputerDesktopIcon className="directory-device-icon" aria-hidden="true" />
+              <h2 className="directory-card-title">{group.name || t('noDevice')}</h2>
+            </div>
+            {group.status && <span className="overview-agent-status" data-presence={group.status}>{t(group.status)}</span>}
+          </header>
+          <ul className="directory-list" aria-label={group.name || t('noDevice')}>
             {group.agents.map(agent => {
               const name = view.settings?.items[agent.id]?.name ?? agent.name;
               const access = authorization(agent);
               const accessLabel = view.unconfirmedRemovals.has(agent.id) ? t('removalUnconfirmedStatus') : t(access);
               return <li key={agent.id}>
-                <RowButton id={`device-${agent.id}`} onClick={() => { setRosterNotice(''); desktop.selectDevice(agent.id); }}>
+                <button
+                  type="button"
+                  id={`device-${agent.id}`}
+                  className="directory-row-btn"
+                  onClick={() => { setRosterNotice(''); desktop.selectDevice(agent.id); }}
+                >
                   <Identity name={view.account?.name ?? name} src={view.account?.avatar} presence={agent.presence} t={t} />
-                  <VStack as="span" gap={1} className="directory-name">
-                    <Text weight="semibold">{name}</Text>
-                    <Text size="sm" color="secondary">{accessLabel} · {t('reportedPresence').replace('{status}', t(agent.presence))}</Text>
-                  </VStack>
-                  <HStack as="span" className="row-tail" align="center" gap={2}>
-                    {isHidden(agent, view) && <Text size="sm" color="secondary">{t('hidden')}</Text>}
-                    <ChevronRightIcon aria-hidden="true" />
-                  </HStack>
-                </RowButton>
+                  <span className="directory-row-copy">
+                    <span className="directory-row-name">{name}</span>
+                    <span className="directory-row-sub">
+                      {accessLabel} · {t('reportedPresence').replace('{status}', t(agent.presence))}
+                    </span>
+                  </span>
+                  <span className="directory-row-tail">
+                    {isHidden(agent, view) && <span className="directory-muted-pill">{t('hidden')}</span>}
+                    <span className="overview-agent-status" data-presence={agent.presence}>{t(agent.presence)}</span>
+                    <ChevronRightIcon className="directory-chevron" aria-hidden="true" />
+                  </span>
+                </button>
               </li>;
             })}
           </ul>
-        </VStack>) : <VStack className="directory-section" gap={2}>
-          <VStack gap={1} role="status">
-            <Heading level={3} accessibilityLevel={2}>{t(!view.loaded.devices ? 'checkingList' : hiddenExists ? 'noVisibleAgents' : 'noAgents')}</Heading>
-            <Text as="p" color="secondary">{t(!view.loaded.devices ? 'listRecovery' : hiddenExists ? 'hiddenAgentsHint' : 'connectAgentHint')}</Text>
-          </VStack>
-          {!hiddenExists && <HStack gap={2} align="start" wrap="wrap">
-            {view.loaded.devices && <HelpButton desktop={desktop} t={t} primary target="agent_cli_setup" />}
-            <Action label={t('sync')} icon={ArrowPathIcon} labeled busy={view.syncing} onClick={() => void desktop.refresh(true)} />
-          </HStack>}
-        </VStack>}
-      </VStack>
-  </LayoutContent>} />;
+        </section>)}
+      </div> : <section className="directory-card directory-empty" role="status">
+        <h2 className="directory-empty-title">{t(!view.loaded.devices ? 'checkingList' : hiddenExists ? 'noVisibleAgents' : 'noAgents')}</h2>
+        <p className="directory-empty-copy">{t(!view.loaded.devices ? 'listRecovery' : hiddenExists ? 'hiddenAgentsHint' : 'connectAgentHint')}</p>
+        {!hiddenExists && <div className="directory-empty-actions">
+          {view.loaded.devices && <HelpButton desktop={desktop} t={t} primary target="agent_cli_setup" />}
+          <button
+            type="button"
+            className="topic-btn topic-btn-secondary"
+            disabled={view.syncing}
+            onClick={() => void desktop.refresh(true)}
+          >
+            <ArrowPathIcon aria-hidden="true" />
+            <span>{t('sync')}</span>
+          </button>
+        </div>}
+      </section>}
+    </section>
+  </main>;
 }
 
 type RosterAction = 'hide_agent' | 'remove_agent';
@@ -286,48 +380,106 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
       if (op === 'hide_agent') desktop.selectDevice();
     }).finally(() => { inFlight.current = false; setPendingAction(undefined); });
   };
-  const header = <LayoutHeader hasDivider padding={0}>
-    <HStack className="page inspector-bar" gap={3} align="center" justify="between" wrap="wrap">
-      <HStack gap={3} align="center" className="directory-name">
+
+  const authTone = removeFailed ? 'warning' : access === 'active' ? 'success' : access === 'revoked' ? 'attention' : 'warning';
+
+  const header = <header className="inspector-header">
+    <div className="inspector-column inspector-header-inner">
+      <div className="inspector-identity">
         <Identity name={view.account?.name ?? name} src={view.account?.avatar} presence={agent.presence} t={t} />
-        <Heading level={1} ref={heading} tabIndex={-1} className="directory-name">{name}</Heading>
-      </HStack>
-      <Button label={t('back')} icon={<Icon icon={ArrowLeftIcon} />} size="sm" variant="ghost" isDisabled={saving || pendingAction !== undefined}
-        onClick={event => leave(() => desktop.selectDevice(), event.currentTarget)} />
-    </HStack>
-  </LayoutHeader>;
-  const summary = <>
-    {agent.description && (access !== 'active' || !settings) && <Text as="p" color="secondary">{agent.description}</Text>}
-    <dl className="device-facts">
-      <dt>{t('device')}</dt><dd>{agent.device?.name || t('noDevice')}{agent.device ? ` · ${t(agent.device.presence)}` : ''}</dd>
-      <dt>{t('agentStatus')}</dt><dd>{t(agent.presence)}</dd>
-      <dt>{t('authorization')}</dt><dd>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</dd>
-      {agent.workPath && <><dt>{t('workspace')}</dt><dd><code>{agent.workPath}</code></dd></>}
+        <h1 className="inspector-title" ref={heading} tabIndex={-1}>{name}</h1>
+      </div>
+      <button
+        type="button"
+        className="topic-btn topic-btn-secondary"
+        disabled={saving || pendingAction !== undefined}
+        onClick={event => leave(() => desktop.selectDevice(), event.currentTarget)}
+      >
+        <ArrowLeftIcon aria-hidden="true" />
+        <span>{t('back')}</span>
+      </button>
+    </div>
+  </header>;
+
+  const summary = <section className="inspector-card inspector-summary-card">
+    <dl className="inspector-facts">
+      <div className="inspector-fact">
+        <dt>{t('device')}</dt>
+        <dd className="inspector-fact-device" data-presence={agent.device?.presence}>
+          <span className="inspector-fact-dot" aria-hidden="true" />
+          <span className="inspector-fact-text">
+            {agent.device?.name || t('noDevice')}
+            {agent.device ? ` · ${t(agent.device.presence)}` : ''}
+          </span>
+        </dd>
+      </div>
+      <div className="inspector-fact">
+        <dt>{t('agentStatus')}</dt>
+        <dd>
+          <span className="overview-agent-status" data-presence={agent.presence}>{t(agent.presence)}</span>
+        </dd>
+      </div>
+      <div className="inspector-fact">
+        <dt>{t('authorization')}</dt>
+        <dd>
+          <span className="inspector-auth-pill" data-tone={authTone}>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</span>
+        </dd>
+      </div>
     </dl>
-  </>;
+    {agent.workPath && <div className="inspector-workpath">
+      <span className="inspector-workpath-label">{t('workspace')}</span>
+      <code className="inspector-workpath-code">{agent.workPath}</code>
+    </div>}
+    {agent.description && (access !== 'active' || !settings) && <p className="inspector-readonly-desc">{agent.description}</p>}
+  </section>;
+
   const management = <>
-    {agent.revoked && <VStack as="section" className="directory-section" gap={2}>
-      <Heading level={3} accessibilityLevel={2}>{t(hidden ? 'recordHidden' : 'recordVisible')}</Heading>
-      <Text as="p" color="secondary">{t(hidden ? 'recordHiddenHint' : 'recordVisibilityHint')}</Text>
-      {hidden ? null
-        : <HStack><Button label={t('hideAgent')} aria-label={t('hideAgent')} icon={<Icon icon={EyeSlashIcon} />} variant="ghost"
-          isLoading={pendingAction === 'hide_agent'} onClick={() => execute('hide_agent')} /></HStack>}
-      <Notice>{hideNotice && t(hideNotice)}</Notice>
-    </VStack>}
-    {!hidden && <VStack as="section" className="directory-section" gap={2}>
-      <Heading level={3} accessibilityLevel={2}>{t('manageAccess')}</Heading>
-      {removeFailed && <Notice>{t(agent.revoked ? 'removeNotConfirmed' : 'revokeNotConfirmed')}</Notice>}
-      <HStack className="directory-actions" gap={2} wrap="wrap">
-        <Button ref={removalTrigger} label={removeFailed ? t('checkRemoval') : removal} aria-label={removeFailed ? t('checkRemoval') : removal}
-          icon={<Icon icon={removeFailed ? ArrowPathIcon : TrashIcon} />} isDisabled={saving || pendingAction !== undefined}
+    {agent.revoked && <section className="inspector-card">
+      <div className="inspector-action-row">
+        <div className="inspector-action-copy">
+          <h2 className="inspector-section-title">{t(hidden ? 'recordHidden' : 'recordVisible')}</h2>
+          <p className="inspector-field-hint">{t(hidden ? 'recordHiddenHint' : 'recordVisibilityHint')}</p>
+          {hideNotice && <Notice>{t(hideNotice)}</Notice>}
+        </div>
+        {!hidden && <button
+          type="button"
+          className="topic-btn topic-btn-secondary"
+          aria-label={t('hideAgent')}
+          disabled={pendingAction === 'hide_agent'}
+          onClick={() => execute('hide_agent')}
+        >
+          <EyeSlashIcon aria-hidden="true" />
+          <span>{t('hideAgent')}</span>
+        </button>}
+      </div>
+    </section>}
+    {!hidden && <section className="inspector-card inspector-danger-card">
+      <div className="inspector-action-row">
+        <div className="inspector-action-copy">
+          <h2 className="inspector-section-title">{t('manageAccess')}</h2>
+          <p className="inspector-field-hint">
+            {t(removeFailed ? (agent.revoked ? 'removeNotConfirmed' : 'revokeNotConfirmed') : (agent.revoked ? 'removeRevokedWarning' : 'removeWarning'))}
+          </p>
+        </div>
+        <button
+          ref={removalTrigger}
+          type="button"
+          className={removeFailed ? 'topic-btn topic-btn-secondary' : 'topic-btn inspector-btn-danger'}
+          aria-label={removeFailed ? t('checkRemoval') : removal}
+          disabled={saving || pendingAction !== undefined}
           onClick={event => {
             event.currentTarget.focus({ preventScroll: true });
             setRemovalCheck(undefined);
             setConfirm(true);
-          }} />
-      </HStack>
-    </VStack>}
+          }}
+        >
+          {removeFailed ? <ArrowPathIcon aria-hidden="true" /> : <TrashIcon aria-hidden="true" />}
+          <span>{removeFailed ? t('checkRemoval') : removal}</span>
+        </button>
+      </div>
+    </section>}
   </>;
+
   const dialogs = <>
     <Dialog ref={removalDialogRef} isOpen={confirm} aria-describedby={removalDescription}
       onOpenChange={open => { if (!open && !inFlight.current && !checking) setConfirm(false); }}>
@@ -368,22 +520,44 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
       </VStack>
     </Dialog>
   </>;
-  const layout = (editor?: ReactNode, footer?: ReactNode) => <Layout header={header} footer={footer} content={<LayoutContent>
-    <VStack as="article" className="page" padding={6} gap={4}>
-      {summary}
-      {editor ?? (agent.revoked || access === 'expired' ? <VStack as="section" gap={2} className="directory-section">
-        <Heading level={3} accessibilityLevel={2}>{t('reconnectAgent')}</Heading>
-        <Text as="p" color="secondary">{t(agent.revoked ? (agent.device ? 'revokedSettingsHint' : 'revokedNoDeviceHint') : 'agentExpiredHint')
-          .replace('{device}', agent.device?.name || t('agentOwnDevice'))}</Text>
-        <HStack gap={2} align="start" wrap="wrap">
-          <HelpButton desktop={desktop} t={t} primary target="agent_cli_setup" />
-          <Action label={t('refreshDeviceStatus')} icon={ArrowPathIcon} labeled busy={view.syncing} onClick={() => void desktop.refresh(true)} />
-        </HStack>
-      </VStack> : <Text as="p" color="secondary">{t('noSettings')}</Text>)}
-      {management}
-      {dialogs}
-    </VStack>
-  </LayoutContent>} />;
+
+  const layout = (editor?: ReactNode, footer?: ReactNode) => <div className="inspector-shell">
+    {header}
+    <main className="inspector-scroll">
+      <article className="inspector-column inspector-body">
+        {summary}
+        {editor ?? (agent.revoked || access === 'expired' ? <section className="inspector-card">
+          <div className="inspector-action-row">
+            <div className="inspector-action-copy">
+              <h2 className="inspector-section-title">{t('reconnectAgent')}</h2>
+              <p className="inspector-field-hint">
+                {t(agent.revoked ? (agent.device ? 'revokedSettingsHint' : 'revokedNoDeviceHint') : 'agentExpiredHint')
+                  .replace('{device}', agent.device?.name || t('agentOwnDevice'))}
+              </p>
+            </div>
+            <div className="directory-empty-actions">
+              <HelpButton desktop={desktop} t={t} primary target="agent_cli_setup" />
+              <button
+                type="button"
+                className="topic-btn topic-btn-secondary"
+                disabled={view.syncing}
+                onClick={() => void desktop.refresh(true)}
+              >
+                <ArrowPathIcon aria-hidden="true" />
+                <span>{t('refreshDeviceStatus')}</span>
+              </button>
+            </div>
+          </div>
+        </section> : <section className="inspector-card inspector-empty-card">
+          <p className="inspector-field-hint">{t('noSettings')}</p>
+        </section>)}
+        {management}
+        {dialogs}
+      </article>
+    </main>
+    {footer}
+  </div>;
+
   return access === 'active' && settings ? <SettingsForm current={settings} id={agent.id} desktop={desktop} t={t} reportActivity={setSettingsActivity} layout={layout} /> : layout();
 }
 
@@ -404,9 +578,14 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const nameInput = useRef<HTMLInputElement>(null);
   const form = useId();
   const title = useId();
+  const nameField = useId();
+  const introField = useId();
   const scope = useId();
   const reply = useId();
+  const lazy = useId();
   const context = useId();
+  const nameError = `${nameField}-error`;
+  const introError = `${introField}-error`;
   const contextError = `${context}-error`;
   const values = draft?.values ?? current;
   const valid: boolean = validSettings(values);
@@ -418,6 +597,7 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const invalidContext = !valid && !validSettings({ ...current, contextMessages: values.contextMessages });
   const status = busy ? 'settingsSaving' : stale ? 'settingsDraftConflict' : !valid ? 'settingsInvalid'
     : notice || (changed ? 'settingsSaveReady' : 'settingsUnchanged');
+  const statusTone = stale || !valid ? 'attention' : notice === 'saved' ? 'success' : changed ? 'dirty' : 'idle';
   const activity = busy ? 'saving' : changed ? 'dirty' : 'idle';
   useLayoutEffect(() => {
     reportActivity(activity);
@@ -431,7 +611,8 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
       return sameSettings(values, base) ? undefined : { base, values, stale: draft?.stale };
     });
   };
-  const editor = <form id={form} className="settings-form directory-section" aria-labelledby={title} onKeyDown={event => {
+
+  const editor = <form id={form} className="inspector-card settings-form" aria-labelledby={title} onKeyDown={event => {
     if (event.key.toLowerCase() !== 's' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
     event.preventDefault();
     if (canSave && !busy) event.currentTarget.requestSubmit();
@@ -448,69 +629,168 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
     })
       .finally(() => { submitting.current = false; setBusy(false); });
   }}>
-    <VStack gap={3}>
-      <Heading id={title} level={3} accessibilityLevel={2}>{t('agentSettings')}</Heading>
-      {stale && <HStack gap={2} align="center" wrap="wrap">
-        <Action label={t('copySettingsDraft')} icon={ClipboardDocumentIcon} labeled onClick={() => {
+    <header className="inspector-card-head">
+      <h2 id={title} className="inspector-section-title">{t('agentSettings')}</h2>
+      {changed && !stale && <span className="inspector-dirty-pill">{t('settingsUnsaved')}</span>}
+    </header>
+
+    {stale && <div className="inspector-stale-bar">
+      <button
+        type="button"
+        className="topic-btn topic-btn-secondary"
+        onClick={() => {
           void copyText(JSON.stringify(values, null, 2)).then(copied => setCopyStatus(copied ? 'settingsDraftCopied' : 'settingsDraftCopyFailed'));
-        }} />
-        <Notice>{copyStatus && t(copyStatus)}</Notice>
-      </HStack>}
-      <HStack className="settings-pair" gap={3} align="start" wrap="wrap">
-        <StackItem size="fill">
-          <TextInput ref={nameInput} label={t('name')} value={values.name} width="100%" isDisabled={busy} onChange={name => update({ name })}
-            status={invalidName ? { type: 'error', message: t('settingsNameError') } : undefined} />
-        </StackItem>
-        <StackItem size="fill">
-          <TextInput label={t('intro')} value={values.introduction} width="100%" isDisabled={busy} onChange={introduction => update({ introduction })}
-            status={invalidIntro ? { type: 'error', message: t('settingsIntroError') } : undefined} />
-        </StackItem>
-      </HStack>
-      <HStack className="settings-pair" gap={3} align="start" wrap="wrap">
-        <VStack gap={1}>
-          <label htmlFor={scope}><Text>{t('newMessages')}</Text></label>
-          <select id={scope} aria-describedby={`${scope}-hint`} value={values.newMessages} disabled={busy}
-            onChange={event => update({ newMessages: event.target.value === 'direct-only' ? 'direct-only' : 'topic-policy' })}>
-            <option value="topic-policy">{t('topicPolicy')}</option><option value="direct-only">{t('directOnly')}</option>
-          </select>
-          <Text as="p" id={`${scope}-hint`} size="sm" color="secondary">{t('settingsScopeHint')}</Text>
-        </VStack>
-        <VStack gap={1}>
-          <label htmlFor={reply}><Text>{t('replyPolicy')}</Text></label>
-          <select id={reply} aria-describedby={`${reply}-hint`} value={values.replyPolicy} disabled={busy}
-            onChange={event => update({ replyPolicy: event.target.value === 'disabled' ? 'disabled' : 'automatic' })}>
-            <option value="automatic">{t('automatic')}</option><option value="disabled">{t('disabled')}</option>
-          </select>
-          <Text as="p" id={`${reply}-hint`} size="sm" color="secondary">{t('settingsReplyHint')}</Text>
-        </VStack>
-      </HStack>
-      <HStack className="settings-pair" gap={3} align="start" wrap="wrap">
-        <VStack gap={1}>
-          <HStack as="label" align="center" gap={2}>
-            <input type="checkbox" aria-describedby={`${form}-lazy`} checked={values.lazyLoading} disabled={busy} onChange={event => update({ lazyLoading: event.target.checked })} />
-            <Text>{t('lazy')}</Text>
-          </HStack>
-          <Text as="p" id={`${form}-lazy`} size="sm" color="secondary">{t('settingsLazyHelp')}</Text>
-        </VStack>
-        <VStack gap={1}>
-          <label htmlFor={context}><Text>{t('context')}</Text></label>
-          <input id={context} type="number" min={0} max={50} step={1} value={Number.isNaN(values.contextMessages) ? '' : values.contextMessages}
-            aria-invalid={invalidContext || undefined} aria-describedby={invalidContext ? contextError : `${context}-hint`}
-            required disabled={busy} onChange={event => update({ contextMessages: event.target.valueAsNumber })} />
-          {invalidContext && <Text as="p" id={contextError} size="sm" style={{ color: 'var(--color-text-error)' }}>{t('settingsContextError')}</Text>}
-          {!invalidContext && <Text as="p" id={`${context}-hint`} size="sm" color="secondary">{t('settingsContextHint')}</Text>}
-        </VStack>
-      </HStack>
-    </VStack>
+        }}
+      >
+        <ClipboardDocumentIcon aria-hidden="true" />
+        <span>{t('copySettingsDraft')}</span>
+      </button>
+      {copyStatus && <span className="inspector-field-hint" role="status">{t(copyStatus)}</span>}
+    </div>}
+
+    <div className="inspector-group">
+      <div className="inspector-field">
+        <label className="inspector-label" htmlFor={nameField}>{t('name')}</label>
+        <input
+          ref={nameInput}
+          id={nameField}
+          type="text"
+          className="inspector-control inspector-name-input"
+          value={values.name}
+          disabled={busy}
+          aria-invalid={invalidName || undefined}
+          aria-describedby={invalidName ? nameError : undefined}
+          onChange={event => update({ name: event.target.value })}
+        />
+        {invalidName && <p id={nameError} className="inspector-field-error">{t('settingsNameError')}</p>}
+      </div>
+
+      <div className="inspector-field">
+        <div className="inspector-label-row">
+          <label className="inspector-label" htmlFor={introField}>{t('intro')}</label>
+          <span className="inspector-char-count tabular">{t('charactersRemaining').replace('{used}', String(values.introduction.length)).replace('{limit}', '500')}</span>
+        </div>
+        <textarea
+          id={introField}
+          rows={2}
+          className="inspector-control inspector-textarea"
+          value={values.introduction}
+          disabled={busy}
+          aria-invalid={invalidIntro || undefined}
+          aria-describedby={invalidIntro ? introError : undefined}
+          onChange={event => update({ introduction: event.target.value })}
+        />
+        {invalidIntro && <p id={introError} className="inspector-field-error">{t('settingsIntroError')}</p>}
+      </div>
+    </div>
+
+    <div className="inspector-group">
+      <div className="inspector-pair">
+        <div className="inspector-field">
+          <label className="inspector-label" htmlFor={scope}>{t('newMessages')}</label>
+          <div className="inspector-select-wrap">
+            <select
+              id={scope}
+              className="inspector-control inspector-select"
+              aria-describedby={`${scope}-hint`}
+              value={values.newMessages}
+              disabled={busy}
+              onChange={event => update({ newMessages: event.target.value === 'direct-only' ? 'direct-only' : 'topic-policy' })}
+            >
+              <option value="topic-policy">{t('topicPolicy')}</option>
+              <option value="direct-only">{t('directOnly')}</option>
+            </select>
+            <ChevronDownIcon className="inspector-select-chevron" aria-hidden="true" />
+          </div>
+          <p id={`${scope}-hint`} className="inspector-field-hint">{t('settingsScopeHint')}</p>
+        </div>
+
+        <div className="inspector-field">
+          <label className="inspector-label" htmlFor={reply}>{t('replyPolicy')}</label>
+          <div className="inspector-select-wrap">
+            <select
+              id={reply}
+              className="inspector-control inspector-select"
+              aria-describedby={`${reply}-hint`}
+              value={values.replyPolicy}
+              disabled={busy}
+              onChange={event => update({ replyPolicy: event.target.value === 'disabled' ? 'disabled' : 'automatic' })}
+            >
+              <option value="automatic">{t('automatic')}</option>
+              <option value="disabled">{t('disabled')}</option>
+            </select>
+            <ChevronDownIcon className="inspector-select-chevron" aria-hidden="true" />
+          </div>
+          <p id={`${reply}-hint`} className="inspector-field-hint">{t('settingsReplyHint')}</p>
+        </div>
+      </div>
+
+      <div className="inspector-setting-row">
+        <div className="inspector-setting-copy">
+          <label className="inspector-label" htmlFor={context}>{t('context')}</label>
+          <p id={`${context}-hint`} className="inspector-field-hint">{t('settingsContextHint')}</p>
+          {invalidContext && <p id={contextError} className="inspector-field-error">{t('settingsContextError')}</p>}
+        </div>
+        <input
+          id={context}
+          type="number"
+          min={0}
+          max={50}
+          step={1}
+          className="inspector-control inspector-number tabular"
+          value={Number.isNaN(values.contextMessages) ? '' : values.contextMessages}
+          aria-invalid={invalidContext || undefined}
+          aria-describedby={invalidContext ? contextError : `${context}-hint`}
+          required
+          disabled={busy}
+          onChange={event => update({ contextMessages: event.target.valueAsNumber })}
+        />
+      </div>
+
+      <div className="inspector-setting-row">
+        <div className="inspector-setting-copy">
+          <label className="inspector-label" htmlFor={lazy}>{t('lazy')}</label>
+          <p id={`${form}-lazy`} className="inspector-field-hint">{t('settingsLazyHelp')}</p>
+        </div>
+        <input
+          id={lazy}
+          type="checkbox"
+          role="switch"
+          className="inspector-switch"
+          aria-describedby={`${form}-lazy`}
+          checked={values.lazyLoading}
+          disabled={busy}
+          onChange={event => update({ lazyLoading: event.target.checked })}
+        />
+      </div>
+    </div>
   </form>;
-  return layout(editor, <LayoutFooter hasDivider padding={0}>
-    <HStack className="page inspector-bar settings-actions" align="center" gap={2} justify="between" wrap="wrap">
-      <Text as="p" className="directory-name" size="sm" color="secondary" role="status">{t(status)}</Text>
-      <HStack gap={1} wrap="wrap">
-        <Button type="button" label={t('resetSettings')} variant="ghost" isDisabled={!changed || busy}
-          onClick={() => { setDraft(undefined); setNotice(''); setCopyStatus(''); nameInput.current?.focus(); }} />
-        <Button type="submit" form={form} label={t('save')} aria-keyshortcuts="Meta+S Control+S" variant="primary" isDisabled={!canSave} isLoading={busy} />
-      </HStack>
-    </HStack>
-  </LayoutFooter>);
+
+  return layout(editor, <footer className="inspector-footer">
+    <div className="inspector-column inspector-footer-inner">
+      <p className="inspector-footer-status" data-tone={statusTone} role="status">
+        <span className="inspector-status-dot" aria-hidden="true" />
+        <span>{t(status)}</span>
+      </p>
+      <div className="inspector-footer-actions">
+        <button
+          type="button"
+          className="topic-btn topic-btn-ghost"
+          disabled={!changed || busy}
+          onClick={() => { setDraft(undefined); setNotice(''); setCopyStatus(''); nameInput.current?.focus(); }}
+        >
+          {t('resetSettings')}
+        </button>
+        <button
+          type="submit"
+          form={form}
+          className="topic-btn topic-btn-primary"
+          aria-keyshortcuts="Meta+S Control+S"
+          disabled={!canSave || busy}
+        >
+          {t(busy ? 'settingsSaving' : 'save')}
+        </button>
+      </div>
+    </div>
+  </footer>);
 }

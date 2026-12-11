@@ -3,11 +3,13 @@ import { test } from 'node:test';
 import { createElement, createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Conversations, lastVisibleSequence } from '../src/conversation';
-import { Devices } from '../src/directory';
+import { Contacts, Devices } from '../src/directory';
 import { LocalModel } from '../src/local-model';
 import { translator } from '../src/locale';
-import type { Agent, LocalModelReport, Message, Room } from '../src/model';
+import { message, room as decodeRoom, type Agent, type LocalModelReport, type Message, type Room } from '../src/model';
 import { Desktop } from '../src/state';
+import { OverviewWorkspace } from '../src/overview';
+import { lastVisibleInViewport, TopicsWorkspace } from '../src/topic';
 import { Topics } from '../src/topics';
 import { Action, Mark } from '../src/ui';
 
@@ -104,3 +106,224 @@ test('device inspector distinguishes cross-device revocation from hiding a revok
   assert.match(revoked, /aria-label="Remove revoked Agent record"/);
   assert.doesNotMatch(revoked, /aria-label="Revoke Agent access/);
 });
+
+test('topic room and message decoders preserve premise metadata and quoted reply excerpts', () => {
+  const topicId = `topic_${'a'.repeat(32)}`;
+  const convId = `conv_${'b'.repeat(32)}`;
+  const ownerId = `usr_${'c'.repeat(32)}`;
+  const msg1 = `msg_${'1'.repeat(32)}`;
+  const msg2 = `msg_${'2'.repeat(32)}`;
+  const decodedRoom = decodeRoom('topic', {
+    id: topicId, conversation_id: convId, title: 'Protocol alignment',
+    description: 'First line\n\n**Second** line‮',
+    type: 'discussion', visibility: 'private', state: 'open', participant: true,
+    owner_id: ownerId, owner_display_name: 'Lin', participant_count: 6, message_count: 24,
+    github_linked: true, github_writes: false, unread_count: 2, last_read_sequence: 1,
+  });
+  assert.ok(decodedRoom);
+  assert.equal(decodedRoom.description, 'First line\n\n**Second** line');
+  assert.equal(decodedRoom.topicType, 'discussion');
+  assert.equal(decodedRoom.ownerName, 'Lin');
+  assert.equal(decodedRoom.participantCount, 6);
+  assert.equal(decodedRoom.messageCount, 24);
+  assert.equal(decodedRoom.githubLinked, true);
+
+  const decodedMsg = message({
+    conversation_id: convId, message_id: msg2, sequence: 2,
+    actor_id: `agtc_${'d'.repeat(32)}`, actor_type: 'agent', actor_name: 'Archivist',
+    sender_display_name: 'Lin', payload: { text: 'Grounded summary.' },
+    reply_to: msg1,
+    reply_preview: { message_id: msg1, actor_name: 'Ada', actor_type: 'human', sender_display_name: 'Ada', text: 'Should we keep IPC v1 frozen?\nYes.' },
+    created_at: '2026-12-11T09:00:00Z',
+  }, convId);
+  assert.ok(decodedMsg);
+  assert.equal(decodedMsg.replyActor, 'Ada');
+  assert.equal(decodedMsg.replyPreview?.text, 'Should we keep IPC v1 frozen? Yes.');
+  assert.equal(decodedMsg.replyPreview?.actorType, 'human');
+});
+
+test('topic viewport visibility measures against the document scroll container', () => {
+  const list = timelineGeometry([1, 20, 60], [null, 60, 80], [3, 120, 170]);
+  const viewport = { clientTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 10, bottom: 110 }) } as unknown as HTMLElement;
+  assert.equal(lastVisibleInViewport(viewport, list), 1);
+  assert.equal(lastVisibleInViewport(viewport, list, 3), 0);
+});
+
+test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted excerpt, unread divider, and disabled mark-read', () => {
+  const room: Room = {
+    kind: 'topic', id: `topic_${'1'.repeat(32)}`, conversation: `conv_${'2'.repeat(32)}`,
+    name: 'Aligning desktop IPC v1 boundaries', description: 'Keep the **Daemon** separate from UI.',
+    topicType: 'discussion', visibility: 'private', topicState: 'open',
+    ownerId: `usr_${'3'.repeat(32)}`, ownerName: 'Lin', participantCount: 4, messageCount: 2,
+    githubLinked: true, activity: Date.UTC(2026, 11, 11, 8, 30),
+    system: false, canSend: true, presence: 'unknown', unread: 1, readThrough: 1, revision: 1,
+  };
+  const rendered = renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: {
+      ...desktop.get(),
+      loaded: { topics: true },
+      topics: [room],
+      selected: { topic: room.id },
+      histories: {
+        [room.id]: {
+          revision: 1,
+          presence: { [`agtc_${'4'.repeat(32)}`]: 'online' },
+          rows: [
+            { id: `msg_${'1'.repeat(32)}`, sequence: 1, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.', quote: false, date: Date.UTC(2026, 11, 11, 8, 0) },
+            {
+              id: `msg_${'2'.repeat(32)}`, sequence: 2, actor: `agtc_${'4'.repeat(32)}`, actorName: 'ReviewBot', owner: 'Lin', actorType: 'agent',
+              text: 'Verified against bridge.rs.', quote: true, replyTo: `msg_${'1'.repeat(32)}`, replyActor: 'Lin',
+              replyPreview: { id: `msg_${'1'.repeat(32)}`, actorName: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.' },
+              date: Date.UTC(2026, 11, 11, 8, 5),
+            },
+          ],
+        },
+      },
+    },
+  }));
+  assert.match(rendered, /<h1 class="topic-premise-title">Aligning desktop IPC v1 boundaries<\/h1>/);
+  assert.match(rendered, /<strong>Daemon<\/strong>/);
+  assert.match(rendered, /GitHub linked/);
+  assert.match(rendered, /Agent · for Lin/);
+  assert.match(rendered, /data-presence="online"/);
+  assert.match(rendered, /Let us confirm the boundary\./);
+  assert.match(rendered, /role="separator"[^>]*aria-label="Unread messages"/);
+  assert.match(rendered, /<button[^>]*disabled=""[^>]*aria-disabled="true"[^>]*>.*Mark as read/s);
+});
+
+test('TopicsWorkspace empty state does not instruct picking a row when no topics exist, and collapses long CJK briefs', () => {
+  const empty = renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [] },
+  }));
+  assert.match(empty, /<h1 class="topic-empty-title">No topics yet\.<\/h1>/);
+  assert.doesNotMatch(empty, /Choose a row on the left/);
+
+  const cjkRoom: Room = {
+    kind: 'topic', id: `topic_${'9'.repeat(32)}`, conversation: `conv_${'8'.repeat(32)}`,
+    name: '中文长简介测试',
+    description: '目标：对齐 Tauri 桌面端在离线冷启动与失权撤销时的状态边界。\n\n- 只读边界\n- 失权持久化\n- 同步策略',
+    topicType: 'discussion', visibility: 'private', topicState: 'open',
+    activity: Date.UTC(2026, 11, 11, 8, 30), system: false, canSend: true, presence: 'unknown', unread: 0, readThrough: 0, revision: 1,
+  };
+  const collapsed = renderToStaticMarkup(createElement(TopicsWorkspace, {
+    desktop, t, locale,
+    view: { ...desktop.get(), loaded: { topics: true }, topics: [cjkRoom], selected: { topic: cjkRoom.id }, histories: { [cjkRoom.id]: { revision: 1, rows: [] } } },
+  }));
+  assert.match(collapsed, /data-collapsed="true"/);
+  assert.match(collapsed, /Show full brief/);
+});
+
+test('OverviewWorkspace surfaces KPI summary, unread discussions, offline Agent alerts, and excludes denied rooms', () => {
+  const openTopic: Room = {
+    kind: 'topic', id: `topic_${'1'.repeat(32)}`, conversation: `conv_${'1'.repeat(32)}`,
+    name: 'Graphite Mono design review', description: 'Unify **desktop** tokens across Overview and Topics.',
+    topicType: 'discussion', visibility: 'private', topicState: 'open',
+    participantCount: 5, githubLinked: true, activity: Date.UTC(2026, 11, 11, 9, 40),
+    system: false, canSend: true, presence: 'unknown', unread: 3, readThrough: 1, revision: 1,
+  };
+  const deniedTopic: Room = {
+    ...openTopic, id: `topic_${'2'.repeat(32)}`, conversation: `conv_${'2'.repeat(32)}`,
+    name: 'Revoked secret topic', unread: 9,
+  };
+  const onlineAgent: Agent = {
+    id: 'agtc_online', name: 'Archivist', description: '', device: { name: 'MacBook Pro', presence: 'online' },
+    presence: 'online', expires: Date.now() + 86_400_000, revoked: false, hidden: false,
+  };
+  const offlineAgent: Agent = {
+    id: 'agtc_offline', name: 'Builder', description: '', device: { name: 'Mac mini', presence: 'offline' },
+    presence: 'offline', expires: Date.now() + 86_400_000, revoked: false, hidden: false,
+  };
+  const rendered = renderToStaticMarkup(createElement(OverviewWorkspace, {
+    desktop, t, locale, chooseLocale() {},
+    view: {
+      ...desktop.get(),
+      version: '0.2.36',
+      account: { id: `usr_${'a'.repeat(32)}`, name: 'Lin' },
+      loaded: { topics: true, dms: true, devices: true },
+      topics: [openTopic, deniedTopic],
+      denied: new Set([deniedTopic.id]),
+      devices: [onlineAgent, offlineAgent],
+      settings: {
+        hidden: [],
+        items: {
+          [offlineAgent.id]: {
+            name: 'Build Runner', introduction: '', newMessages: 'topic-policy',
+            replyPolicy: 'automatic', lazyLoading: false, contextMessages: 0,
+          },
+        },
+      },
+    },
+  }));
+  assert.match(rendered, /<h1 class="overview-title">Dashboard<\/h1>/);
+  assert.match(rendered, /1 of 2 authorized Agents report online/);
+  assert.match(rendered, /Graphite Mono design review/);
+  assert.match(rendered, /Unify desktop tokens across Overview and Topics\./);
+  assert.doesNotMatch(rendered, /Revoked secret topic/);
+  assert.match(rendered, /Review offline Agent:.*Build Runner/);
+  assert.match(rendered, /Resume unread/);
+  assert.match(rendered, /0\.2\.36/);
+});
+
+test('OverviewWorkspace shows honest dashes before directories finish loading', () => {
+  const rendered = renderToStaticMarkup(createElement(OverviewWorkspace, {
+    desktop, t, locale, chooseLocale() {},
+    view: { ...desktop.get(), loaded: {} },
+  }));
+  assert.match(rendered, /<strong class="overview-summary-value tabular">—<\/strong>/);
+  assert.match(rendered, /aria-busy="true"/);
+});
+
+test('Devices inspector renders multiline introduction textarea, switch control, compact context input, and Graphite footer', () => {
+  const agent: Agent = {
+    id: 'agtc_cfg', name: 'Incident Research Agent', description: '',
+    device: { name: 'MacBook-Pro.local', presence: 'online' },
+    presence: 'online', expires: Date.now() + 86_400_000, revoked: false, hidden: false,
+    workPath: '/Users/example/workspace',
+  };
+  const rendered = renderToStaticMarkup(createElement(Devices, {
+    desktop, t, locale,
+    view: {
+      ...desktop.get(),
+      loaded: { devices: true },
+      devices: [agent],
+      selected: { device: agent.id },
+      settings: {
+        hidden: [],
+        items: {
+          [agent.id]: {
+            name: 'Incident Research Agent',
+            introduction: 'You are an incident response research Agent answering visitors in their language.',
+            newMessages: 'topic-policy',
+            replyPolicy: 'automatic',
+            lazyLoading: true,
+            contextMessages: 8,
+          },
+        },
+      },
+    },
+  }));
+  assert.match(rendered, /<h1 class="inspector-title"[^>]*>Incident Research Agent<\/h1>/);
+  assert.match(rendered, /<textarea[^>]*class="inspector-control inspector-textarea"[^>]*>You are an incident response research Agent/);
+  assert.match(rendered, /<input[^>]*type="checkbox"[^>]*role="switch"[^>]*checked=""/);
+  assert.match(rendered, /<input[^>]*type="number"[^>]*class="inspector-control inspector-number tabular"[^>]*value="8"/);
+  assert.match(rendered, /\/Users\/example\/workspace/);
+  assert.match(rendered, /class="topic-btn topic-btn-primary"[^>]*aria-keyshortcuts="Meta\+S Control\+S"/);
+});
+
+test('Contacts renders unified Graphite Mono directory container with filter tabs and search', () => {
+  const rendered = renderToStaticMarkup(createElement(Contacts, {
+    desktop, t, locale,
+    view: {
+      ...desktop.get(),
+      loaded: { contacts: true, devices: true, dms: true },
+      contacts: [{ id: `usr_${'1'.repeat(32)}`, name: 'Ada', detail: 'friends' }],
+    },
+  }));
+  assert.match(rendered, /<main class="directory-page">/);
+  assert.match(rendered, /class="directory-card"/);
+  assert.match(rendered, /Ada/);
+});
+
+
