@@ -213,7 +213,7 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
   checkPath(windows.localAppData);
   checkPath(process.execPath);
   assertNative(process.execPath, arch);
-  return { arch, windows, run, ps, env, checkPath, newPrivate, hash, assertNative: (file, target = arch) => assertNative(file, target) };
+  return { arch, windows, run, ps, env, checkPath, newPrivate, hash };
 }
 
 module.exports = { host, hash, samePath, assertLocalPath, assertNative };

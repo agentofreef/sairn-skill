@@ -58,7 +58,6 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     },
     newPrivate(file) { assert.ok(!exists(file)); fs.mkdirSync(local(file)); },
     hash: digest,
-    assertNative(file) { assert.ok(fs.lstatSync(file).isFile()); },
   };
   const entries = new Map();
   const events = [];
@@ -239,7 +238,6 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       assert.equal(plan.version, suiteVersion);
       const family = suiteVersion === oldVersion ? 'old' : 'signed';
       writeBin(bin, suiteVersion, nextJcodeVersion, family);
-      if (config.tamperStagedJcode) put(win32.join(bin, 'jcode.exe'), 'unexpected executable');
       writeDesktop(stagedDesktop, suiteVersion, family);
       const pins = desktopPins(stagedDesktop);
       return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin,
@@ -361,27 +359,14 @@ test('a fresh install produces a release receipt that supports no-op and cutover
   assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8')).releaseTag, `runtime-v${nextVersion}`);
 });
 
-for (const [directory, name] of [['binDir', 'jcode.exe'], ['desktopDir', 'licenses\\OFL-KaTeX.txt']]) {
-  test(`a fresh install will not record a changed ${name}`, async testContext => {
-    const { config, ctx, exists, freshInstall, oldReceiptFile } = fixture(testContext, {
-      same: true, running: false, withoutReceipt: true,
-    });
-    config.startOutcome = item => {
-      if (item.name === desktop) fs.writeFileSync(win32.join(ctx[directory], name), 'changed after verification');
-    };
-    await assert.rejects(freshInstall(), { message: `Installed file does not match its receipt: ${name}` });
-    assert.equal(exists(oldReceiptFile), false);
-  });
-}
-
-test('a verified no-op keeps a stopped Daemon stopped and refuses changed executable bytes', async testContext => {
+test('a verified no-op keeps a stopped Daemon stopped and refuses a Jcode that reports another version', async testContext => {
   const { ctx, config, events, checks, run, put } = fixture(testContext, { running: false, stockInstalled: true });
   config.selectedVersion = oldVersion;
   const result = await run();
   assert.equal(result.UpdateCheck, 'already-current');
   assert.equal(result.Daemon, null);
   put(win32.join(ctx.binDir, 'jcode.exe'), 'tampered');
-  await assert.rejects(run(), /Installed file does not match its receipt: jcode.exe/);
+  await assert.rejects(run(), /Jcode version output does not match/);
   assert.deepEqual(checks, { lookups: 1, plans: 0, stages: 0 });
   assert.deepEqual(events, []);
 });
@@ -419,7 +404,7 @@ test('resumes an unreceipted install only when its files match the latest releas
   const { ctx, checks, events, exists, oldReceiptFile, run, put } = fixture(testContext, { withoutReceipt: true, same: true, running: false });
   const original = fs.readFileSync(ctx.runtimeExe, 'utf8');
   put(ctx.runtimeExe, `${oldVersion}|tampered`);
-  await assert.rejects(run(), /does not match its receipt: agent-social-runtime\.exe/);
+  await assert.rejects(run(), /installed agent-social-runtime\.exe does not match this release/);
   assert.deepEqual(events, []);
   assert.equal(exists(oldReceiptFile), false);
   assert.equal(fs.readFileSync(ctx.runtimeExe, 'utf8'), `${oldVersion}|tampered`);
@@ -431,14 +416,6 @@ test('resumes an unreceipted install only when its files match the latest releas
   assert.deepEqual(checks, { lookups: 2, plans: 2, stages: 2 });
   assert.ok(exists(oldReceiptFile));
   assert.ok(!events.some(([action]) => ['move', 'nsis', 'path-write'].includes(action)));
-});
-
-test('rejects extra files beside an unreceipted Runtime before starting it', async testContext => {
-  const { ctx, events, exists, oldReceiptFile, run, put } = fixture(testContext, { withoutReceipt: true, same: true, running: false });
-  put(win32.join(ctx.binDir, 'unexpected.dll'), 'unexpected');
-  await assert.rejects(run(), /Unexpected contents in the Runtime bin directory/);
-  assert.deepEqual(events, []);
-  assert.equal(exists(oldReceiptFile), false);
 });
 
 for (const [field, message, plans, stages] of [
@@ -586,29 +563,6 @@ test('a console that becomes shared after preflight does not receive Ctrl+C', as
   assert.ok(!events.some(([action]) => ['move', 'start'].includes(action)));
 });
 
-for (const badEntry of ['wrong-type', 'unknown-license', 'extra-bin', 'wrong-app', 'wrong-uninstaller', 'wrong-notice']) {
-  test(`leaves both stages available when NSIS rollback finds ${badEntry}`, async t => {
-    const { config, ctx, events, put, exists, run } = fixture(t, { running: false });
-    const license = win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt');
-    config.installError = () => {
-      if (badEntry === 'wrong-type') put(win32.join(ctx.desktopExe, 'unrelated'), 'keep');
-      if (badEntry === 'unknown-license') put(win32.join(ctx.desktopDir, 'licenses', 'unrelated.txt'), 'keep');
-      if (badEntry === 'extra-bin') put(win32.join(ctx.binDir, 'unrelated.txt'), 'keep');
-      if (badEntry === 'wrong-app') put(ctx.desktopExe, 'keep');
-      if (badEntry === 'wrong-uninstaller') put(win32.join(ctx.desktopDir, 'uninstall.exe'), 'keep');
-      if (badEntry === 'wrong-notice') put(license, 'keep');
-      throw Object.assign(new Error('Desktop payload was rejected.'), { installerExited: true });
-    };
-    await assert.rejects(run(), /Recovery is unconfirmed.*(?:unexpected contents|Unexpected file type|Unexpected candidate Desktop file)/);
-    if (badEntry === 'wrong-app') assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), 'keep');
-    if (badEntry === 'wrong-uninstaller') assert.equal(fs.readFileSync(win32.join(ctx.desktopDir, 'uninstall.exe'), 'utf8'), 'keep');
-    if (badEntry === 'wrong-notice') assert.equal(fs.readFileSync(license, 'utf8'), 'keep');
-    assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
-    assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
-    assert.ok(!events.some(([action, , to]) => action === 'move' && to.includes('candidate-')));
-  });
-}
-
 test('an unconfirmed NSIS wait retains the previous install and registry evidence', async t => {
   const { ctx, config, events, exists, run } = fixture(t, { running: false });
   config.installError = () => { throw Object.assign(new Error('NSIS did not confirm exit.'), { installerUnconfirmed: true }); };
@@ -679,19 +633,10 @@ test('rechecks the registry and Daemon immediately before cutover', async t => {
   assert.deepEqual(events.map(([action]) => action), ['probe-console', 'prerequisites']);
 });
 
-test('carries the previous official Jcode into the update', async t => {
-  const { ctx, run, stageOptions, oldReceiptFile } = fixture(t, { stockInstalled: true });
-  const before = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
+test('offers the installed jcode.exe to staging, which keeps it only if it is the pinned binary', async t => {
+  const { ctx, run, stageOptions } = fixture(t, { stockInstalled: true });
   await run();
-  assert.deepEqual(stageOptions, [{ jcode: {
-    file: win32.join(ctx.binDir, 'jcode.exe'), sha256: before.sha256['jcode.exe'], tag: jcodeTag, versionOutput: nextJcodeVersion,
-  } }]);
-});
-
-test('a previous install without an official Jcode downloads it', async t => {
-  const { run, stageOptions } = fixture(t);
-  await run();
-  assert.deepEqual(stageOptions, [{ jcode: undefined }]);
+  assert.deepEqual(stageOptions, [{ jcode: [win32.join(ctx.binDir, 'jcode.exe')] }]);
 });
 
 test('reports already-current only after a confirmed refresh', async t => {

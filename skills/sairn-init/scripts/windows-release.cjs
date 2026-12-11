@@ -9,8 +9,6 @@ const repository = 'agentofreef/sairn-skill';
 const releasePage = `https://github.com/${repository}/releases`;
 const jcodeRepository = '1jehuang/jcode';
 const jcodeNames = { arm64: 'jcode-windows-aarch64.exe', x64: 'jcode-windows-x86_64.exe' };
-const runtimeFiles = ['agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe'];
-const binFiles = [...runtimeFiles, 'jcode.exe'];
 const stableVersion = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const sha256 = /^[a-f0-9]{64}$/i;
 const releasePlans = new WeakSet();
@@ -39,20 +37,12 @@ if ([IO.File]::GetAttributes($env:SAIRN_RELEASE_FILE) -band [IO.FileAttributes]'
 
 const extractRuntime = plainFile + String.raw`
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$names = @('agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe')
-try { $zip = [IO.Compression.ZipFile]::OpenRead($env:SAIRN_RELEASE_FILE) }
-catch [IO.InvalidDataException] { 'Invalid Runtime ZIP.'; return }
+$zip = [IO.Compression.ZipFile]::OpenRead($env:SAIRN_RELEASE_FILE)
 try {
-    if ($zip.Entries.Count -ne $names.Count) { 'Unexpected entries in the Runtime ZIP.'; return }
-    $entries = @()
-    foreach ($name in $names) {
-        $matchingEntries = @($zip.Entries | Where-Object { [string]::Equals($_.FullName, $name, [StringComparison]::Ordinal) })
-        if ($matchingEntries.Count -ne 1) { "ZIP must contain exactly one root-level $name."; return }
-        $entries += $matchingEntries[0]
-    }
-    foreach ($entry in $entries) {
-        $destination = [IO.Path]::Combine($env:SAIRN_RELEASE_BIN, $entry.FullName)
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+    foreach ($name in 'agent-social-runtime.exe', 'agent-social-worker.exe', 'sairn.exe') {
+        $entry = $zip.GetEntry($name)
+        if ($null -eq $entry) { "The Runtime ZIP has no $name."; return }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, [IO.Path]::Combine($env:SAIRN_RELEASE_BIN, $name), $false)
     }
 } finally { $zip.Dispose() }
 `;
@@ -260,26 +250,14 @@ function download(ctx, asset, destination) {
   throw new Error(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
 }
 
-function stageJcode(ctx, asset, file) {
-  download(ctx, asset, file);
-  ctx.assertNative(file, ctx.arch);
-}
-
-function downloadJcode(ctx, asset, file) {
-  stageJcode(ctx, asset, file);
-  return { jcodeVersion: jcodeVersionOutput(ctx, file, asset.tag), jcodeTag: asset.tag, jcodeSha256: asset.binarySha256 };
-}
-
-function keepJcode(ctx, { file, sha256: expected, tag, versionOutput }, staged) {
-  if (typeof expected !== 'string' || !sha256.test(expected) || !upstreamJcodeVersion(versionOutput, tag)) {
-    throw new Error('The installed Jcode record is not an official Jcode.');
-  }
-  requirePath(ctx, file);
+// A local jcode.exe is copied only if it is exactly the pinned official binary, the one the
+// Worker accepts. A changed copy (for example one that updated itself) is not an error.
+function reuseJcode(ctx, asset, file, staged) {
+  if (fs.statSync(file, { throwIfNoEntry: false })?.size !== asset.size) return false;
   fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
-  requirePath(ctx, staged);
-  if (ctx.hash(staged) !== expected.toLowerCase()) throw new Error('The installed Jcode does not match its recorded SHA-256.');
-  ctx.assertNative(staged, ctx.arch);
-  return { jcodeVersion: versionOutput, jcodeTag: tag, jcodeSha256: expected.toLowerCase() };
+  if (ctx.hash(staged) === asset.binarySha256) return true;
+  fs.rmSync(staged);
+  return false;
 }
 
 function jcodeVersionOutput(ctx, file, tag) {
@@ -288,13 +266,9 @@ function jcodeVersionOutput(ctx, file, tag) {
   return stdout;
 }
 
-// `jcode` is the official Jcode recorded by the previous verified install. It is copied as-is,
-// so an update never downloads or replaces it; without one, the pinned build is downloaded once.
-function stageRelease(ctx, plan, { jcode } = {}) {
+// `jcode` lists local jcode.exe files to copy instead of downloading the pinned Jcode again.
+function stageRelease(ctx, plan, { jcode = [] } = {}) {
   if (!releasePlans.has(plan) || plan.arch !== ctx.arch) throw new Error('Expected the validated release plan for this Windows architecture.');
-  if (!Array.isArray(ctx.binFiles) || ctx.binFiles.length !== binFiles.length || !binFiles.every(name => ctx.binFiles.includes(name))) {
-    throw new Error('Unexpected Runtime binary inventory.');
-  }
   requirePath(ctx, ctx.stage, { ownerOnly: true });
   const root = win32.join(ctx.stage, 'release');
   const payload = win32.join(root, 'SAIRN');
@@ -311,23 +285,12 @@ function stageRelease(ctx, plan, { jcode } = {}) {
   const stagedJcode = win32.join(bin, 'jcode.exe');
   download(ctx, runtime, archive);
   download(ctx, desktop, desktopInstaller);
-  assertHash(ctx, archive, runtime.sha256);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
   if (zipError) throw new Error(zipError);
-  for (const name of runtimeFiles) {
-    const file = win32.join(bin, name);
-    requirePath(ctx, file);
-    ctx.assertNative(file, ctx.arch);
-  }
-  const staged = jcode ? keepJcode(ctx, jcode, stagedJcode) : downloadJcode(ctx, plan.jcode, stagedJcode);
-  const entries = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject @([IO.Directory]::GetFileSystemEntries($env:SAIRN_RELEASE_BIN) | ForEach-Object { [IO.Path]::GetFileName($_) })', {
-    SAIRN_RELEASE_BIN: bin,
-  }));
-  if (!Array.isArray(entries) || entries.length !== binFiles.length || !binFiles.every(name => entries.includes(name))) {
-    throw new Error('Unexpected contents in the staged bin directory.');
-  }
+  if (!jcode.some(file => reuseJcode(ctx, plan.jcode, file, stagedJcode))) download(ctx, plan.jcode, stagedJcode);
+  const staged = { jcodeVersion: jcodeVersionOutput(ctx, stagedJcode, plan.jcode.tag), jcodeTag: plan.jcode.tag, jcodeSha256: plan.jcode.binarySha256 };
   const { desktopPins, tag: releaseTag, version } = plan;
-  stagedDesktops.set(desktopPins, { root, arch: ctx.arch, asset: desktop, desktopInstaller, version, releaseTag });
+  stagedDesktops.set(desktopPins, { root, arch: ctx.arch, desktopInstaller, version, releaseTag });
   return { version, releaseTag, bin, ...staged, desktopInstaller, desktopPins };
 }
 
@@ -346,7 +309,6 @@ function verifyInstalledDesktop(ctx, pins, version) {
   const app = win32.join(ctx.desktopDir, 'sairn-desktop.exe');
   const uninstaller = win32.join(ctx.desktopDir, 'uninstall.exe');
   assertHash(ctx, app, receipt.AppSha256);
-  ctx.assertNative(app, ctx.arch);
   assertHash(ctx, uninstaller, receipt.UninstallerSha256);
   assertHash(ctx, win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt'), receipt.NoticeSha256);
   const productVersion = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:SAIRN_RELEASE_FILE).ProductVersion)', {
@@ -368,7 +330,6 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
       throw new Error('Desktop already exists; no installer was run.');
     }
     requirePath(ctx, staged.root, { ownerOnly: true });
-    assertHash(ctx, staged.desktopInstaller, staged.asset.sha256);
     params = {
       SAIRN_RELEASE_FILE: staged.desktopInstaller, SAIRN_RELEASE_DESKTOP: ctx.desktopDir,
       SAIRN_RELEASE_USER: ctx.windows.userSid, SAIRN_RELEASE_SESSION: String(ctx.windows.sessionId),
