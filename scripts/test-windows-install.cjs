@@ -7,7 +7,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { assertLocalPath, assertNative, hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { install, receiptFiles, startProgram, verifyReceipt } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { install, startProgram } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 test('rejects ambiguous paths and accepts a drive-qualified profile', () => {
   assert.doesNotThrow(() => assertLocalPath('C:\\Users\\SAIRN QA\\AppData\\Local'));
@@ -42,52 +42,16 @@ test('hashes a complete staged file including its partial final chunk', t => {
   assert.equal(hash(file), createHash('sha256').update(data).digest('hex'));
 });
 
-test('a previous source receipt requires all six installed file digests', () => {
-  const files = receiptFiles('C:\\SAIRN\\bin', 'C:\\SAIRN Desktop');
-  const commit = 'e'.repeat(40);
-  const digest = 'a'.repeat(64);
-  const checked = [];
-  const ctx = {
-    arch: 'arm64',
-    checkPath: file => checked.push(file), hash: () => digest,
-  };
-  const receipt = {
-    schema: 2, arch: 'arm64', sourceCommit: commit, version: '1.2.3', jcodeVersion: 'jcode v1.4.0-sairn.1',
-    sha256: Object.fromEntries(Object.keys(files).map(name => [name, digest])),
-  };
-  verifyReceipt(ctx, receipt, files);
-  assert.deepEqual(checked, Object.values(files));
-  assert.equal(checked.length, 6);
-  assert.throws(() => verifyReceipt(ctx, { ...receipt, arch: 'x64' }, files), /not a verified previous build/);
-  assert.throws(() => verifyReceipt(ctx, { ...receipt, sourceCommit: 'not-a-commit' }, files), /not a verified previous build/);
-  receipt.sha256['jcode.exe'] = 'b'.repeat(64);
-  assert.throws(() => verifyReceipt(ctx, receipt, files), /does not match its receipt: jcode/);
-});
-
-test('release-only stops before prerequisites or source builds when no release is usable', async () => {
+test('release-only stops before prerequisites when no release is usable', async () => {
   const ctx = { arch: 'arm64', runtimeDir: 'C:\\SAIRN', checkPath: () => false };
   const release = { stageRelease() { throw new Error('SHA-256 mismatch: jcode.exe'); } };
-  const build = {
-    ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run'),
-    buildSource: () => assert.fail('source build must not run'),
-  };
+  const build = { ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run') };
   const initial = { runtime: false, desktop: false };
 
-  await assert.rejects(install(ctx, release, build, initial, null, { rejected: 'No complete suite is published.' }, true),
+  await assert.rejects(install(ctx, release, build, initial, null, { rejected: 'No complete suite is published.' }),
     /Windows arm64.*No complete suite is published/);
-  await assert.rejects(install(ctx, release, build, initial, null, { plan: { tag: 'runtime-v1.2.3' } }, true),
+  await assert.rejects(install(ctx, release, build, initial, null, { plan: { tag: 'runtime-v1.2.3' } }),
     /Windows arm64 \(runtime-v1\.2\.3\).*SHA-256 mismatch: jcode\.exe/);
-});
-
-test('release-only leaves an existing local-source installation untouched', async () => {
-  const ctx = { arch: 'x64', runtimeDir: 'C:\\SAIRN', checkPath: () => true };
-  const release = { stageRelease: () => assert.fail('must not stage an install over an existing local build') };
-  const build = {
-    ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run'),
-    buildSource: () => assert.fail('source build must not run'),
-  };
-  await assert.rejects(install(ctx, release, build, { runtime: true, desktop: true }, null,
-    { plan: { tag: 'runtime-v1.2.3' } }, true), /local-source installation left unchanged/);
 });
 
 test('forwards only supported model variables, and only to the Runtime launch', t => {

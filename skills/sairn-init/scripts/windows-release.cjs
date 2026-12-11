@@ -147,10 +147,6 @@ function signerPin(pins, field, component) {
   if (keys.length === 1) return digest(pins[keys[0]], `${component}.${field}`);
 }
 
-function rejected(message) {
-  return Object.assign(new Error(message), { candidateRejected: true });
-}
-
 function desktopReceiptPins(pins) {
   const key = pins?.UninstallKey;
   if (typeof key !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._{}-]*$/.test(key)) {
@@ -221,7 +217,7 @@ function upstreamJcodeVersion(value, tag) {
 function windowsTarget(ctx, pin) {
   if (ctx.arch !== 'arm64' && ctx.arch !== 'x64') throw new Error('Windows release requires native ARM64 or x64.');
   const target = pin.targets[`windows-${ctx.arch}`];
-  if (!target) throw rejected(`No Windows ${ctx.arch} package in this Skill release pin.`);
+  if (!target) throw new Error(`No Windows ${ctx.arch} package in this Skill release pin.`);
   return target;
 }
 
@@ -240,9 +236,7 @@ function pinnedPlan(ctx, pin, target) {
     ...(desktop.appSignerSha256 ? { AppSignerSha256: desktop.appSignerSha256 } : {}),
     ...(desktop.uninstallerSignerSha256 ? { UninstallerSignerSha256: desktop.uninstallerSignerSha256 } : {}),
   });
-  let jcode;
-  try { jcode = Object.freeze(upstreamJcodePin(ctx.arch, ctx.plan?.jcode)); }
-  catch (error) { throw rejected(error.message); }
+  const jcode = Object.freeze(upstreamJcodePin(ctx.arch, ctx.plan?.jcode));
   const plan = Object.freeze({
     arch: ctx.arch, version: pin.version, tag: `runtime-v${pin.version}`, jcode,
     assets: Object.freeze([pinnedAsset(pin, target.runtime), pinnedAsset(pin, desktop)]), desktopPins: Object.freeze(desktopPins),
@@ -264,7 +258,7 @@ function releasePlan(ctx, pin = readPin()) {
 
 function assertHash(ctx, file, expected) {
   requirePath(ctx, file);
-  if (ctx.hash(file) !== expected) throw rejected(`SHA-256 mismatch: ${win32.basename(file)}.`);
+  if (ctx.hash(file) !== expected) throw new Error(`SHA-256 mismatch: ${win32.basename(file)}.`);
 }
 
 function assertSigner(ctx, file, signer) {
@@ -273,7 +267,7 @@ function assertSigner(ctx, file, signer) {
   const result = ps(ctx, verifySigner, { SAIRN_RELEASE_FILE: file, SAIRN_RELEASE_SIGNER: signer });
   if (result === 'invalid' || result === 'mismatch') {
     const message = result === 'invalid' ? 'A valid timestamped embedded Authenticode signature is required.' : 'Unexpected signing certificate.';
-    throw Object.assign(rejected(message), { signerRejected: true });
+    throw Object.assign(new Error(message), { signerRejected: true });
   }
   if (result !== 'valid') throw new Error('Could not verify Authenticode evidence.');
 }
@@ -301,7 +295,7 @@ function download(ctx, asset, destination) {
     }
     return url;
   }
-  throw rejected(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
+  throw new Error(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
 }
 
 function stageJcode(ctx, asset, file) {
@@ -316,19 +310,19 @@ function downloadJcode(ctx, asset, file) {
 
 function keepJcode(ctx, { file, sha256: expected, tag, versionOutput }, staged) {
   if (typeof expected !== 'string' || !sha256.test(expected) || !upstreamJcodeVersion(versionOutput, tag)) {
-    throw rejected('The installed Jcode record is not an official Jcode.');
+    throw new Error('The installed Jcode record is not an official Jcode.');
   }
   requirePath(ctx, file);
   fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
   requirePath(ctx, staged);
-  if (ctx.hash(staged) !== expected.toLowerCase()) throw rejected('The installed Jcode does not match its recorded SHA-256.');
+  if (ctx.hash(staged) !== expected.toLowerCase()) throw new Error('The installed Jcode does not match its recorded SHA-256.');
   ctx.assertNative(staged, ctx.arch);
   return { jcodeVersion: versionOutput, jcodeTag: tag, jcodeSha256: expected.toLowerCase() };
 }
 
 function jcodeVersionOutput(ctx, file, tag) {
   const { status, stdout } = ctx.run(file, ['--no-update', '--no-selfdev', '--version'], { allowFailure: true });
-  if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw rejected(`Jcode did not report the pinned official ${tag}.`);
+  if (status !== 0 || !upstreamJcodeVersion(stdout, tag)) throw new Error(`Jcode did not report the pinned official ${tag}.`);
   return stdout;
 }
 
@@ -358,7 +352,7 @@ function stageRelease(ctx, plan, { jcode } = {}) {
   assertSigner(ctx, desktopInstaller, desktop.signerSha256);
   assertHash(ctx, archive, runtime.sha256);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
-  if (zipError) throw rejected(zipError);
+  if (zipError) throw new Error(zipError);
   for (const name of runtimeFiles) {
     const file = win32.join(bin, name);
     requirePath(ctx, file);
@@ -370,7 +364,7 @@ function stageRelease(ctx, plan, { jcode } = {}) {
     SAIRN_RELEASE_BIN: bin,
   }));
   if (!Array.isArray(entries) || entries.length !== binFiles.length || !binFiles.every(name => entries.includes(name))) {
-    throw rejected('Unexpected contents in the staged bin directory.');
+    throw new Error('Unexpected contents in the staged bin directory.');
   }
   const { desktopPins, tag: releaseTag, version } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, asset: desktop, desktopInstaller, version, releaseTag });
@@ -441,11 +435,11 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
   try {
     if (exit !== '0') throw new Error(`Desktop installer exited ${exit}.`);
     if (!verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
-      throw rejected('Desktop installer did not produce a verified installation.');
+      throw new Error('Desktop installer did not produce a verified installation.');
     }
   } catch (error) { throw Object.assign(error, { installerExited: true }); }
   return win32.join(ctx.desktopDir, 'sairn-desktop.exe');
 }
 
 module.exports = { releasePlan, pinnedRelease, curl, proxyVariables, pick, stageRelease, verifyInstalledDesktop, installDesktop,
-  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion, rejected };
+  readJcodeManifest, upstreamJcodePin, upstreamJcodeVersion };

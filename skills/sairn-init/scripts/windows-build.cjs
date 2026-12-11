@@ -40,12 +40,6 @@ foreach ($hive in 'CurrentUser','LocalMachine') {
   } finally { $base.Dispose() }
 }`;
 
-function target(ctx) {
-  if (ctx.arch === 'arm64') return 'aarch64-pc-windows-msvc';
-  if (ctx.arch === 'x64') return 'x86_64-pc-windows-msvc';
-  throw new Error('A native Windows ARM64 or x64 target is required.');
-}
-
 function local(file) {
   if (typeof file !== 'string' || !isAbsolute(file) || /[";%!&|^<>\x00-\x1f]/.test(file) ||
       (process.platform === 'win32' && !/^[a-z]:\\[^\\]/i.test(file))) {
@@ -135,7 +129,6 @@ function workerGit(ctx) {
 }
 
 function ensureRuntimeTools(ctx, { update = false } = {}) {
-  target(ctx);
   let git = workerGit(ctx);
   if (!git) {
     if (update) throw new Error('Verify or repair the standard Git for Windows installation before updating.');

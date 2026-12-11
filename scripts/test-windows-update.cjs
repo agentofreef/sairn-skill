@@ -7,13 +7,10 @@ const { tmpdir } = require('node:os');
 const { join, win32 } = require('node:path');
 const { test } = require('node:test');
 const { hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { install, receiptFiles, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
-const { rejected } = require('../skills/sairn-init/scripts/windows-release.cjs');
+const { install, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 const oldVersion = '1.2.3';
 const nextVersion = '1.2.4';
-const oldCommit = 'a'.repeat(40);
-const nextCommit = 'b'.repeat(40);
 const jcodeVersion = 'jcode v1.4.0-sairn.1';
 const jcodeTag = 'v1.5.0';
 const nextJcodeVersion = `jcode ${jcodeTag} (abcdef0)`;
@@ -24,7 +21,7 @@ const runtime = 'agent-social-runtime';
 const desktop = 'sairn-desktop';
 const notesBase = 'https://github.com/agentofreef/sairn-skill/releases/tag';
 
-function fixture(t, { oldSigned = true, running = true, same = false, stockInstalled = same, withoutReceipt = false, hashOnly = false } = {}) {
+function fixture(t, { running = true, same = false, stockInstalled = same, withoutReceipt = false, hashOnly = false } = {}) {
   const scratch = fs.mkdtempSync(join(tmpdir(), 'sairn-update-'));
   let assertPreserved;
   t.after(() => {
@@ -45,7 +42,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   const digest = file => hash(local(file));
   const ctx = {
     arch: 'x64', windows: { localAppData, userSid: 'fixture-sid', sessionId: 1 },
-    plan: { source: { enabled: true, tag: `source-v${nextVersion}`, commit: nextCommit }, jcode: {
+    plan: { jcode: {
       tag: jcodeTag, targets: { 'windows-x64': { name: 'jcode-windows-x86_64.exe', size: 160230912, sha256: officialJcodeSha256, binary_sha256: officialJcodeSha256 } },
     } },
     stage: path('update-stage'), programs: path('Programs'), runtimeDir: path('Programs', 'SAIRN'),
@@ -80,10 +77,10 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     for (const name of binFiles) put(win32.join(bin, name), name === 'jcode.exe'
       ? (jcode === nextJcodeVersion ? officialJcode : `${jcode}|${family}`) : `${suiteVersion}|${family}`);
   }
-  function writeDesktop(dir, suiteVersion, signed, family) {
+  function writeDesktop(dir, suiteVersion, family) {
     put(win32.join(dir, `${desktop}.exe`), `${suiteVersion}|${family}`);
     put(win32.join(dir, 'licenses', 'OFL-KaTeX.txt'), `${suiteVersion}|notice`);
-    if (signed) put(win32.join(dir, 'uninstall.exe'), `${suiteVersion}|uninstaller`);
+    put(win32.join(dir, 'uninstall.exe'), `${suiteVersion}|uninstaller`);
   }
   function makeRegistry(suiteVersion, signed) {
     const entry = (values, acl) => ({ acl, values: Object.entries(values).sort(([left], [right]) => left.localeCompare(right))
@@ -94,7 +91,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       Publisher: 'agentofreef', MainBinaryName: `${desktop}.exe`, NoModify: 1, NoRepair: 1, EstimatedSize: 500,
     }, 'uninstall-acl') : null, product: signed ? entry({ '': ctx.desktopDir }, 'product-acl') : null };
   }
-  const originalRegistry = makeRegistry(oldVersion, oldSigned);
+  const originalRegistry = makeRegistry(oldVersion, true);
   const userPath = { raw: ctx.binDir, expanded: ctx.binDir, kind: 'ExpandString', machine: 'C:\\Windows\\System32' };
   const signer = 'c'.repeat(64);
   function desktopPins(dir) {
@@ -107,20 +104,19 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
   }
   makeDir(ctx.stage);
   writeBin(ctx.binDir, oldVersion, stockInstalled ? nextJcodeVersion : jcodeVersion, 'old');
-  writeDesktop(ctx.desktopDir, oldVersion, oldSigned, 'old');
+  writeDesktop(ctx.desktopDir, oldVersion, 'old');
   const stateFile = win32.join(ctx.stateDir, 'projection.sqlite3-wal');
   const agentFile = path('agent-social', 'runtime', 'agents', 'fixture.json');
   const modelFile = path('agent-social', 'config', 'jcode.env');
   for (const file of [stateFile, agentFile, modelFile]) put(file, `previous:${file}`);
-  const oldFiles = receiptFiles(ctx.binDir, ctx.desktopDir);
-  if (oldSigned) oldFiles['uninstall.exe'] = win32.join(ctx.desktopDir, 'uninstall.exe');
+  const oldFiles = Object.fromEntries([...binFiles.map(name => [name, win32.join(ctx.binDir, name)]),
+    [`${desktop}.exe`, ctx.desktopExe], ['licenses\\OFL-KaTeX.txt', win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt')],
+    ['uninstall.exe', win32.join(ctx.desktopDir, 'uninstall.exe')]]);
   const oldReceipt = {
-    ...(oldSigned ? { schema: 1, releaseTag: `runtime-v${oldVersion}`, desktopPins: desktopPins(ctx.desktopDir) }
-      : { schema: 2, sourceCommit: oldCommit }),
-    arch: ctx.arch, version: oldVersion, ...(stockInstalled ? { jcodeTag, jcodeVersion: nextJcodeVersion } : { jcodeVersion }),
+    schema: 1, releaseTag: `runtime-v${oldVersion}`, desktopPins: desktopPins(ctx.desktopDir), arch: ctx.arch, version: oldVersion, ...(stockInstalled ? { jcodeTag, jcodeVersion: nextJcodeVersion } : { jcodeVersion }),
     sha256: Object.fromEntries(Object.entries(oldFiles).map(([name, file]) => [name, digest(file)])),
   };
-  const oldReceiptFile = win32.join(ctx.runtimeDir, oldSigned ? 'signed-build.json' : 'local-build.json');
+  const oldReceiptFile = win32.join(ctx.runtimeDir, 'signed-build.json');
   if (!withoutReceipt) put(oldReceiptFile, JSON.stringify(oldReceipt));
   if (running) prevPid = createProcess(runtime, ctx.runtimeExe).pid;
   let portableBin;
@@ -231,7 +227,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       return { version, tag, notes: `${notesBase}/${tag}`, plan() {
         checks.plans++;
         if (config.planError) throw config.planError;
-        if (!config.release) throw rejected('Incomplete published platform package.');
+        if (!config.release) throw new Error('Incomplete published platform package.');
         return { version };
       } };
     },
@@ -247,7 +243,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       const family = suiteVersion === oldVersion ? 'old' : 'signed';
       writeBin(bin, suiteVersion, nextJcodeVersion, family);
       if (config.tamperStagedJcode) put(win32.join(bin, 'jcode.exe'), 'unexpected executable');
-      writeDesktop(stagedDesktop, suiteVersion, true, family);
+      writeDesktop(stagedDesktop, suiteVersion, family);
       const pins = desktopPins(stagedDesktop);
       return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin,
         jcodeTag, jcodeVersion: nextJcodeVersion, jcodeSha256: officialJcodeSha256, desktopPins: pins };
@@ -268,7 +264,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
       }
       events.push(['nsis']);
       if (config.installError) return config.installError(candidate);
-      writeDesktop(ctx.desktopDir, candidate.version, true, candidate.version === oldVersion ? 'old' : 'signed');
+      writeDesktop(ctx.desktopDir, candidate.version, candidate.version === oldVersion ? 'old' : 'signed');
       config.registry = makeRegistry(candidate.version, true);
     },
   };
@@ -300,7 +296,7 @@ function fixture(t, { oldSigned = true, running = true, same = false, stockInsta
     const root = path('Programs', `SAIRN-${legacyVersion}`);
     portableBin = win32.join(root, 'bin');
     fs.renameSync(ctx.runtimeDir, root);
-    if (registeredDesktop) writeDesktop(ctx.desktopDir, legacyVersion, true, 'old');
+    if (registeredDesktop) writeDesktop(ctx.desktopDir, legacyVersion, 'old');
     else fs.renameSync(ctx.desktopDir, path('fixture-unused-desktop'));
     config.registry = makeRegistry(legacyVersion, registeredDesktop);
     config.migratingPortable = true;
@@ -387,10 +383,9 @@ for (const [directory, name] of [['binDir', 'jcode.exe'], ['desktopDir', 'licens
   });
 }
 
-test('a verified upstream source no-op keeps the Daemon stopped and refuses changed executable bytes', async testContext => {
-  const { ctx, config, events, checks, run, put } = fixture(testContext, { oldSigned: false, running: false, stockInstalled: true });
+test('a verified no-op keeps a stopped Daemon stopped and refuses changed executable bytes', async testContext => {
+  const { ctx, config, events, checks, run, put } = fixture(testContext, { running: false, stockInstalled: true });
   config.selectedVersion = oldVersion;
-  ctx.plan.source.enabled = false;
   const result = await run();
   assert.equal(result.UpdateCheck, 'already-current');
   assert.equal(result.Daemon, null);
@@ -591,15 +586,15 @@ test('rejects extra files beside an unreceipted Runtime before starting it', asy
   assert.equal(exists(oldReceiptFile), false);
 });
 
-for (const [field, message, flags, plans, stages] of [
-  ['latestError', 'GitHub latest release lookup failed (HTTP 429).', {}, 0, 0],
-  ['planError', 'Jcode release metadata could not be verified.', { releaseLookupFailed: true }, 1, 0],
-  ['stageError', 'Windows attachment approval failed.', { policyBlocked: true }, 1, 1],
-  ['stageError', 'Unexpected signing certificate.', { signerRejected: true }, 1, 1],
+for (const [field, message, plans, stages] of [
+  ['latestError', 'Invalid release pin: version must be a stable SemVer.', 0, 0],
+  ['planError', 'No pinned official Jcode executable for Windows x64.', 1, 0],
+  ['stageError', 'Could not download sairn-runtime-windows-x64.zip from any release location.', 1, 1],
+  ['stageError', 'Unexpected signing certificate.', 1, 1],
 ]) {
-  test(`does not fall back on ${message}`, async testContext => {
+  test(`stops without changes on ${message}`, async testContext => {
     const { config, ctx, checks, events, run, previousIntact } = fixture(testContext, { running: false });
-    config[field] = Object.assign(rejected(message), flags);
+    config[field] = new Error(message);
     await assert.rejects(run(), { message });
     assert.deepEqual(checks, { lookups: 1, plans, stages });
     assert.deepEqual(events, []);
@@ -618,25 +613,24 @@ test('an incomplete newer release stops without mutation', async testContext => 
   previousIntact();
 });
 
-test('a confirmed installer error before receipt restores a stopped suite without starting it or falling back', async t => {
+test('a confirmed installer error before receipt restores a stopped suite without starting it', async t => {
   const { config, events, run, recovered } = fixture(t, { running: false });
   config.installError = () => { throw Object.assign(new Error('Desktop installer exited 2.'), { installerExited: true }); };
   await assert.rejects(run(), /installer exited 2.*Previous suite verified; Daemon still stopped/);
   recovered();
-  assert.ok(!events.some(([action]) => ['start', 'stop-daemon', 'source'].includes(action)));
+  assert.ok(!events.some(([action]) => ['start', 'stop-daemon'].includes(action)));
 });
 
 for (const running of [false, true]) {
-  test(`a refused NSIS launch restores the previous ${running ? 'running' : 'stopped'} suite without fallback`, async t => {
+  test(`a refused NSIS launch restores the previous ${running ? 'running' : 'stopped'} suite`, async t => {
     const { config, events, run, recovered } = fixture(t, { running });
     config.installError = () => {
-      throw Object.assign(rejected('Windows refused to launch NSIS.'), { installerNotStarted: true });
+      throw Object.assign(new Error('Windows refused to launch NSIS.'), { installerNotStarted: true });
     };
     await assert.rejects(run(), /refused to launch NSIS.*Previous suite verified/);
     recovered();
     assert.deepEqual(events.filter(([action]) => action === 'start').map(([, name, version]) => [name, version]),
       running ? [[runtime, oldVersion]] : []);
-    assert.ok(!events.some(([action]) => action === 'source'));
   });
 }
 
@@ -671,7 +665,7 @@ for (const change of ['registry', 'runtime']) {
     assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
     assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
     assert.equal(events.filter(([action]) => action === 'registry-write').length, 1);
-    assert.ok(!events.some(([action]) => action === 'nsis' || action === 'source'));
+    assert.ok(!events.some(([action]) => action === 'nsis'));
   });
 }
 
@@ -679,23 +673,22 @@ test('a rejected signed payload is reported after the previous stopped suite was
   const { ctx, config, events, put, run, recovered } = fixture(t, { running: false });
   config.installError = candidate => {
     put(ctx.desktopExe, `${candidate.version}|signed`);
-    throw Object.assign(rejected('Desktop payload was rejected.'), { installerExited: true });
+    throw Object.assign(new Error('Desktop payload was rejected.'), { installerExited: true });
   };
   await assert.rejects(run(), /Desktop payload was rejected.*Previous suite verified; Daemon still stopped/);
   recovered();
-  assert.ok(!events.some(([action]) => action === 'source'));
 });
 
 test('an ordinary Jcode version probe exit rejects the candidate before cutover', async t => {
   const { config, events, run, previousIntact } = fixture(t, { running: false });
   config.releaseProbe = name => name === 'jcode' ? 2 : null;
   await assert.rejects(run(), /jcode version probe failed \(exit 2\)/);
-  assert.ok(!events.some(([action]) => ['nsis', 'source'].includes(action)));
+  assert.ok(!events.some(([action]) => action === 'nsis'));
   previousIntact();
 });
 
 for (const failure of [1260, 0xc0000428, Object.assign(new Error('spawn unconfirmed'), { processError: true })]) {
-  test(`a staged probe policy or process blocker (${failure}) does not fall back or shut down`, async t => {
+  test(`a failed staged version probe (${failure}) does not shut anything down`, async t => {
     const { config, events, run } = fixture(t);
     config.releaseProbe = () => failure;
     await assert.rejects(run(), /version probe failed|spawn unconfirmed/);
@@ -704,12 +697,11 @@ for (const failure of [1260, 0xc0000428, Object.assign(new Error('spawn unconfir
 }
 
 for (const start of [{ startError: 193 }, { startError: 1260 }, { exitCode: -1073740760 }]) {
-  test(`signed launch outcome ${JSON.stringify(start)} rolls back without a source build`, async t => {
-    const { config, events, run, recovered } = fixture(t, { running: false });
+  test(`candidate launch outcome ${JSON.stringify(start)} rolls back`, async t => {
+    const { config, run, recovered } = fixture(t, { running: false });
     config.startOutcome = (item, family) => item.name === desktop && family === 'signed' ? start : null;
     await assert.rejects(run(), /Previous suite verified; Daemon still stopped/);
     recovered();
-    assert.ok(!events.some(([action]) => action === 'source'));
   });
 }
 
@@ -721,7 +713,6 @@ test('rolls back the failed candidate Desktop with no HWND and restarts the prev
   await assert.rejects(run(), /did not open a window.*Previous suite verified; Daemon running/);
   const firstDesktop = events.find(([action, name]) => action === 'start' && name === desktop);
   assert.deepEqual(events.filter(([action]) => action === 'cleanup-desktop'), [['cleanup-desktop', firstDesktop[3], false]]);
-  assert.ok(!events.some(([action]) => action === 'source'));
   assert.notEqual(events.find(([action, name, version]) => action === 'start' && name === runtime && version === oldVersion)[3], prevPid);
 });
 
@@ -733,12 +724,12 @@ test('an updater that cannot confirm its original Ctrl+C never infers rollback f
   assert.deepEqual(events.at(-1), ['stop-daemon', prevPid, 'unconfirmed']);
 });
 
-test('a console that becomes shared after preflight does not receive Ctrl+C or cause fallback', async t => {
+test('a console that becomes shared after preflight does not receive Ctrl+C', async t => {
   const { config, events, run, recovered } = fixture(t);
   config.stopOutcome = 'not-sent';
   await assert.rejects(run(), /No signal was sent.*Previous suite verified/);
   recovered();
-  assert.ok(!events.some(([action]) => ['move', 'start', 'source'].includes(action)));
+  assert.ok(!events.some(([action]) => ['move', 'start'].includes(action)));
 });
 
 for (const badEntry of ['wrong-type', 'unknown-license', 'extra-bin', 'wrong-app', 'wrong-uninstaller', 'wrong-notice']) {
@@ -752,7 +743,7 @@ for (const badEntry of ['wrong-type', 'unknown-license', 'extra-bin', 'wrong-app
       if (badEntry === 'wrong-app') put(ctx.desktopExe, 'keep');
       if (badEntry === 'wrong-uninstaller') put(win32.join(ctx.desktopDir, 'uninstall.exe'), 'keep');
       if (badEntry === 'wrong-notice') put(license, 'keep');
-      throw Object.assign(rejected('Desktop payload was rejected.'), { installerExited: true });
+      throw Object.assign(new Error('Desktop payload was rejected.'), { installerExited: true });
     };
     await assert.rejects(run(), /Recovery is unconfirmed.*(?:unexpected contents|Unexpected file type|Unexpected candidate Desktop file)/);
     if (badEntry === 'wrong-app') assert.equal(fs.readFileSync(ctx.desktopExe, 'utf8'), 'keep');
@@ -761,7 +752,6 @@ for (const badEntry of ['wrong-type', 'unknown-license', 'extra-bin', 'wrong-app
     assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
     assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
     assert.ok(!events.some(([action, , to]) => action === 'move' && to.includes('candidate-')));
-    assert.ok(!events.some(([action]) => action === 'source'));
   });
 }
 
@@ -772,8 +762,8 @@ test('an unconfirmed NSIS wait retains the previous install and registry evidenc
   assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop-registry.json')));
   assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
   assert.ok(exists(win32.join(ctx.recoveryDirectory, 'desktop', `${desktop}.exe`)));
-  assert.ok(!events.some(([action, from, to]) => action === 'source' || (action === 'move' &&
-    (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-')))));
+  assert.ok(!events.some(([action, from, to]) => action === 'move' &&
+    (from.startsWith(ctx.recoveryDirectory) || to.includes('candidate-'))));
 });
 
 test('an update with nothing installed is fresh setup for the pinned target', async t => {
