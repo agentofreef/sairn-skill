@@ -1158,6 +1158,7 @@ def refresh_stage(script, home):
                            'changing the Skill files. Wait a minute, then run the update again.')
         except OSError as error:
             detail = f'npx could not run: {error}'
+    os.chdir(home)  # the refresh may have replaced the Skill directory this run started in
     os.execve('/bin/bash', ['/bin/bash', str(script), '--update'], dict(os.environ, **{REFRESHED: '1', REFRESH_DETAIL: detail}))
 
 
