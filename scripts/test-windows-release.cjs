@@ -295,10 +295,21 @@ test('staging runs no signature, attachment or zone check and still verifies eve
 
 const installedJcode = 'C:\\Users\\Fixture User\\AppData\\Local\\Programs\\SAIRN\\bin\\jcode.exe';
 
+// Local files as fs sees them; `statError` or `readError` make that call fail (a read leaves a partial copy).
 function localFiles(t, files) {
-  t.mock.method(fs, 'statSync', file => files.get(file));
+  const failure = (code, file) => Object.assign(new Error(`${code}: ${file}`), { code });
+  t.mock.method(fs, 'statSync', file => {
+    const entry = files.get(file);
+    if (!entry) throw failure('ENOENT', file);
+    if (entry.statError) throw failure(entry.statError, file);
+    return entry;
+  });
   t.mock.method(fs, 'copyFileSync', (from, to) => {
     assert(!files.has(to), 'copy must not overwrite');
+    if (files.get(from).readError) {
+      files.set(to, { hash: 'partial' });
+      throw failure(files.get(from).readError, from);
+    }
     files.set(to, { ...files.get(from) });
   });
   t.mock.method(fs, 'rmSync', file => files.delete(file));
@@ -324,6 +335,19 @@ test('copies a jcode from PATH that is the pinned binary when the installed one 
   assert(!events.some(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')));
   assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
   assert.equal(candidate.jcodeSha256, jcodeHash);
+});
+
+test('a local Jcode that cannot be read is skipped, and the pinned Jcode is downloaded', t => {
+  for (const failure of ['statError', 'readError']) {
+    const { ctx, pin, files, events, jcodeUrl } = fixture();
+    const onPath = 'C:\\Tools\\jcode.exe';
+    files.set(onPath, { hash: jcodeHash, size: jcodeSize, [failure]: 'EPERM' });
+    localFiles(t, files);
+    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [onPath] });
+    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('1jehuang/jcode')).map(([, url]) => url), [jcodeUrl]);
+    assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
+    t.mock.restoreAll();
+  }
 });
 
 test('downloads the pinned Jcode when the installed copy changed or is missing', t => {

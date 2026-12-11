@@ -242,12 +242,15 @@ function download(ctx, asset, destination) {
 }
 
 // A local jcode.exe is copied only if it is exactly the pinned official binary, the one the
-// Worker accepts. A changed copy (for example one that updated itself) is not an error.
+// Worker accepts. Any other file, or one that cannot be read or copied, is not usable and is
+// skipped (a jcode on PATH is a user file); a partial copy is removed.
 function reuseJcode(ctx, asset, file, staged) {
-  if (fs.statSync(file, { throwIfNoEntry: false })?.size !== asset.size) return false;
-  fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
-  if (ctx.hash(staged) === asset.binarySha256) return true;
-  fs.rmSync(staged);
+  try {
+    if (fs.statSync(file).size !== asset.size) return false;
+    fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
+    if (ctx.hash(staged) === asset.binarySha256) return true;
+  } catch {}
+  try { fs.rmSync(staged, { force: true, maxRetries: 3 }); } catch {}
   return false;
 }
 
