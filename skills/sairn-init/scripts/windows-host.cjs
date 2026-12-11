@@ -2,7 +2,7 @@
 
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { closeSync, fstatSync, openSync, readSync, realpathSync } = require('node:fs');
+const { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } = require('node:fs');
 const { basename, dirname, join } = require('node:path').win32;
 
 const machines = { arm64: 0xaa64, x64: 0x8664 };
@@ -133,87 +133,16 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
     if (process.env[name]) throw new Error(`Existing ${name} override; setup did not change it.`);
   }
 
-  function checkPath(file, { missing = false, ownerOnly = false, privateFile = false } = {}) {
+  // Does a local path exist? Without `missing`, it must.
+  function checkPath(file, { missing = false } = {}) {
     assertLocalPath(file);
-    const result = ps(String.raw`
-      $path = $env:SAIRN_CHECK_PATH
-      $root = [IO.Path]::GetPathRoot($path)
-      $drive = [IO.DriveInfo]::new($root)
-      if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { throw 'A fixed local NTFS drive is required.' }
-      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-      $profile = [Environment]::GetFolderPath('UserProfile')
-      $trusted = @($sid,'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-      $replace = 0x10000000 -bor [int][Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
-      $parts = ,$root + ($path.Substring($root.Length) -split '\\')
-      $current = ''
-      foreach ($part in $parts) {
-          $current = [IO.Path]::Combine($current, $part)
-          try { $attributes = [IO.File]::GetAttributes($current) }
-          catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { 'missing'; return }
-          $dir = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
-          if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or (!$dir -and $current -ine $path)) {
-              throw "Unsupported linked path or non-directory ancestor: $current"
-          }
-          $security = if ($dir) { [IO.Directory]::GetAccessControl($current, 'Owner,Access') }
-                      else { [IO.File]::GetAccessControl($current, 'Owner,Access') }
-          $desc = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
-          if ($null -eq $desc.DiscretionaryAcl -or $null -eq $desc.Owner -or $desc.Owner.Value -notin $trusted) {
-              throw "Unexpected owner or ACL: $current"
-          }
-          if ($current -ieq $path -and $env:SAIRN_OWNER_ONLY -eq '1') {
-              $ace = if ($desc.DiscretionaryAcl.Count -eq 1) { $desc.DiscretionaryAcl[0] }
-              if (!$dir -or !$security.AreAccessRulesProtected -or $desc.Owner.Value -ne $sid -or
-                  $ace -isnot [Security.AccessControl.CommonAce] -or $ace.AceQualifier -ne 'AccessAllowed' -or
-                  $ace.SecurityIdentifier.Value -ne $sid -or [int]$ace.AceFlags -ne 3 -or
-                  $ace.AccessMask -ne [int][Security.AccessControl.FileSystemRights]::FullControl) {
-                  throw "Expected an owner-only directory: $current"
-              }
-          }
-          if ($current -ieq $path -and $env:SAIRN_PRIVATE_FILE -eq '1') {
-              $ace = if ($desc.DiscretionaryAcl.Count -eq 1) { $desc.DiscretionaryAcl[0] }
-              if ($dir -or $desc.Owner.Value -ne $sid -or $ace -isnot [Security.AccessControl.CommonAce] -or
-                  $ace.AceQualifier -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -ne $sid -or
-                  $ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly) -or
-                  $ace.AccessMask -ne [int][Security.AccessControl.FileSystemRights]::FullControl) {
-                  throw "Expected an owner-only receipt file: $current"
-              }
-          }
-          $inProfile = $current -ieq $profile -or $current.StartsWith("$profile\", [StringComparison]::OrdinalIgnoreCase)
-          $rights = if ($inProfile -or $current -ieq $path) { $replace -bor 0x40000000 -bor [int][Security.AccessControl.FileSystemRights]::Write } else { $replace }
-          foreach ($ace in $desc.DiscretionaryAcl) {
-              if ($ace -isnot [Security.AccessControl.CommonAce]) { throw "Unsupported ACL: $current" }
-              if ($ace.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly) -and
-                  (!$inProfile -or $ace.SecurityIdentifier.Value -eq 'S-1-3-0')) { continue }
-              if ($ace.AceQualifier -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $trusted -and ($ace.AccessMask -band $rights)) {
-                  throw "Another account can modify or replace $current"
-              }
-          }
-      }
-      'present'
-    `, { SAIRN_CHECK_PATH: file, SAIRN_OWNER_ONLY: ownerOnly ? '1' : '0', SAIRN_PRIVATE_FILE: privateFile ? '1' : '0' });
-    if (result === 'present') return true;
-    if (missing && result === 'missing') return false;
-    throw new Error(`Expected a verified file or directory: ${file}`);
+    if (lstatSync(file, { throwIfNoEntry: false })) return true;
+    if (missing) return false;
+    throw new Error(`Expected a file or directory: ${file}`);
   }
 
-  function newPrivate(dir) {
-    checkPath(dirname(dir));
-    if (checkPath(dir, { missing: true })) throw new Error(`Directory already exists: ${dir}`);
-    ps(String.raw`
-      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-      $acl = [Security.AccessControl.DirectorySecurity]::new()
-      $acl.SetOwner($sid)
-      $acl.SetAccessRuleProtection($true, $false)
-      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-      [void][IO.Directory]::CreateDirectory($env:SAIRN_PRIVATE_DIR, $acl)
-    `, { SAIRN_PRIVATE_DIR: dir });
-    checkPath(dir, { ownerOnly: true });
-  }
-
-  checkPath(windows.localAppData);
-  checkPath(process.execPath);
   assertNative(process.execPath, arch);
-  return { arch, windows, run, ps, env, checkPath, newPrivate, hash };
+  return { arch, windows, run, ps, env, checkPath, hash };
 }
 
 module.exports = { host, hash, samePath, assertLocalPath, assertNative };

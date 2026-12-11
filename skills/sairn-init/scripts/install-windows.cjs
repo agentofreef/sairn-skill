@@ -3,7 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
-const { join } = require('node:path').win32;
+const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
 const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.cjs');
@@ -179,12 +179,10 @@ function desktopProcesses(ctx, installed) {
 }
 
 function installState(ctx) {
-  const runtime = ctx.checkPath(ctx.runtimeDir, { missing: true, ownerOnly: true });
-  ctx.checkPath(ctx.stateDir, { missing: true });
+  const runtime = ctx.checkPath(ctx.runtimeDir, { missing: true });
   if (!runtime && processes(ctx).some(item => item.name !== 'sairn-desktop')) {
     throw new Error('Close the existing Daemon and let its Worker exit, then retry. Nothing was replaced or restarted.');
   }
-  if (runtime) ctx.checkPath(ctx.binDir, { ownerOnly: true });
   return { runtime };
 }
 
@@ -196,20 +194,11 @@ function verifyDigests(ctx, digests, files) {
   }
 }
 
-function stageRuntime(ctx, candidate) {
-  const root = join(ctx.stage, 'runtime-install');
-  ctx.newPrivate(root);
-  const bin = join(root, 'bin');
-  ctx.newPrivate(bin);
-  for (const name of binFiles) fs.renameSync(join(candidate.bin, name), join(bin, name));
-  return root;
-}
-
+// The staged payload directory becomes the Runtime directory as it is, keeping the owner-only ACL
+// stageRelease gave it: the Daemon starts the Worker only from an owner-only bin directory.
 function placeRuntime(ctx, candidate) {
-  const root = stageRuntime(ctx, candidate);
-  if (!ctx.checkPath(ctx.programs, { missing: true })) ctx.newPrivate(ctx.programs);
-  moveDirectory(ctx, root, ctx.runtimeDir);
-  return root;
+  fs.mkdirSync(ctx.programs, { recursive: true });
+  moveDirectory(ctx, dirname(candidate.bin), ctx.runtimeDir);
 }
 
 function moveDirectory(ctx, from, to) {
@@ -248,10 +237,8 @@ function stageVerifiedRelease(ctx, release, plan, options) {
 
 function installedSuite(ctx, release) {
   const file = join(ctx.runtimeDir, releaseReceiptName);
-  if (!ctx.checkPath(file, { missing: true, privateFile: true })) return null;
+  if (!ctx.checkPath(file, { missing: true })) return null;
   const receipt = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-  ctx.checkPath(ctx.runtimeDir, { ownerOnly: true });
-  ctx.checkPath(ctx.binDir, { ownerOnly: true });
   if (receipt?.schema !== 1 || receipt.arch !== ctx.arch || !versionPattern.test(receipt.version) ||
       receipt.releaseTag !== `runtime-v${receipt.version}` || receipt.desktopPins?.UninstallKey !== 'SAIRN' ||
       !release.verifyInstalledDesktop(ctx, receipt.desktopPins, receipt.version)) {
@@ -376,11 +363,11 @@ function updatePreflight(ctx, previous) {
 
 // `daemon` and `snapshot` come from updatePreflight; rollback restores them.
 async function replaceSuite(ctx, release, previous, candidate, { daemon, snapshot }) {
-  const next = stageRuntime(ctx, candidate);
+  const next = dirname(candidate.bin);
   const parkedRegistry = JSON.stringify({ ...JSON.parse(snapshot), uninstall: null });
 
   const backup = join(ctx.stage, 'previous-for-release');
-  ctx.newPrivate(backup);
+  fs.mkdirSync(backup);
   fs.writeFileSync(join(backup, 'desktop-registry.json'), snapshot, { flag: 'wx' });
   const oldRuntime = join(backup, 'runtime');
   const oldDesktop = join(backup, 'desktop');
@@ -538,10 +525,7 @@ async function install(ctx, release, build, initial, ready) {
   completePath(ctx);
   const receipt = releaseReceipt(ctx, candidate);
   const path = join(ctx.runtimeDir, releaseReceiptName);
-  if (!ctx.checkPath(path, { missing: true, privateFile: true })) {
-    fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
-    ctx.checkPath(path, { privateFile: true });
-  }
+  if (!ctx.checkPath(path, { missing: true })) fs.writeFileSync(path, JSON.stringify(receipt), { flag: 'wx' });
   return {
     Status: 'verified', Origin: 'pinned-release', Platform: ctx.arch, Version: candidate.version, ReleaseTag: candidate.releaseTag,
     Bin: ctx.binDir, Jcode: candidate.jcodeVersion, Daemon: daemon, ManagedWorker: true, Desktop: desktop, UserPathPersisted: true,
@@ -611,14 +595,14 @@ async function main(args) {
   fs.mkdirSync(lock);
   try {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
-    ctx.newPrivate(ctx.stage);
+    fs.mkdirSync(ctx.stage);
     try {
       return await (updating ? update(ctx, release, build, initial, { freshness })
         : install(ctx, release, build, initial, ready));
     }
     finally {
       if (!ctx.recoveryDirectory) {
-        try { ctx.checkPath(ctx.stage, { ownerOnly: true }); fs.rmSync(ctx.stage, { recursive: true, force: false }); }
+        try { fs.rmSync(ctx.stage, { recursive: true }); }
         catch { console.error(`Could not remove the private stage at ${ctx.stage}.`); }
       }
     }

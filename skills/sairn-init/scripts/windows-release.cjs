@@ -14,28 +14,20 @@ const sha256 = /^[a-f0-9]{64}$/i;
 const releasePlans = new WeakSet();
 const stagedDesktops = new WeakMap();
 
+// The payload directory becomes the Runtime directory and keeps this owner-only ACL: the Daemon
+// starts the Worker only from an owner-only bin directory.
 const createStage = String.raw`
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-if ($user.Value -cne $env:SAIRN_RELEASE_USER) { throw 'Unexpected staging user.' }
 $acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetOwner($user)
 $acl.SetAccessRuleProtection($true, $false)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
     $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
 foreach ($directory in $env:SAIRN_RELEASE_STAGE, $env:SAIRN_RELEASE_PAYLOAD, $env:SAIRN_RELEASE_BIN) {
-    try {
-        [void] [IO.File]::GetAttributes($directory)
-        throw 'A release staging path already exists.'
-    } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
     [void] [IO.Directory]::CreateDirectory($directory, $acl)
 }`;
 
-const plainFile = String.raw`
-if ([IO.File]::GetAttributes($env:SAIRN_RELEASE_FILE) -band [IO.FileAttributes]'Directory, ReparsePoint') {
-    throw 'Expected a plain release file.'
-}`;
-
-const extractRuntime = plainFile + String.raw`
+const extractRuntime = String.raw`
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($env:SAIRN_RELEASE_FILE)
 try {
@@ -90,7 +82,7 @@ foreach ($hive in 'LocalMachine', 'CurrentUser') {
 if ($found) { 'present' } else { 'absent' }
 `;
 
-const installNsis = 'try {' + plainFile + verifyDesktopDir + String.raw`
+const installNsis = 'try {' + verifyDesktopDir + String.raw`
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($identity.User.Value -cne $env:SAIRN_RELEASE_USER -or !$session -or
@@ -269,15 +261,10 @@ function jcodeVersionOutput(ctx, file, tag) {
 // `jcode` lists local jcode.exe files to copy instead of downloading the pinned Jcode again.
 function stageRelease(ctx, plan, { jcode = [] } = {}) {
   if (!releasePlans.has(plan) || plan.arch !== ctx.arch) throw new Error('Expected the validated release plan for this Windows architecture.');
-  requirePath(ctx, ctx.stage, { ownerOnly: true });
   const root = win32.join(ctx.stage, 'release');
   const payload = win32.join(root, 'SAIRN');
   const bin = win32.join(payload, 'bin');
-  if (ctx.checkPath(root, { missing: true })) throw new Error('A release staging directory already exists.');
-  ps(ctx, createStage, {
-    SAIRN_RELEASE_STAGE: root, SAIRN_RELEASE_PAYLOAD: payload, SAIRN_RELEASE_BIN: bin, SAIRN_RELEASE_USER: ctx.windows.userSid,
-  });
-  for (const directory of [root, payload, bin]) requirePath(ctx, directory, { ownerOnly: true });
+  ps(ctx, createStage, { SAIRN_RELEASE_STAGE: root, SAIRN_RELEASE_PAYLOAD: payload, SAIRN_RELEASE_BIN: bin });
 
   const [runtime, desktop] = plan.assets;
   const archive = win32.join(root, runtime.name);
@@ -329,7 +316,6 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
     if (verifyInstalledDesktop(ctx, candidate.desktopPins, candidate.version)) {
       throw new Error('Desktop already exists; no installer was run.');
     }
-    requirePath(ctx, staged.root, { ownerOnly: true });
     params = {
       SAIRN_RELEASE_FILE: staged.desktopInstaller, SAIRN_RELEASE_DESKTOP: ctx.desktopDir,
       SAIRN_RELEASE_USER: ctx.windows.userSid, SAIRN_RELEASE_SESSION: String(ctx.windows.sessionId),

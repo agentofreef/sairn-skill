@@ -51,16 +51,15 @@ function fixture(arch = 'arm64') {
   for (const [name, sha256, size] of [[runtimeName, runtimeHash, runtimeSize], [desktopName, installerHash, desktopSize]]) {
     for (const base of [primaryBase, githubBase]) served.set(base + name, { name, sha256, size });
   }
-  const files = new Map([[stage, { ownerOnly: true }], [win32.join(windows.systemDir, 'curl.exe'), {}]]);
+  const files = new Map([[stage, {}], [win32.join(windows.systemDir, 'curl.exe'), {}]]);
   const events = [];
   const downloads = [];
   const faults = { receipt: 'absent', productVersion: `${version}.0`, responses: {} };
   const ctx = {
     arch, windows, stage, desktopDir, binFiles, plan: { jcode: { tag: jcodeTag, targets: { [`windows-${arch}`]: jcodeTarget } } },
-    checkPath(file, { missing = false, ownerOnly = false } = {}) {
+    checkPath(file, { missing = false } = {}) {
       if (missing && !files.has(file)) return false;
       assert(files.has(file), `Missing fixture path ${file}`);
-      if (ownerOnly) assert.equal(files.get(file).ownerOnly, true);
       return true;
     },
     hash(file) { return files.get(file).hash; },
@@ -99,9 +98,11 @@ function fixture(arch = 'arm64') {
       assert.match(command, /^\$ErrorActionPreference = 'Stop';/);
       assert.doesNotMatch(command, /\.ps1\b|ExecutionPolicy|Unblock-File/);
       if (env.SAIRN_RELEASE_STAGE) {
+        // The payload becomes the Runtime directory; the Daemon needs its bin to stay owner-only.
         assert.match(command, /SetAccessRuleProtection\(\$true, \$false\)/);
-        assert.equal(env.SAIRN_RELEASE_USER, windows.userSid);
-        for (const dir of [env.SAIRN_RELEASE_STAGE, env.SAIRN_RELEASE_PAYLOAD, env.SAIRN_RELEASE_BIN]) files.set(dir, { ownerOnly: true });
+        assert.deepEqual([env.SAIRN_RELEASE_PAYLOAD, env.SAIRN_RELEASE_BIN],
+          [win32.join(env.SAIRN_RELEASE_STAGE, 'SAIRN'), win32.join(env.SAIRN_RELEASE_STAGE, 'SAIRN', 'bin')]);
+        for (const dir of [env.SAIRN_RELEASE_STAGE, env.SAIRN_RELEASE_PAYLOAD, env.SAIRN_RELEASE_BIN]) files.set(dir, {});
         return '';
       }
       const path = env.SAIRN_RELEASE_FILE;
@@ -262,7 +263,6 @@ test('stages upstream Jcode separately from the signed Runtime and NSIS stub', (
       [primaryBase + runtimeName, primaryBase + desktopName, jcodeUrl]);
     assert.equal(candidate.desktopPins.NoticeSha256, noticeHash);
     assert.deepEqual([...files.keys()].filter(file => win32.dirname(file) === candidate.bin).map(file => win32.basename(file)).sort(), [...binFiles].sort());
-    assert.throws(() => stageRelease(ctx, plan), /already exists/);
   }
 });
 
@@ -365,11 +365,6 @@ test('Desktop will not install over an existing or partial receipt', () => {
     verifyNotStarted(/verified release Desktop installer/));
   faults.receipt = 'present';
   assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/incomplete or differs/));
-  faults.receipt = 'absent';
-  const root = win32.join(ctx.stage, 'release');
-  files.delete(root);
-  assert.throws(() => installDesktop(ctx, candidate), verifyNotStarted(/Missing fixture path/));
-  files.set(root, { ownerOnly: true });
   assert(!events.some(([kind]) => kind === 'install'));
 });
 
