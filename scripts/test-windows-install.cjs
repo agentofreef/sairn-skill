@@ -92,7 +92,7 @@ test('the setup lock records its owner and is removed after a normal run', t => 
   acquireLock(ctx, lock);
   assert.deepEqual(owner(lock), { pid: process.pid, born: '555' });
   assert.throws(() => acquireLock({ ...ctx, ps: () => '555' }, lock), /Another SAIRN setup is running/);
-  releaseLock(lock, null);
+  releaseLock(ctx);
   assert.equal(existsSync(lock), false);
 });
 
@@ -114,10 +114,15 @@ test('a lock held by a running setup, or without a readable owner, is refused', 
   assert.throws(() => acquireLock(unknown.ctx, unknown.lock), /without a readable owner/);
 });
 
-test('a lock left after an unconfirmed rollback is kept even when its owner is gone', t => {
+test('a lock that names a backup is refused even when its owner is gone, and is kept', t => {
   const { ctx, lock } = lockFixture(t);
-  acquireLock(ctx, lock);
-  releaseLock(lock, 'C:\\Users\\me\\AppData\\Local\\sairn-install-1\\previous-for-release');
-  assert.throws(() => acquireLock(ctx, lock), /could not confirm its recovery.*previous-for-release/);
-  assert.equal(existsSync(lock), true);
+  const recovery = 'C:\\Users\\me\\AppData\\Local\\sairn-install-1\\previous-for-release';
+  writeFileSync(lock, JSON.stringify({ pid: 4242, born: '123', recovery }));
+  assert.throws(() => acquireLock(ctx, lock), error => {
+    assert.match(error.message, /previous suite may need to be restored from/);
+    assert.ok(error.message.includes(recovery));
+    assert.match(error.message, /Do not retry automatically/);
+    return true;
+  });
+  assert.equal(owner(lock).recovery, recovery);
 });

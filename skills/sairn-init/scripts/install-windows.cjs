@@ -363,7 +363,7 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
   const oldDesktop = join(backup, 'desktop');
   let shutdown = 'unchanged', runtimeAway = false, desktopAway = false, runtimeNew = false, nsisExited = false;
   let startedDaemon, startedDesktop;
-  ctx.recoveryDirectory = backup;
+  markRecovery(ctx, backup);
   try {
     if (daemon) {
       shutdown = 'unconfirmed';
@@ -527,27 +527,37 @@ function processStart(ctx, pid) {
   `, { SAIRN_LOCK_PID: String(pid) }) || null;
 }
 
+const lockRecord = (ctx, recovery) => JSON.stringify({ pid: process.pid, born: ctx.lock.born, ...(recovery && { recovery }) });
+
 // The setup lock file records its owner. When that process is gone (or its PID now belongs to
-// another process) the lock is stale and is replaced; a lock left after an unconfirmed rollback
-// (`recovery`) is never replaced.
+// another process) the lock is stale and is replaced. A lock that names a backup (`recovery`)
+// is never replaced: its run stopped while the installed suite was being replaced.
 function acquireLock(ctx, lock) {
-  const owner = () => JSON.stringify({ pid: process.pid, born: processStart(ctx, process.pid) });
-  try { fs.writeFileSync(lock, owner(), { flag: 'wx' }); return; }
+  ctx.lock = { path: lock, born: processStart(ctx, process.pid) };
+  try { fs.writeFileSync(lock, lockRecord(ctx), { flag: 'wx' }); return; }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   let held;
   try { held = JSON.parse(fs.readFileSync(lock, 'utf8')); } catch {}
-  if (held?.recovery) throw new Error(`A previous update could not confirm its recovery. Restore it from ${held.recovery}, then delete ${lock}.`);
+  if (held?.recovery) {
+    throw new Error(`A previous update stopped without confirming that the installed suite is intact. The previous suite may need to be restored from ${held.recovery} before retrying; then delete ${lock}. Do not retry automatically.`);
+  }
   if (!Number.isInteger(held?.pid)) throw new Error(`A setup lock without a readable owner exists at ${lock}. If no setup is running, delete it and retry. No existing state was changed.`);
   const start = processStart(ctx, held.pid);
   if (start !== null && start === held.born) throw new Error(`Another SAIRN setup is running (${lock}). No existing state was changed.`);
   // ponytail: replacing a stale lock is not atomic; two setups started in the same instant could both proceed.
   fs.rmSync(lock);
-  fs.writeFileSync(lock, owner(), { flag: 'wx' });
+  fs.writeFileSync(lock, lockRecord(ctx), { flag: 'wx' });
 }
 
-function releaseLock(lock, recovery) {
-  if (recovery) fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, recovery }));
-  else fs.rmSync(lock, { force: true });
+// Before the installed suite is changed, the lock names the backup to restore from, so even a killed
+// run leaves it for the next one. Once the outcome is confirmed, releaseLock removes the lock.
+function markRecovery(ctx, backup) {
+  if (ctx.lock) fs.writeFileSync(ctx.lock.path, lockRecord(ctx, backup));
+  ctx.recoveryDirectory = backup;
+}
+
+function releaseLock(ctx) {
+  if (!ctx.recoveryDirectory) fs.rmSync(ctx.lock.path, { force: true });
 }
 
 function parseArgs(args) {
@@ -602,8 +612,7 @@ async function main(args) {
   if (!args.length) return { Status: 'preview', Platform: ctx.arch, Release: ready.plan?.tag || null, ReleaseRejected: ready.rejected || null };
   if (!updating && !ready.plan) throw releaseOnlyError(ctx, ready);
 
-  const lock = join(localAppData, 'sairn-install.lock');
-  acquireLock(ctx, lock);
+  acquireLock(ctx, join(localAppData, 'sairn-install.lock'));
   try {
     ctx.stage = join(localAppData, `sairn-install-${randomUUID()}`);
     fs.mkdirSync(ctx.stage);
@@ -617,7 +626,7 @@ async function main(args) {
         catch { console.error(`Could not remove the setup stage at ${ctx.stage}.`); }
       }
     }
-  } finally { releaseLock(lock, ctx.recoveryDirectory); }
+  } finally { releaseLock(ctx); }
 }
 
 if (require.main === module) {

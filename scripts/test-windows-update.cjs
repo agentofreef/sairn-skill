@@ -7,7 +7,7 @@ const { tmpdir } = require('node:os');
 const { join, win32 } = require('node:path');
 const { test } = require('node:test');
 const { hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { install, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { acquireLock, install, releaseLock, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 const oldVersion = '1.2.3';
 const nextVersion = '1.2.4';
@@ -32,7 +32,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   const path = (...parts) => win32.join(localAppData, ...parts);
   const local = file => typeof file === 'string' && file.startsWith(`${localAppData}\\`)
     ? join(scratch, ...file.slice(localAppData.length + 1).split('\\')) : file;
-  for (const method of ['mkdirSync', 'lstatSync', 'statSync', 'readFileSync', 'writeFileSync', 'renameSync']) {
+  for (const method of ['mkdirSync', 'lstatSync', 'statSync', 'readFileSync', 'writeFileSync', 'renameSync', 'rmSync']) {
     const original = fs[method];
     t.mock.method(fs, method, (file, ...args) => original(local(file), ...(method === 'renameSync' ? [local(args[0])] : args)));
   }
@@ -172,6 +172,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
         outcome = config.console ? 'verified' : 'not-sent';
         events.push([action, item.pid]);
       } else if (action === 'stop-daemon') {
+        config.beforeStop?.();
         outcome = item.pid === prevPid ? config.stopOutcome : 'clean';
         events.push([action, item.pid, outcome]);
         if (outcome === 'clean') entries.delete(item.pid);
@@ -581,6 +582,41 @@ test('an updater that cannot confirm its original Ctrl+C never infers rollback f
   await assert.rejects(run(), /Recovery is unconfirmed.*original Daemon shutdown.*Do not retry automatically/);
   assert.ok(ctx.recoveryDirectory);
   assert.deepEqual(events.at(-1), ['stop-daemon', prevPid, 'unconfirmed']);
+});
+
+// The lock is taken by a tiny owner context: this fixture's PowerShell mock does not answer process lookups.
+function takeLock(ctx) {
+  const owner = { ps: () => '555' };
+  acquireLock(owner, win32.join(ctx.windows.localAppData, 'sairn-install.lock'));
+  ctx.lock = owner.lock;
+  return owner.lock.path;
+}
+
+test('the setup lock names the backup before the update changes anything, and a killed run leaves it', async t => {
+  const { ctx, config, run } = fixture(t);
+  const lock = takeLock(ctx);
+  let atStop;
+  config.beforeStop = () => { atStop = JSON.parse(fs.readFileSync(lock, 'utf8')); };
+  config.stopOutcome = 'unconfirmed';
+  await assert.rejects(run(), /Recovery is unconfirmed/);
+  releaseLock(ctx);
+  assert.deepEqual(atStop, { pid: process.pid, born: '555', recovery: ctx.recoveryDirectory });
+  assert.deepEqual(JSON.parse(fs.readFileSync(lock, 'utf8')), atStop);
+  assert.throws(() => acquireLock({ ps: () => '' }, lock), /previous suite may need to be restored from .*previous-for-release/);
+});
+
+test('a confirmed update or rollback releases the setup lock that named the backup', async t => {
+  for (const fail of [false, true]) {
+    const { ctx, config, exists, run } = fixture(t);
+    const lock = takeLock(ctx);
+    let during;
+    config.beforeStop = () => { during = JSON.parse(fs.readFileSync(lock, 'utf8')).recovery; };
+    if (fail) config.installError = () => { throw Object.assign(new Error('Desktop installer exited 2.'), { installerExited: true }); };
+    await (fail ? assert.rejects(run(), /Previous suite verified/) : run());
+    assert.match(during, /previous-for-release$/);
+    releaseLock(ctx);
+    assert.equal(exists(lock), false);
+  }
 });
 
 test('a console that becomes shared after preflight does not receive Ctrl+C', async t => {
