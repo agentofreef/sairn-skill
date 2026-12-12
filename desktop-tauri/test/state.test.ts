@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { DesktopIPC, Request, SendRequest, TopicPublish } from '../src/ipc';
 import { activePreparations, type Settings } from '../src/model';
-import { Desktop } from '../src/state';
+import { Desktop, isOnline } from '../src/state';
 import { topicPosts } from '../src/topic-model';
 
 const humanId = `usr_${'1'.repeat(32)}`;
@@ -219,6 +219,7 @@ test('Inbox opens before IPC, pages the pending count, and keeps data across tra
   await desktop.refreshInbox();
   assert.equal(desktop.get().inbox.data, saved);
   assert.equal(desktop.get().inbox.failed, true);
+  assert.equal(isOnline(desktop.get()), false);
 
   overrides.inbox = () => { throw { status: 403, code: 'forbidden' }; };
   await desktop.refreshInbox();
@@ -429,6 +430,7 @@ test('local workspace renders before sync and cache miss falls back online', asy
   const loading = desktop.refresh();
   await syncStarted.promise;
   assert.equal(desktop.get().phase, 'workspace');
+  assert.equal(isOnline(desktop.get()), true);
   assert.equal(desktop.get().version, '0.1.76');
   assert.equal(desktop.get().account?.id, humanId);
   assert.equal(desktop.get().topics[0]?.id, topicId);
@@ -442,26 +444,37 @@ test('local workspace renders before sync and cache miss falls back online', asy
   sync.reject(offline);
   await loading;
   assert.equal(desktop.get().dms[0]?.id, peerDM);
+  assert.equal(isOnline(desktop.get()), true);
 });
 
-test('online requires a valid sync timestamp and recovers after a silent background failure', async () => {
+test('when Inbox is unavailable, only a verified sync indicates connectivity', async () => {
   const sync = () => ({ synced_at: new Date().toISOString() });
-  const { desktop, overrides } = fixture({ sync });
-  assert.equal(desktop.get().online, false);
+  const { desktop, overrides } = fixture({ sync, inbox: () => { throw offline; } });
+  assert.equal(isOnline(desktop.get()), false);
   await desktop.refresh();
-  assert.equal(desktop.get().online, true);
+  assert.equal(isOnline(desktop.get()), true);
 
   for (const failedSync of [() => { throw offline; }, () => ({ synced_at: 'not-a-date' })]) {
     overrides.sync = failedSync;
     await desktop.refresh();
-    assert.equal(desktop.get().online, false);
+    assert.equal(isOnline(desktop.get()), false);
     assert.equal(desktop.get().account?.id, humanId);
     assert.equal(desktop.get().notice, undefined);
 
     overrides.sync = sync;
     await desktop.refresh(true);
-    assert.equal(desktop.get().online, true);
+    assert.equal(isOnline(desktop.get()), true);
   }
+
+  overrides.sync = () => { throw offline; };
+  await desktop.refresh(true);
+  assert.equal(desktop.get().notice, 'refreshFailed');
+  overrides.sync = sync;
+  await desktop.refresh();
+  assert.equal(desktop.get().notice, undefined);
+  overrides.session = () => ({ revision: null, version: '0.1.76' });
+  await desktop.refresh();
+  assert.equal(isOnline(desktop.get()), false);
 });
 
 test('scoped revoke clears an explicit Agent DM with sync offline, and fences late snapshots and writes', async () => {

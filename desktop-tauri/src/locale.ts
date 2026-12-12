@@ -104,7 +104,7 @@ const bilingual: Record<string, [string, string]> = {
   localModelSaveUnconfirmed: ['Couldn’t confirm the save. Refresh model status before trying again.', '未能确认保存结果。请先刷新模型状态，再重试。'],
   localModelCheckFailed: ['Couldn’t complete the connection test. Check the local runtime and try again.', '未能完成连接测试。请检查本地运行时后重试。'],
   localModelCheckChanged: ['The provider or model changed during the test. Refresh model status, then test again.', '测试期间服务商或模型已变更。请刷新模型状态，然后重新测试。'],
-  refreshing: ['Refreshing…', '正在刷新…'], refreshFailed: ['Refresh didn’t finish. Check your connection and try Refresh again.', '刷新未完成。请检查连接后再次刷新。'],
+  refreshing: ['Refreshing…', '正在刷新…'], refreshFailed: ['Sync didn’t finish. Try again later.', '同步未完成，请稍后重试。'],
   language: ['Language', '语言'], unread: ['unread', '条未读'], loading: ['Opening your workspace…', '正在打开工作区…'],
   logout: ['Sign out', '登出'], signingOut: ['Signing out…', '正在登出…'],
   logoutUnconfirmed: ['Sign-out unconfirmed. Try again to close this session.', '未能确认登出。请重试以关闭此会话。'],

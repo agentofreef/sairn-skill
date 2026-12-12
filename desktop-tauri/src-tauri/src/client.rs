@@ -393,6 +393,7 @@ impl ScopedClient {
 
 fn request_timeout(method: &Method, route: &str) -> Duration {
     Duration::from_secs(match (method, route) {
+        (&Method::POST, "/local/v1/sync") => 30,
         // Three seconds to read the draft, twenty for all provider pages, plus IPC overhead.
         (&Method::POST, MODEL_CATALOG_ROUTE) => 26,
         (&Method::POST, MODEL_CHECK_ROUTE) => 16,
@@ -490,6 +491,22 @@ fn is_header(headers: &HeaderMap, name: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_post_sync_uses_the_30_second_ipc_timeout() {
+        assert_eq!(
+            request_timeout(&Method::POST, "/local/v1/sync"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            request_timeout(&Method::GET, "/local/v1/sync"),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            request_timeout(&Method::POST, "/local/v1/wake"),
+            Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn catalog_ipc_timeout_allows_body_read_and_the_complete_provider_deadline() {

@@ -21,7 +21,7 @@ import { Inbox } from './inbox';
 import { initialLocale, switchLocale, translator, type Locale, type Translate } from './locale';
 import type { Page } from './model';
 import { OverviewWorkspace } from './overview';
-import type { Desktop, View } from './state';
+import { isOnline, type Desktop, type View } from './state';
 import { TopicsWorkspace } from './topic';
 import { Action, copyText, Mark, Notice } from './ui';
 
@@ -173,7 +173,8 @@ export function Shell({ desktop }: { desktop: Desktop }) {
   const inboxPending = view.inbox.data?.pendingCount ?? 0;
   const inboxCount = new Intl.NumberFormat(locale).format(inboxPending);
   const inboxLabel = inboxPending ? `${t('inbox')} · ${t(inboxPending === 1 ? 'inboxPendingOne' : 'inboxPending').replace('{count}', inboxCount)}` : t('inbox');
-  const refreshLabel = `${t(view.syncing ? 'refreshing' : 'sync')} · ${t(view.online ? 'online' : 'offline')}`;
+  const online = isOnline(view);
+  const refreshLabel = `${t(view.syncing ? 'refreshing' : 'sync')} · ${t(online ? 'online' : 'offline')}`;
   return <AppShell contentPadding={0} variant="surface"
     banner={workspace && view.notice && <HStack className="workspace-notice" paddingInline={4}><Notice>{t(view.notice)}</Notice></HStack>}
     topNav={workspace && <TopNav label={t('nav')} className="desktop-toolbar"
@@ -195,7 +196,7 @@ export function Shell({ desktop }: { desktop: Desktop }) {
           endContent={inboxPending > 0 ? <Badge label={inboxPending > 99 ? '99+' : inboxCount} /> : undefined}>{t('inbox')}</Button>
       </li>
       <li>
-        <IconButton variant="ghost" label={refreshLabel} icon={<Icon icon={CloudIcon} color={view.online ? 'success' : 'secondary'} />}
+        <IconButton variant="ghost" label={refreshLabel} icon={<Icon icon={CloudIcon} color={online ? 'success' : 'secondary'} />}
           aria-busy={view.syncing} isDisabled={view.syncing} onClick={() => void desktop.refresh(true)} />
       </li>
     </HStack>} />}
