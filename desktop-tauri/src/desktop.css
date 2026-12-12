@@ -1632,7 +1632,31 @@ html, body, #root {
 }
 
 .overview-summary-cell { min-inline-size: 0; }
-.overview-summary-cell[data-cell="model"] .overview-summary-main { inline-size: 100%; }
+.overview-summary-cell[data-cell="model"] .overview-summary-main { inline-size: 100%; flex-wrap: nowrap; align-items: center; gap: 10px; }
+.overview-model-logo { flex: none; inline-size: 28px; block-size: 28px; }
+.overview-model-placeholder { display: grid; place-items: center; border-radius: var(--sairn-radius-md); background: var(--sairn-surface-subtle); color: var(--sairn-ink-muted); }
+.overview-model-placeholder svg { inline-size: 18px; block-size: 18px; }
+.overview-model-text { display: grid; min-inline-size: 0; }
+/* No usable model: the cell and the prompt above the strip both say so in the attention colour. */
+.overview-summary-cell[data-attention] { background: var(--sairn-attention-bg); }
+.overview-summary-cell[data-attention] .overview-summary-model,
+.overview-summary-cell[data-attention] .overview-model-placeholder { color: var(--sairn-attention); }
+.overview-model-setup {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--sairn-attention);
+  border-radius: var(--sairn-radius-lg);
+  background: var(--sairn-attention-bg);
+}
+.overview-model-setup > svg { flex: none; inline-size: 20px; block-size: 20px; color: var(--sairn-attention); }
+.overview-model-setup-copy { display: grid; flex: 1; gap: 2px; min-inline-size: 0; }
+.overview-model-setup-copy strong { color: var(--sairn-ink); font-weight: 600; }
+.overview-model-setup-copy span { color: var(--sairn-ink-secondary); font-size: 0.8125rem; }
+.overview-model-setup .topic-btn { flex: none; }
+.model-effective { display: flex; align-items: center; gap: 6px; }
+.model-effective .provider-logo { flex: none; }
 /* A model name is text, not a count: smaller, one line, cut with an ellipsis (full name in the tooltip). */
 .overview-summary-value.overview-summary-model {
   max-inline-size: 100%;
@@ -2994,15 +3018,19 @@ html, body, #root {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
-@media (max-width: 40rem) {
-  .overview-container { padding: 14px 16px 28px; gap: 14px; }
+@media (max-width: 48rem) {
   .overview-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .overview-summary-cell:nth-child(odd) { border-inline-start: 0; }
   .overview-summary-cell:nth-child(n + 3) { border-block-start: 1px solid var(--sairn-border); }
+}
+
+@media (max-width: 40rem) {
+  .overview-container { padding: 14px 16px 28px; gap: 14px; }
   .overview-summary-cell { padding: 9px 10px; gap: 2px; }
   .overview-summary-value { font-size: 1.0625rem; }
   .overview-summary-value.overview-summary-model { font-size: 0.875rem; }
-  .overview-summary-sub { display: none; }
+  .overview-summary-cell:not([data-cell="model"]) .overview-summary-sub { display: none; }
+  .overview-model-setup { align-items: flex-start; flex-wrap: wrap; }
   .directory-container { padding: 14px 16px 28px; gap: 14px; }
   .directory-toolbar { justify-content: flex-start; }
   .directory-search-box { max-inline-size: none; }

@@ -1,4 +1,5 @@
 import { useEffect, useId, useReducer, useRef } from 'react';
+import { CpuChipIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import { Button } from '@astryxdesign/core/Button';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Selector } from '@astryxdesign/core/Selector';
@@ -9,6 +10,7 @@ import type { LocalModelRequest } from './ipc';
 import type { Translate } from './locale';
 import type { LocalModelReport, ModelConnection, ModelOption, ProviderFormat } from './model';
 import type { Desktop, View } from './state';
+import { ProviderLogo, providerVendor } from './provider-logos';
 import { Notice } from './ui';
 
 const formats = ['openai', 'anthropic'] as const;
@@ -62,23 +64,52 @@ const needsRefresh = (notice?: string) => notice === 'localModelLoadFailed' || n
 
 type Props = { desktop: Desktop; view: View; t: Translate };
 
+// No usable model yet: nothing selected, or no credentials for the selected one.
+const modelUnset = (report?: LocalModelReport) =>
+  Boolean(report && (!report.provider?.model || report.status === 'missing' || report.status === 'model_missing'));
+
 // One cell of the Overview summary strip: the effective model and its status. It opens the full form.
 export function ModelConfigurationCell({ desktop, view, t, onOpen }: Props & { onOpen: () => void }) {
   const { report, notice } = view.localModel;
   const missing = report === undefined;
   useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
   const model = report?.provider?.model;
-  const tone = !report || report.status === 'unverified' ? 'neutral' : report.status === 'connected' ? 'success' : 'attention';
-  return <button type="button" className="overview-summary-cell" data-cell="model" onClick={onOpen}>
+  const vendor = providerVendor(model, report?.provider?.base_url);
+  const unset = modelUnset(report);
+  // A failed or unconfirmed change must not hide behind the last saved status.
+  const stale = Boolean(report && needsRefresh(notice));
+  const tone = !report ? 'neutral' : stale || unset ? 'attention'
+    : report.status === 'connected' ? 'success' : report.status === 'unverified' ? 'neutral' : 'attention';
+  const status = !report ? t(notice ?? 'localModelLoading') : stale ? t('localModelRefreshNeeded') : t(`localModelStatus_${report.status}`);
+  return <button type="button" className="overview-summary-cell" data-cell="model" data-attention={unset || undefined}
+    onClick={event => { event.currentTarget.focus({ preventScroll: true }); onOpen(); }}>
     <span className="overview-summary-head">
       <span className="overview-summary-label">{t('localModel')}</span>
       <span className="overview-summary-dot" data-tone={tone} aria-hidden="true" />
     </span>
     <span className="overview-summary-main">
-      <strong className="overview-summary-value overview-summary-model" title={model ?? undefined}>{report ? model ?? t('localModelNotSet') : '—'}</strong>
-      <span className="overview-summary-sub">{report ? t(`localModelStatus_${report.status}`) : t(notice ?? 'localModelLoading')}</span>
+      {vendor ? <ProviderLogo vendor={vendor} size={28} className="overview-model-logo" />
+        : <span className="overview-model-logo overview-model-placeholder" aria-hidden="true">{unset ? <ExclamationTriangleIcon /> : <CpuChipIcon />}</span>}
+      <span className="overview-model-text">
+        <strong className="overview-summary-value overview-summary-model" title={model ?? undefined}>{report ? model ?? t('localModelNotSet') : '—'}</strong>
+        <span className="overview-summary-sub">{status}</span>
+      </span>
     </span>
   </button>;
+}
+
+// Shown above the summary strip while no model is usable: Agents cannot reply until one is configured.
+export function ModelSetupPrompt({ view, t, onOpen }: { view: View; t: Translate; onOpen: () => void }) {
+  if (!modelUnset(view.localModel.report)) return null;
+  return <section className="overview-model-setup" role="status">
+    <ExclamationTriangleIcon aria-hidden="true" />
+    <span className="overview-model-setup-copy">
+      <strong>{t('modelSetupTitle')}</strong>
+      <span>{t('modelSetupBody')}</span>
+    </span>
+    <button type="button" className="topic-btn topic-btn-primary"
+      onClick={event => { event.currentTarget.focus({ preventScroll: true }); onOpen(); }}>{t('modelSetupAction')}</button>
+  </section>;
 }
 
 // The full form. `bare` drops the panel frame and heading when a dialog supplies them.
@@ -89,12 +120,15 @@ export function LocalModel({ desktop, view, t, bare = false }: Props & { bare?: 
   useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
   const provider = report?.provider ?? report?.manual;
 
-  return <VStack as="section" className={bare ? 'model-configuration' : 'overview-panel model-configuration'} gap={4} padding={4}
+  return <VStack as="section" className={bare ? 'model-configuration' : 'overview-panel model-configuration'} gap={4} padding={bare ? 0 : 4}
     aria-labelledby={bare ? undefined : title}>
     {!bare && <Heading level={2} id={title}>{t('localModel')}</Heading>}
     <Text as="p" color="secondary">{t('localModelIntro')}</Text>
     {report ? <dl className="device-facts">
-      <dt>{t('localModelEffective')}</dt><dd>{report.provider?.model ?? t('localModelNotSet')}</dd>
+      <dt>{t('localModelEffective')}</dt><dd className="model-effective">{(() => {
+        const vendor = providerVendor(report.provider?.model, report.provider?.base_url);
+        return vendor && <ProviderLogo vendor={vendor} size={18} />;
+      })()}{report.provider?.model ?? t('localModelNotSet')}</dd>
       <dt>{t('localModelSource')}</dt><dd>{provider ? t(`localModelSource_${provider.source}`) : t('localModelNotSet')}</dd>
       {provider && <>
         <dt>{t('localModelProvider')}</dt><dd>{t(`localModelFormat_${provider.format}`)}</dd>
@@ -168,7 +202,11 @@ function ModelForm({ desktop, view, report, t }: Props & { report: LocalModelRep
         </HStack>
         <Text as="p" role="status" color="secondary" size="sm">{t(listStatus)}</Text>
         <Selector label={t('localModelDefault')} isRequired width="100%"
-          options={(draft.catalog ?? []).map(model => ({ value: model.id, label: model.name === model.id ? model.id : `${model.name} · ${model.id}` }))}
+          options={(draft.catalog ?? []).map(model => {
+            const vendor = providerVendor(model.id, draft.baseUrl);
+            return { value: model.id, label: model.name === model.id ? model.id : `${model.name} · ${model.id}`,
+              ...(vendor ? { icon: <ProviderLogo vendor={vendor} size={16} /> } : {}) };
+          })}
           value={draft.model ?? null} hasClear onChange={model => dispatch({ type: 'select', model })} hasSearch={(draft.catalog?.length ?? 0) > 10}
           searchPlaceholder={t('localModelSearch')} emptyText={t('localModelListEmpty')} emptySearchText={t('localModelNoMatches')}
           placeholder={t('localModelChoose')} isDisabled={busy || !draft.catalog?.length} isLoading={listing} />

@@ -4,3 +4,4 @@
 - The Desktop bundle includes KaTeX font assets from its npm dependencies. Their [SIL Open Font License notice](../desktop-tauri/src-tauri/licenses/OFL-KaTeX.txt) is included with the app.
 
 These notices cover the indicated third-party material only. See the [release checklist](../docs/releasing.md#acceptance) for the complete binary distribution inventory.
+- The Desktop's AI provider marks (`desktop-tauri/src/provider-logo-data.ts`) are path data from [LobeHub icons](https://github.com/lobehub/lobe-icons) 1.107.0 (`@lobehub/icons-static-svg`). See the [MIT license](LOBE-ICONS-LICENSE.txt). The marks remain their owners' trademarks and only identify the configured provider.

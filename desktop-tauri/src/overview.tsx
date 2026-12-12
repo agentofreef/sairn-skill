@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { Layout, LayoutContent } from '@astryxdesign/core/Layout';
 import {
   ArrowRightOnRectangleIcon,
   BellIcon,
@@ -15,7 +16,7 @@ import {
   RectangleStackIcon,
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
-import { LocalModel, ModelConfigurationCell } from './local-model';
+import { LocalModel, ModelConfigurationCell, ModelSetupPrompt } from './local-model';
 import { agentPresence, authorization, type Agent, type Presence, type Room } from './model';
 import type { Desktop, View } from './state';
 import { displayRoom, Identity } from './ui';
@@ -88,6 +89,8 @@ function RoomGlyph({ room }: { room: Room }) {
 export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: OverviewProps) {
   const [filter, setFilter] = useState<FeedFilter>('all');
   const [modelOpen, setModelOpen] = useState(false);
+  // A save, test or list in flight keeps the dialog open so its result is not dropped.
+  const toggleModel = (open: boolean) => { if (open || !view.localModel.pending) setModelOpen(open); };
 
   const visibleTopics = useMemo(
     () => view.topics.filter(room => !view.denied.has(room.id)).sort((a, b) => b.activity - a.activity),
@@ -216,6 +219,8 @@ export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: Ov
           </section>
         </header>
 
+        <ModelSetupPrompt view={view} t={t} onOpen={() => toggleModel(true)} />
+
         <section className="overview-summary-strip" aria-label={t('home')}>
           <button
             type="button"
@@ -288,12 +293,12 @@ export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: Ov
             </span>
           </button>
 
-          <ModelConfigurationCell desktop={desktop} view={view} t={t} onOpen={() => setModelOpen(true)} />
+          <ModelConfigurationCell desktop={desktop} view={view} t={t} onOpen={() => toggleModel(true)} />
         </section>
 
-        <Dialog isOpen={modelOpen} onOpenChange={setModelOpen} purpose="form" width={560}>
-          <DialogHeader title={t('localModel')} onOpenChange={setModelOpen} />
-          {modelOpen && <LocalModel desktop={desktop} view={view} t={t} bare />}
+        <Dialog isOpen={modelOpen} onOpenChange={toggleModel} purpose="form" width={560}>
+          <Layout header={<DialogHeader title={t('localModel')} onOpenChange={toggleModel} />}
+            content={<LayoutContent padding={4}>{modelOpen && <LocalModel desktop={desktop} view={view} t={t} bare />}</LayoutContent>} />
         </Dialog>
 
         <section className="overview-grid">

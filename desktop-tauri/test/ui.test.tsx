@@ -36,6 +36,31 @@ test('Overview shows model configuration as one Dashboard summary cell, not an i
   assert.doesNotMatch(renderToStaticMarkup(createElement(Devices, { desktop, t, locale, view })), /Local model|Model configuration/);
 });
 
+test('the model cell shows the vendor logo, and an unset model gets a setup prompt above the strip', () => {
+  const provider = { source: 'desktop', format: 'openai', base_url: 'https://proxy.example/v1', model: 'gpt-6.2-sol' } as const;
+  const configured = overviewModelCell({ env_file: '/private/jcode.env', default_model: null, manual: provider, provider, status: 'unverified' });
+  assert.match(configured.cell, /data-provider="openai"/);
+  assert.doesNotMatch(configured.rendered, /No model configured yet/);
+  const unset = overviewModelCell({ env_file: '/private/jcode.env', default_model: null, manual: null, provider: null, status: 'model_missing' });
+  assert.match(unset.cell, /data-attention="true"/);
+  assert.doesNotMatch(unset.cell, /data-provider=/);
+  const prompt = unset.rendered.slice(unset.rendered.indexOf('overview-title'), unset.rendered.indexOf('overview-summary-strip'));
+  assert.match(prompt, /No model configured yet/);
+  assert.match(prompt, /<button[^>]*>.*Configure a model/s);
+});
+
+test('a saved model whose last change was not confirmed asks for a refresh instead of showing success', () => {
+  const provider = { source: 'desktop', format: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' } as const;
+  const view = { ...desktop.get(), phase: 'workspace', page: 'home',
+    localModel: { report: { env_file: '/private/jcode.env', default_model: null, manual: provider, provider, status: 'connected' }, notice: 'localModelSaveUnconfirmed' } } as const;
+  const rendered = renderToStaticMarkup(createElement(OverviewWorkspace, { desktop, t, locale, view, chooseLocale() {} }));
+  const cell = rendered.match(/<button[^>]*data-cell="model"[^>]*>.*?<\/button>/s)?.[0] ?? '';
+  assert.match(cell, /data-provider="claude"/);
+  assert.match(cell, /Refresh needed/);
+  assert.match(cell, /data-tone="attention"/);
+  assert.doesNotMatch(cell, /Last request succeeded/);
+});
+
 test('the model summary cell flags a missing model and stays honest while loading', () => {
   const { cell } = overviewModelCell({ env_file: '/private/jcode.env', default_model: null, manual: null, provider: null, status: 'model_missing' });
   assert.match(cell, /Not set/);
