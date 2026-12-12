@@ -19,7 +19,7 @@ import type { Locale, Translate } from './locale';
 import { LocalModel, ModelConfigurationCell, ModelSetupPrompt } from './local-model';
 import { agentPresence, authorization, type Agent, type Presence, type Room } from './model';
 import type { Desktop, View } from './state';
-import { displayRoom, Identity } from './ui';
+import { displayRoom, Identity, stripMarkdown } from './ui';
 
 type OverviewProps = {
   desktop: Desktop;
@@ -30,19 +30,6 @@ type OverviewProps = {
 };
 
 type FeedFilter = 'all' | 'unread' | 'topics' | 'dms';
-
-function stripMarkdown(raw?: string) {
-  if (!raw) return '';
-  return raw
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~>]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function formatCompactTime(ms: number, locale: Locale) {
   if (!ms) return '';

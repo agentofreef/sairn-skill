@@ -1412,6 +1412,22 @@ test('an Inbox source message is removed with confirmed access loss or message d
   }
 });
 
+test('Topics navigation opens the list without fetching or marking a previously opened Topic', async () => {
+  const { desktop, calls } = fixture();
+  await desktop.refresh();
+  for (const viaHome of [false, true]) {
+    desktop.select('topic', topicId);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (viaHome) desktop.navigate('home');
+    const start = calls.length;
+    desktop.navigate('topics');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(desktop.get().page, 'topics');
+    assert.equal(desktop.get().selected.topic, undefined);
+    assert.equal(calls.slice(start).some(request => request.op === 'history' || request.op === 'read'), false);
+  }
+});
+
 test('every way into a Topic loads its timeline, and none of them marks it read', async () => {
   const tick = () => new Promise(resolve => setTimeout(resolve, 0));
   const loads = (calls: Request[]) => calls.filter(request => request.op === 'history' && request.kind === 'topic' && request.id === topicId).length;
@@ -1420,7 +1436,6 @@ test('every way into a Topic loads its timeline, and none of them marks it read'
   let seen = loads(calls);
   for (const [entry, open] of [
     ['select', async () => { desktop.select('topic', topicId); await tick(); }],
-    ['navigate back', async () => { desktop.navigate('home'); desktop.navigate('topics'); await tick(); }],
     ['refresh', () => desktop.refresh()],
     ['Inbox item', async () => { await desktop.openInboxSource({ topic: topicId, id: promptId }); await tick(); }],
   ] as const) {

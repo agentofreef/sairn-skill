@@ -21,7 +21,7 @@ import { Action, copyText, displayRoom, Empty, Identity, Notice, RowButton, Unre
 
 type Props = { desktop: Desktop; view: View; kind: Kind; t: Translate; locale: Locale };
 type RoomProps = Omit<Props, 'kind'> & { room: Room; onBack: () => void };
-const filters = ['all', 'public', 'private'] as const;
+const filters = { topic: ['all', 'public', 'private'], dm: ['all', 'unread', 'online', 'offline'] } as const;
 const noMessages: Message[] = [];
 
 export function lastVisibleSequence(list: HTMLOListElement | null, only?: number): number {
@@ -39,8 +39,15 @@ export function lastVisibleSequence(list: HTMLOListElement | null, only?: number
 }
 
 function roomPresence(room: Room, view: View) {
-  if (!room.agent) return;
+  if (!room.agent || room.system) return;
   return view.removed.has(room.agent) ? 'offline' : agentPresence(view.devices.find(agent => agent.id === room.agent), room.presence);
+}
+
+export function matchesRoomFilter(room: Room, view: View, filter: string) {
+  if (filter === 'all') return true;
+  if (room.kind === 'topic') return room.visibility === filter;
+  if (filter === 'unread') return room.unread > 0;
+  return (filter === 'online' || filter === 'offline') && roomPresence(room, view) === filter;
 }
 
 export function Conversations({ desktop, view, kind, t, locale }: Props) {
@@ -56,8 +63,9 @@ export function Conversations({ desktop, view, kind, t, locale }: Props) {
   const selectedId = view.selected[kind];
   const selected = view[section].find(room => room.id === selectedId);
   const available = Boolean(selected);
-  const results = view[section].filter(room => (filter === 'all' || room.visibility === filter) &&
-    displayRoom(room, t).toLocaleLowerCase(locale).includes(query.trim().toLocaleLowerCase(locale)));
+  const term = query.trim().toLocaleLowerCase(locale);
+  const results = view[section].filter(room => matchesRoomFilter(room, view, filter) &&
+    displayRoom(room, t).toLocaleLowerCase(locale).includes(term));
   const onBack = () => { returning.current = true; desktop.select(kind); };
   useLayoutEffect(() => {
     if (selectedId) detail.current?.focus({ preventScroll: true });
@@ -74,9 +82,10 @@ export function Conversations({ desktop, view, kind, t, locale }: Props) {
         <Heading level={2} accessibilityLevel={1}>{t(section)}</Heading>
         <TextInput ref={searchInput} size="sm" width="100%" type="search" label={search} isLabelHidden placeholder={search}
           value={query} onChange={setQuery} startIcon="search" hasClear />
-        {kind === 'topic' && <SegmentedControl size="sm" label={t('topicVisibility')} value={filter} onChange={chooseFilter}>
-          {filters.map(value => <SegmentedControlItem key={value} value={value} label={t(value)} />)}
-        </SegmentedControl>}
+        <SegmentedControl size="sm" layout="fill" label={t(kind === 'dm' ? 'dmFilter' : 'topicVisibility')} value={filter} onChange={chooseFilter}>
+          {filters[kind].map(value => <SegmentedControlItem key={value} value={value} label={t(value === 'unread' ? 'unreadFilter' : value)} />)}
+        </SegmentedControl>
+        {(filter === 'online' || filter === 'offline') && <Text size="sm" color="secondary">{t('dmPresenceHelp')}</Text>}
       </VStack>
       {results.length ? <ul className="record-list room-list" aria-label={t(section)}>
         {results.map(room => {

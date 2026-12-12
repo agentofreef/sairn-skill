@@ -429,9 +429,11 @@ export class Desktop {
   }
 
   navigate(page: Page) {
-    if (page !== this.view.page || this.view.inboxSource) {
+    const toTopicList = page === 'topics' && this.view.selected.topic !== undefined;
+    if (page !== this.view.page || this.view.inboxSource || toTopicList) {
       this.selection = {};
-      this.set({ page, preparations: [], inboxSource: undefined });
+      this.set({ page, preparations: [], inboxSource: undefined,
+        selected: toTopicList ? { ...this.view.selected, topic: undefined } : this.view.selected });
     }
     if (page === 'inbox') void this.refreshInbox();
     const selected = this.activeRoom();

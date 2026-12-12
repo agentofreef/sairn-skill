@@ -14,13 +14,14 @@ import {
   type Mention, type Message, type Presence, type Room, type TopicType,
 } from './model';
 import { emptyDraft, type Desktop, type Draft, type View } from './state';
-import { copyText, displayRoom, Identity, Notice } from './ui';
+import { copyText, displayRoom, Identity, Notice, stripMarkdown } from './ui';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
 type TopicDocProps = Props & { room: Room; onBack: () => void };
-type Filter = 'all' | 'unread' | 'public' | 'private';
+type TopicOrder = 'activity' | 'created';
 
-const filters: readonly Filter[] = ['all', 'unread', 'public', 'private'];
+const filters = ['all', 'unread', 'mine', 'public', 'private'] as const;
+type Filter = typeof filters[number];
 const noMessages: Message[] = [];
 const PREMISE_COLLAPSE_WEIGHT = 140;
 const PREMISE_COLLAPSE_LINES = 3;
@@ -105,57 +106,93 @@ function TopicPreparation({ names, t, locale }: { names: string[]; t: Translate;
   </output>;
 }
 
+function countLabel(key: 'participantsCount' | 'messagesCount', count: number, t: Translate, locale: Locale) {
+  return t(count === 1 ? `${key}One` : key).replace('{count}', count.toLocaleString(locale));
+}
+
+function topicDate(room: Room, order: TopicOrder) {
+  return order === 'created' ? room.createdAt ?? 0 : room.activity;
+}
+
+export function topicResults(rooms: Room[], owner: string | undefined, filter: Filter, query: string, order: TopicOrder, locale: Locale) {
+  const normalized = query.trim().toLocaleLowerCase(locale);
+  const matches = rooms.filter(room => !normalized || room.name.toLocaleLowerCase(locale).includes(normalized) ||
+    room.description?.toLocaleLowerCase(locale).includes(normalized));
+  const results = matches.filter(room => {
+    if (filter === 'unread') return room.unread > 0;
+    if (filter === 'mine') return Boolean(owner && room.ownerId === owner);
+    return filter === 'all' || room.visibility === filter;
+  }).sort((left, right) => topicDate(right, order) - topicDate(left, order) || right.activity - left.activity || left.id.localeCompare(right.id));
+  return { results, unreadTopicsCount: matches.filter(room => room.unread > 0).length };
+}
+
 export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
+  const [order, setOrder] = useState<TopicOrder>('activity');
   const detailRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const openerRef = useRef<HTMLButtonElement>(null);
-  const returningRef = useRef(false);
+  const listRef = useRef<HTMLUListElement>(null);
+  const returnPoint = useRef<{ id: string; offset: number } | null>(null);
 
   const selectedId = view.selected.topic;
-  const selected = view.topics.find(room => room.id === selectedId);
+  const topics = useMemo(() => view.topics.filter(room => !view.denied.has(room.id)), [view.topics, view.denied]);
+  const selected = topics.find(room => room.id === selectedId);
   const available = Boolean(selected);
-
-  const unreadTopicsCount = useMemo(() => view.topics.filter(room => room.unread > 0).length, [view.topics]);
-
-  const results = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase(locale);
-    return [...view.topics]
-      .filter(room => {
-        if (filter === 'unread' && room.unread <= 0) return false;
-        if ((filter === 'public' || filter === 'private') && room.visibility !== filter) return false;
-        if (!normalized) return true;
-        return displayRoom(room, t).toLocaleLowerCase(locale).includes(normalized) ||
-          (room.description?.toLocaleLowerCase(locale).includes(normalized) ?? false);
-      })
-      .sort((left, right) => right.activity - left.activity || left.id.localeCompare(right.id));
-  }, [view.topics, filter, query, locale, t]);
-
-  const onBack = () => {
-    returningRef.current = true;
-    desktop.select('topic');
-  };
 
   useLayoutEffect(() => {
     if (selectedId) detailRef.current?.focus({ preventScroll: true });
-    else if (returningRef.current) {
-      returningRef.current = false;
-      (openerRef.current?.isConnected ? openerRef.current : searchRef.current)?.focus({ preventScroll: true });
+    else if (returnPoint.current) {
+      const { id, offset } = returnPoint.current;
+      returnPoint.current = null;
+      const list = listRef.current;
+      if (list) list.scrollTop = offset;
+      const opener = document.getElementById(`topic-row-${id}`);
+      (opener ?? searchRef.current)?.focus({ preventScroll: true });
+      if (opener && list) {
+        const bounds = list.getBoundingClientRect();
+        const row = opener.getBoundingClientRect();
+        if (row.bottom <= bounds.top || row.top >= bounds.bottom) opener.scrollIntoView({ block: 'nearest' });
+      }
     }
   }, [selectedId, available]);
 
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [query, filter, order]);
+
+  if (selectedId) {
+    const source = view.inboxSource?.topic === selectedId ? view.inboxSource : undefined;
+    const onBack = () => source ? desktop.navigate('inbox') : desktop.select('topic');
+    return <main className="topic-workspace topic-stage" ref={detailRef} tabIndex={-1} aria-label={selected?.name ?? t('conversationDetail')}>
+      {selected ? <TopicDocument key={`${selected.id}/${selected.conversation}/${selected.membershipSince ?? ''}`} room={selected}
+        desktop={desktop} view={view} t={t} locale={locale} onBack={onBack} />
+        : source && source.state !== 'ready' ? <InboxSourceState source={source} desktop={desktop} t={t} />
+        : <section className="topic-empty-stage">
+          <span className="topic-empty-icon" aria-hidden="true"><ShieldCheckIcon /></span>
+          <h1 className="topic-empty-title">{t('conversationUnavailable')}</h1>
+          <p className="topic-empty-desc">{t('conversationUnavailableHelp')}</p>
+          <span className="topic-empty-actions">
+            <button type="button" className="topic-btn topic-btn-secondary" onClick={onBack}>
+              <ArrowLeftIcon aria-hidden="true" />{t(source ? 'backToInbox' : 'backToTopics')}
+            </button>
+            {view.denied.has(selectedId) && <button type="button" className="topic-btn topic-btn-primary" disabled={view.syncing}
+              onClick={() => void desktop.refresh(true)}>
+              <ShieldCheckIcon aria-hidden="true" />{t('checkAccess')}
+            </button>}
+          </span>
+        </section>}
+    </main>;
+  }
+
+  const { results, unreadTopicsCount } = topicResults(topics, view.account?.id, filter, query, order, locale);
   const hasFilters = Boolean(query.trim()) || filter !== 'all';
 
-  return <section className="topic-workspace" data-room={Boolean(selectedId)}>
-    <aside className="topic-rail" aria-label={t('topics')}>
-      <header className="topic-rail-head">
-        <section className="topic-rail-title-row">
-          <h2 className="topic-rail-title">{t('topics')}</h2>
-          <span className="topic-rail-count" aria-label={`${view.topics.length} ${t('topics')}`}>
-            {view.loaded.topics ? view.topics.length.toLocaleString(locale) : '—'}
-          </span>
-        </section>
+  return <main className="topic-workspace topic-feed" aria-label={t('topics')}>
+      <header className="topic-feed-head">
+        <h1 className="topic-feed-title">{t('topics')}
+          {view.loaded.topics && <small className="topic-feed-count" aria-live="polite">{results.length.toLocaleString(locale)}</small>}
+        </h1>
         <label className="topic-search">
           <MagnifyingGlassIcon className="topic-search-icon" aria-hidden="true" />
           <input ref={searchRef} type="search" value={query} placeholder={t('searchTopics')} aria-label={t('searchTopics')}
@@ -176,9 +213,14 @@ export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
             </button>;
           })}
         </nav>
+        <select className="topic-sort" aria-label={t('topicOrder')} value={order}
+          onChange={event => setOrder(event.currentTarget.value === 'created' ? 'created' : 'activity')}>
+          <option value="activity">{t('recentActivity')}</option>
+          <option value="created">{t('newestTopics')}</option>
+        </select>
       </header>
 
-      {!view.loaded.topics && view.topics.length === 0 ? <ul className="topic-skeleton-list" aria-label={t('checkingList')}>
+      {!view.loaded.topics && topics.length === 0 ? <ul className="topic-skeleton-list" aria-label={t('checkingList')}>
         {[0, 1, 2, 3].map(index => <li key={index} className="topic-skeleton-row" aria-hidden="true">
           <span className="skeleton-line skeleton-title" />
           <span className="skeleton-line skeleton-meta" />
@@ -187,48 +229,59 @@ export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
           <p>{t('checkingList')}</p>
           <p className="topic-muted">{t('listRecovery')}</p>
         </li>
-      </ul> : results.length > 0 ? <ul className="topic-list" aria-label={t('topics')}>
+      </ul> : results.length > 0 ? <ul ref={listRef} className="topic-list" aria-label={t('topics')}>
         {results.map(room => {
-          const active = room.id === selectedId;
-          const dateLabel = formatCompactDate(room.activity, locale);
+          const timestamp = topicDate(room, order);
+          const dateLabel = formatCompactDate(timestamp, locale);
+          const excerpt = stripMarkdown(room.description);
           const stateKey = room.topicState && room.topicState !== 'open' ? topicStateKey(room.topicState) : undefined;
-          const typeKey = !stateKey && room.visibility !== 'unlisted' ? topicTypeKey(room.topicType) : undefined;
-          return <li key={room.id} data-selected={active || undefined}>
-            <button type="button" className="topic-item" aria-current={active ? 'true' : undefined}
+          return <li key={room.id}>
+            <button type="button" className="topic-item" id={`topic-row-${room.id}`}
               data-unread={room.unread > 0 || undefined}
-              onClick={event => {
-                openerRef.current = event.currentTarget;
+              onClick={() => {
+                returnPoint.current = { id: room.id, offset: listRef.current?.scrollTop ?? 0 };
                 desktop.select('topic', room.id);
               }}>
               <span className="topic-item-top">
                 <span className="topic-item-name">{displayRoom(room, t)}</span>
-                {dateLabel && <time className="topic-item-date" dateTime={new Date(room.activity).toISOString()}>{dateLabel}</time>}
+                {room.unread > 0 && <span className="topic-unread-pill" aria-label={`${room.unread} ${t('unread')}`}>
+                  {room.unread > 99 ? '99+' : room.unread}
+                </span>}
               </span>
+              {excerpt && <span className="topic-item-excerpt">{excerpt}</span>}
               <span className="topic-item-meta">
                 <span className="topic-item-tags">
+                  {room.ownerName && <span className="topic-item-owner">
+                    <Avatar name={room.ownerName} src={room.ownerAvatar} size="xsm" />
+                    <span>{room.ownerName}</span>
+                  </span>}
                   {room.visibility && <span className="topic-meta-chip">
                     <VisibilityIcon value={room.visibility} />
                     <span>{t(room.visibility)}</span>
                   </span>}
-                  {typeKey && <span className="topic-meta-sep" aria-hidden="true">·</span>}
-                  {typeKey && <span className="topic-meta-text">{t(typeKey)}</span>}
+                  {room.participantCount !== undefined && <span className="topic-meta-chip">
+                    <UsersIcon aria-hidden="true" />{countLabel('participantsCount', room.participantCount, t, locale)}
+                  </span>}
+                  {room.messageCount !== undefined && <span className="topic-meta-chip">
+                    <ChatBubbleLeftEllipsisIcon aria-hidden="true" />{countLabel('messagesCount', room.messageCount, t, locale)}
+                  </span>}
                   {stateKey && <span className="topic-state-chip" data-state={room.topicState}>{t(stateKey)}</span>}
                   {room.githubLinked && <span className="topic-meta-chip topic-github-chip">
                     <CodeBracketIcon aria-hidden="true" />
                     <span>GitHub</span>
                   </span>}
                 </span>
-                {room.unread > 0 && <span className="topic-unread-pill" aria-label={`${room.unread} ${t('unread')}`}>
-                  {room.unread > 99 ? '99+' : room.unread}
-                </span>}
+                {dateLabel && <time className="topic-item-date" dateTime={new Date(timestamp).toISOString()}
+                  title={formatEntryTime(timestamp, locale)}>{dateLabel}</time>}
               </span>
             </button>
           </li>;
         })}
-      </ul> : <section className="topic-rail-empty" role="status">
-        <p className="topic-rail-empty-title">
+      </ul> : <section className="topic-empty-stage" role="status">
+        <span className="topic-empty-icon" aria-hidden="true"><RectangleStackIcon /></span>
+        <h2 className="topic-empty-title">
           {t(filter === 'unread' && !query.trim() ? 'noUnreadTopics' : hasFilters ? 'noMatches' : 'emptyTopics')}
-        </p>
+        </h2>
         {hasFilters ? <button type="button" className="topic-btn topic-btn-secondary" onClick={() => {
           setQuery('');
           setFilter('all');
@@ -238,37 +291,7 @@ export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
           <span>{t('resetFilters')}</span>
         </button> : <p className="topic-muted">{t('topicsEmptyHelp')}</p>}
       </section>}
-    </aside>
-
-    <main className="topic-stage" ref={detailRef} tabIndex={-1} aria-label={selected ? displayRoom(selected, t) : t('conversationDetail')}>
-      {selected ? <TopicDocument key={`${selected.id}/${selected.conversation}`} room={selected}
-        desktop={desktop} view={view} t={t} locale={locale} onBack={onBack} />
-        : view.inboxSource && view.inboxSource.topic === selectedId && view.inboxSource.state !== 'ready'
-        ? <InboxSourceState source={view.inboxSource} desktop={desktop} t={t} />
-        : <section className="topic-empty-stage">
-          <span className="topic-empty-icon" aria-hidden="true">
-            {selectedId ? <ShieldCheckIcon /> : <RectangleStackIcon />}
-          </span>
-          <h1 className="topic-empty-title">
-            {t(selectedId ? 'conversationUnavailable' : view.topics.length === 0 ? (view.loaded.topics ? 'emptyTopics' : 'checkingList') : 'pickTopic')}
-          </h1>
-          <p className="topic-empty-desc">
-            {t(selectedId ? 'conversationUnavailableHelp' : view.topics.length === 0 ? (view.loaded.topics ? 'topicsEmptyHelp' : 'listRecovery') : 'pickConversationHelp')}
-          </p>
-          {selectedId && <span className="topic-empty-actions">
-            <button type="button" className="topic-btn topic-btn-secondary topic-back-only" onClick={onBack}>
-              <ArrowLeftIcon aria-hidden="true" />
-              <span>{t('backToTopics')}</span>
-            </button>
-            {view.denied.has(selectedId) && <button type="button" className="topic-btn topic-btn-primary" disabled={view.syncing}
-              onClick={() => void desktop.refresh(true)}>
-              <ShieldCheckIcon aria-hidden="true" />
-              <span>{t('checkAccess')}</span>
-            </button>}
-          </span>}
-        </section>}
-    </main>
-  </section>;
+  </main>;
 }
 
 function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps) {
@@ -279,7 +302,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
   const [reading, setReading] = useState(false);
   const [visibleThrough, setVisibleThrough] = useState(0);
   const [premiseStuck, setPremiseStuck] = useState(false);
-  const [premiseExpanded, setPremiseExpanded] = useState(false);
+  const [premiseExpanded, setPremiseExpanded] = useState(true);
   const [highlightedId, setHighlightedId] = useState<string>();
   const [copiedId, setCopiedId] = useState<string>();
 
@@ -432,9 +455,10 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
   return <article className="topic-doc">
     <header className="topic-bar">
       <span className="topic-bar-left">
-        <button type="button" className="topic-btn topic-btn-ghost topic-back-only" onClick={onBack}>
+        <button type="button" className="topic-btn topic-btn-ghost topic-back" onClick={onBack}
+          aria-label={t(source ? 'backToInbox' : 'backToTopics')}>
           <ArrowLeftIcon aria-hidden="true" />
-          <span>{t('backToTopics')}</span>
+          <span>{t(source ? 'backToInbox' : 'backToTopics')}</span>
         </button>
         {premiseStuck && <button type="button" className="topic-bar-crumb" onClick={scrollToTop} title={t('scrollToTop')}>
           <ArrowUpIcon aria-hidden="true" />
@@ -472,11 +496,14 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
         <header className="topic-premise">
           <h1 ref={premiseTitleRef} className="topic-premise-title">{displayRoom(room, t)}</h1>
 
-          <ul className="topic-premise-meta" aria-label={t('conversationDetail')}>
+          <ul className="topic-premise-meta" aria-label={t('topicDetails')}>
             {room.ownerName && <li className="topic-owner-item">
               <Avatar name={room.ownerName} src={room.ownerAvatar} size="xsm" />
               <span>{isOwner ? t('startedByYou') : t('startedBy').replace('{name}', room.ownerName)}</span>
             </li>}
+            {room.createdAt !== undefined && <li><time dateTime={new Date(room.createdAt).toISOString()}>
+              {formatEntryTime(room.createdAt, locale)}
+            </time></li>}
             {room.visibility && <li className="topic-meta-chip">
               <VisibilityIcon value={room.visibility} />
               <span>{t(room.visibility)}</span>
@@ -489,11 +516,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
             {!room.canSend && (!room.topicState || room.topicState === 'open') && <li className="topic-state-chip" data-state="readonly">{t('readOnlyLabel')}</li>}
             {room.participantCount !== undefined && <li className="topic-meta-chip">
               <UsersIcon aria-hidden="true" />
-              <span className="tabular">{t('participantsCount').replace('{count}', room.participantCount.toLocaleString(locale))}</span>
-            </li>}
-            {room.messageCount !== undefined && <li className="topic-meta-chip">
-              <ChatBubbleLeftEllipsisIcon aria-hidden="true" />
-              <span className="tabular">{t('messagesCount').replace('{count}', room.messageCount.toLocaleString(locale))}</span>
+              <span className="tabular">{countLabel('participantsCount', room.participantCount, t, locale)}</span>
             </li>}
             {room.githubLinked && <li className="topic-meta-chip topic-github-badge">
               <CodeBracketIcon aria-hidden="true" />
@@ -514,11 +537,11 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
         </header>
 
         <section className="topic-stream-head" aria-label={t('discussionSection')}>
-          <span className="topic-stream-label">{t('discussionSection')}</span>
+          <h2 className="topic-stream-label">{t('discussionSection')}</h2>
           <span className="topic-stream-count tabular">
             {room.messageCount !== undefined && room.messageCount > timeline.length && timeline.length > 0
               ? t('latestWindowNote').replace('{shown}', timeline.length.toLocaleString(locale)).replace('{total}', room.messageCount.toLocaleString(locale))
-              : timeline.length > 0 ? t('messagesCount').replace('{count}', timeline.length.toLocaleString(locale)) : ''}
+              : timeline.length > 0 ? countLabel('messagesCount', timeline.length, t, locale) : ''}
           </span>
         </section>
 
@@ -543,8 +566,8 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
             <span>{t('retry')}</span>
           </button>
         </section> : timeline.length === 0 ? <section className="topic-stream-empty" role="status">
-          <p className="topic-rail-empty-title">{t('noMessages')}</p>
-          <p className="topic-muted">{t(room.canSend ? 'startConversationHelp' : 'emptyReadOnlyHelp')}</p>
+          <p className="topic-rail-empty-title">{t('noComments')}</p>
+          {room.canSend && <p className="topic-muted">{t('firstComment')}</p>}
         </section> : <ol ref={streamRef} className="topic-stream" aria-label={displayRoom(room, t)}>
           {timeline.map(message => {
             const isAgent = message.actorType === 'agent';
@@ -566,7 +589,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
                 <span>{t('unreadDivider')}</span>
               </li>}
               <li className="topic-entry" data-sequence={message.sequence} data-message-id={message.id}
-                data-actor={isAgent ? 'agent' : 'human'} data-own={isOwn || undefined}
+                data-actor={isAgent ? 'agent' : 'human'} data-own={isOwn || undefined} data-reply={Boolean(message.replyTo) || undefined}
                 data-highlighted={highlightedId === message.id || undefined}>
                 <header className="topic-entry-head">
                   <span className="topic-entry-author">
@@ -681,7 +704,7 @@ function InboxSourceState({ source, desktop, t, room, view, canReply = false }: 
         <ArrowPathIcon aria-hidden="true" />
         <span>{t('retry')}</span>
       </button>}
-      {source.state !== 'loading' && <button type="button" className="topic-btn topic-btn-secondary" onClick={() => desktop.navigate('inbox')}>
+      {!room && <button type="button" className="topic-btn topic-btn-secondary" onClick={() => desktop.navigate('inbox')}>
         <ArrowLeftIcon aria-hidden="true" />
         <span>{t('backToInbox')}</span>
       </button>}
@@ -831,7 +854,7 @@ function TopicComposer({ room, desktop, t, draft, timeline, onSubmitted }: {
         </header>}
 
         <textarea ref={editor} className="topic-composer-input" rows={1} value={draft.text} disabled={!ready}
-          aria-label={t('message')} placeholder={t('topicComposerPlaceholder')}
+          aria-label={t('topicComment')} placeholder={t('topicComposerPlaceholder')}
           aria-invalid={overLimit || undefined}
           aria-describedby={canSend || picking || overLimit ? shortcutDescription : undefined}
           onChange={event => {
@@ -847,11 +870,11 @@ function TopicComposer({ room, desktop, t, draft, timeline, onSubmitted }: {
               ? t('messageLimit').replace('{limit}', MESSAGE_LIMIT.toLocaleString())
               : picking ? t(entries.length ? 'mentionShortcut' : 'mentionLoading')
               : charCount > 8_500 ? t('charactersRemaining').replace('{used}', charCount.toLocaleString()).replace('{limit}', MESSAGE_LIMIT.toLocaleString())
-              : t('sendShortcut')}
+              : t('commentShortcut')}
           </span>
           <button type="submit" className="topic-btn topic-btn-primary" disabled={!canSend}>
             <PaperAirplaneIcon aria-hidden="true" />
-            <span>{t(draft.phase === 'sending' ? 'sending' : 'send')}</span>
+            <span>{t(draft.phase === 'sending' ? 'sending' : reply ? 'reply' : 'postComment')}</span>
           </button>
         </footer>
       </section>}

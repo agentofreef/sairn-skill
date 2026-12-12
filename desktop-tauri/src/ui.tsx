@@ -76,3 +76,16 @@ export async function copyText(text: string) {
 }
 
 export const displayRoom = (room: Room, t: Translate) => room.system ? t('system') : room.name;
+
+export function stripMarkdown(raw?: string) {
+  if (!raw) return '';
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_~>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

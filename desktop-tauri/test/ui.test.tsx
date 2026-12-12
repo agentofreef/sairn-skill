@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Conversations, lastVisibleSequence } from '../src/conversation';
+import { Conversations, lastVisibleSequence, matchesRoomFilter } from '../src/conversation';
 import { Contacts, Devices } from '../src/directory';
 import { LocalModel } from '../src/local-model';
 import { translator, type Locale } from '../src/locale';
 import { message, room as decodeRoom, type Agent, type AgentWorkspace, type LocalModelReport, type Message, type Room, type Settings } from '../src/model';
 import { Desktop, type View } from '../src/state';
 import { OverviewWorkspace } from '../src/overview';
-import { lastVisibleInViewport, TopicsWorkspace } from '../src/topic';
+import { lastVisibleInViewport, topicResults, TopicsWorkspace } from '../src/topic';
 import { Topics } from '../src/topics';
 import { Action, Mark } from '../src/ui';
 
@@ -132,6 +132,25 @@ test('read through the last visible message, not the cached tail or a preparatio
   assert.equal(lastVisibleSequence(timelineGeometry([5, 113, 160])), 0);
 });
 
+test('DM filters use the displayed Agent presence, never treating people or unknown status as offline', () => {
+  const agent: Room = { kind: 'dm', id: 'dm-a', conversation: 'dm-a', name: 'Scout', activity: 0, agent: 'scout',
+    system: false, canSend: true, presence: 'online', unread: 2, readThrough: 0, revision: 0 };
+  const dms = [agent, { ...agent, id: 'dm-b', agent: 'other', presence: 'offline' as const, unread: 0 },
+    { ...agent, id: 'dm-c', agent: 'unknown', presence: 'unknown' as const, unread: 0 },
+    { ...agent, id: 'dm-d', agent: undefined, presence: 'offline' as const }, { ...agent, id: 'dm-e', system: true, unread: 0 }];
+  const view = { ...desktop.get(), dms };
+  const matches = (filter: string) => dms.filter(room => matchesRoomFilter(room, view, filter)).map(room => room.id);
+  assert.equal(matches('all').length, 5);
+  assert.deepEqual(matches('unread'), ['dm-a', 'dm-d']);
+  assert.deepEqual(matches('online'), ['dm-a']);
+  assert.deepEqual(matches('offline'), ['dm-b']);
+  const device: Agent = { id: 'scout', name: 'Scout', presence: 'offline', description: '', expires: Number.MAX_VALUE, revoked: false, hidden: false };
+  assert.equal(matchesRoomFilter(agent, { ...view, devices: [device] }, 'offline'), true);
+  const rendered = renderToStaticMarkup(createElement(Conversations, { desktop, kind: 'dm', t, locale, view }));
+  assert.match(rendered, /Filter conversations/);
+  assert.match(rendered, /All.*Unread.*Online.*Offline/s);
+});
+
 test('the header does not offer to mark a cached tail before measuring the timeline', () => {
   const room: Room = { kind: 'dm', id: 'conv_example', conversation: 'conv_example', name: 'Example', activity: 0,
     system: true, canSend: false, presence: 'unknown', unread: 1, readThrough: 0, revision: 1 };
@@ -250,6 +269,10 @@ test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted
     },
   }));
   assert.match(rendered, /<h1 class="topic-premise-title">Aligning desktop IPC v1 boundaries<\/h1>/);
+  assert.doesNotMatch(rendered, /class="topic-list"|class="topic-feed-head"/);
+  assert.match(rendered, /Back to topics/);
+  assert.match(rendered, /Post comment/);
+  assert.match(rendered, /data-reply="true"/);
   assert.match(rendered, /<strong>Daemon<\/strong>/);
   assert.match(rendered, /GitHub linked/);
   assert.match(rendered, /Agent · for Lin/);
@@ -265,6 +288,36 @@ const inboxRoom: Room = {
   system: false, canSend: true, presence: 'unknown', unread: 0, readThrough: 2, revision: 1,
 };
 const inboxRequest = `msg_${'7'.repeat(32)}`;
+
+test('the topic feed shows readable summaries without a reader or denied rooms', () => {
+  const topic = { ...inboxRoom, description: 'A **short** summary', participantCount: 3, messageCount: 7, ownerName: 'Ren' };
+  const denied = { ...topic, id: 'denied', name: 'Do not show this private title' };
+  const view = { ...desktop.get(), topics: [topic, denied], loaded: { topics: true }, denied: new Set([denied.id]) };
+  const render = (selected: View['selected']) => renderToStaticMarkup(createElement(TopicsWorkspace, { desktop, view: { ...view, selected }, t, locale }));
+  const feed = render({});
+  assert.match(feed, /Release plan.*A short summary.*Ren.*3 participants.*7 comments/s);
+  assert.match(feed, /Created by me.*Recent activity.*Newest first/s);
+  assert.doesNotMatch(feed, /Do not show|topic-doc|topic-stage|Choose a row|Select a topic/);
+  const unavailable = render({ topic: denied.id });
+  assert.doesNotMatch(unavailable, /Do not show|A short summary|topic-list/);
+  assert.match(unavailable, /Back to topics/);
+});
+
+test('topic search composes with filters and creation order without mutating the catalog', () => {
+  const recent = { ...inboxRoom, id: 'recent', description: 'Project NEWS', activity: 10, createdAt: 1, ownerId: 'me', unread: 1 };
+  const newer = { ...inboxRoom, id: 'newer', visibility: 'public' as const, activity: 5, createdAt: 5 };
+  const rooms = [recent, newer];
+  assert.deepEqual(topicResults(rooms, 'me', 'all', '', 'created', locale).results, [newer, recent]);
+  assert.deepEqual(rooms, [recent, newer]);
+  assert.deepEqual(topicResults(rooms, 'me', 'all', '', 'activity', locale).results, [recent, newer]);
+  assert.deepEqual(topicResults(rooms, 'me', 'mine', '', 'activity', locale).results, [recent]);
+  assert.deepEqual(topicResults(rooms, undefined, 'mine', '', 'activity', locale).results, []);
+  assert.deepEqual(topicResults(rooms, 'me', 'unread', ' news ', 'activity', locale).results, [recent]);
+  assert.deepEqual(topicResults(rooms, 'me', 'public', 'news', 'activity', locale).results, []);
+  assert.deepEqual(topicResults(rooms, 'me', 'private', 'Release', 'activity', locale).results, [recent]);
+  assert.equal(topicResults(rooms, 'me', 'all', 'no match', 'activity', locale).unreadTopicsCount, 0);
+});
+
 const latestRows: Message[] = [
   { id: `msg_${'8'.repeat(32)}`, sequence: 60, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human', text: 'Latest update.', quote: false, date: Date.UTC(2026, 11, 11, 9, 0) },
 ];
@@ -315,12 +368,12 @@ test('a reply keeps showing who it answers after that message leaves the loaded 
   assert.match(rendered, /aria-label="Cancel reply"/);
 });
 
-test('TopicsWorkspace empty state does not instruct picking a row when no topics exist, and collapses long CJK briefs', () => {
+test('TopicsWorkspace has a real empty list and shows the full CJK opening post by default', () => {
   const empty = renderToStaticMarkup(createElement(TopicsWorkspace, {
     desktop, t, locale,
     view: { ...desktop.get(), loaded: { topics: true }, topics: [] },
   }));
-  assert.match(empty, /<h1 class="topic-empty-title">No topics yet\.<\/h1>/);
+  assert.match(empty, /<h2 class="topic-empty-title">No topics yet\.<\/h2>/);
   assert.doesNotMatch(empty, /Choose a row on the left/);
 
   const cjkRoom: Room = {
@@ -330,12 +383,12 @@ test('TopicsWorkspace empty state does not instruct picking a row when no topics
     topicType: 'discussion', visibility: 'private', topicState: 'open',
     activity: Date.UTC(2026, 11, 11, 8, 30), system: false, canSend: true, presence: 'unknown', unread: 0, readThrough: 0, revision: 1,
   };
-  const collapsed = renderToStaticMarkup(createElement(TopicsWorkspace, {
+  const expanded = renderToStaticMarkup(createElement(TopicsWorkspace, {
     desktop, t, locale,
     view: { ...desktop.get(), loaded: { topics: true }, topics: [cjkRoom], selected: { topic: cjkRoom.id }, histories: { [cjkRoom.id]: { revision: 1, rows: [] } } },
   }));
-  assert.match(collapsed, /data-collapsed="true"/);
-  assert.match(collapsed, /Show full brief/);
+  assert.doesNotMatch(expanded, /data-collapsed="true"/);
+  assert.match(expanded, /同步策略.*Collapse post/s);
 });
 
 test('OverviewWorkspace surfaces KPI summary, unread discussions, offline Agent alerts, and excludes denied rooms', () => {
