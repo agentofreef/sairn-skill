@@ -560,7 +560,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sairn"
-version = "0.2.60"
+version = "0.2.61"
 dependencies = [
  "agent-social-local-ipc",
  "base64",
