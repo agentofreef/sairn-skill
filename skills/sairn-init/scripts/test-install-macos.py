@@ -13,11 +13,12 @@ import tempfile
 import types
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import ANY, patch
 
 SCRIPT = Path(__file__).with_name('install-macos.sh')
+INIT_SKILL_DIR = SCRIPT.resolve().parent.parent
 BUILDER = SCRIPT.resolve().parents[3] / 'scripts/build-macos.sh'
 SHELL, CODE = SCRIPT.read_text().split("<<'PY'\n", 1)
 installer = types.ModuleType('installer')
@@ -346,37 +347,44 @@ class InstallerTest(unittest.TestCase):
 
     def test_refresh_stage_runs_the_pinned_skills_cli_then_reruns_the_refreshed_file(self):
         script = self.root / 'scripts' / SCRIPT.name
-        environment = {'PATH': '/opt/node/bin:/usr/bin', 'HOME': str(self.home)}
-        for npx, outcome, detail in (('/opt/node/bin/npx', 'All global skills are up to date', 'All global skills are up to date'),
-                                     ('/opt/node/bin/npx', OSError('exec format error'), 'npx could not run: exec format error'),
-                                     (None, None, 'npx was not found on PATH')):
-            result = types.SimpleNamespace(returncode=0, stdout='', stderr=outcome) if isinstance(outcome, str) else None
-            with self.subTest(detail=detail), patch.dict(installer.os.environ, environment, clear=True), \
-                    patch.object(installer.shutil, 'which', return_value=npx), \
-                    patch.object(installer.subprocess, 'run', return_value=result, side_effect=outcome if isinstance(outcome, Exception) else None) as cli, \
-                    patch.object(installer.os, 'chdir') as chdir, \
-                    patch.object(installer.os, 'execve', side_effect=SystemExit(0)) as rerun:
-                with self.assertRaises(SystemExit):
-                    installer.refresh_stage(script, self.home)
-                # The refresh can replace the Skill directory this run started in, so the re-run starts in home.
-                chdir.assert_called_once_with(self.home)
-                if npx:
-                    self.assertEqual(cli.call_args.args[0], (npx, '--yes', 'skills@1.10.1', 'update', 'sairn', 'sairn-init', '--global', '-y'))
-                    self.assertEqual((cli.call_args.kwargs['cwd'], cli.call_args.kwargs['timeout']), (self.home, 180))
-                else:
-                    cli.assert_not_called()
-                program, argv, env = rerun.call_args.args
-                self.assertEqual((program, argv), ('/bin/bash', ['/bin/bash', str(script), '--update']))
-                self.assertEqual(env, dict(environment, SAIRN_SKILL_REFRESHED='1', SAIRN_SKILL_REFRESH_DETAIL=detail))
+        environment = {'PATH': '/opt/node/bin:/usr/bin', 'HOME': str(self.home), 'SAIRN_CLI_UPDATE': '1'}
+        npx = '/opt/node/bin/npx'
+        detail = 'All global skills are up to date'
+        result = types.SimpleNamespace(returncode=0, stdout='', stderr=detail)
+        with patch.dict(installer.os.environ, environment, clear=True), \
+                patch.object(installer.shutil, 'which', return_value=npx), \
+                patch.object(installer.subprocess, 'run', return_value=result) as cli, \
+                patch.object(installer.os, 'chdir') as chdir, \
+                patch.object(installer.os, 'execve', side_effect=SystemExit(0)) as rerun:
+            with self.assertRaises(SystemExit):
+                installer.refresh_stage(script, self.home)
+            chdir.assert_called_once_with(self.home)
+            self.assertEqual(cli.call_args.args[0], (npx, '--yes', 'skills@1.10.1', 'update', 'sairn', 'sairn-init',
+                                                    'sairn-update', '--global', '-y'))
+            self.assertEqual((cli.call_args.kwargs['cwd'], cli.call_args.kwargs['timeout']), (self.home, 180))
+            program, argv, env = rerun.call_args.args
+            self.assertEqual((program, argv), ('/bin/bash', ['/bin/bash', str(script), '--update']))
+            self.assertEqual(env, dict(environment, SAIRN_SKILL_REFRESHED='1', SAIRN_SKILL_REFRESH_DETAIL=detail))
+
+    def test_failed_or_missing_npx_never_hands_off_to_the_pin_check(self):
+        for npx, error in ((None, None), ('npx', OSError('exec format error')), ('npx', None)):
+            with self.subTest(npx=npx, error=error), patch.object(installer.shutil, 'which', return_value=npx), \
+                    patch.object(installer.subprocess, 'run', side_effect=error, return_value=types.SimpleNamespace(returncode=1)), \
+                    patch.object(installer.os, 'chdir'), patch.object(installer.os, 'execve') as rerun, \
+                    redirect_stdout(io.StringIO()):
+                report = installer.refresh_stage(self.root / 'scripts' / SCRIPT.name, self.home)
+                self.assertEqual(report['Status'], 'skill-refresh-failed')
+                rerun.assert_not_called()
 
     def test_refresh_timeout_reports_failure_without_running_the_update(self):
-        with patch.object(installer.shutil, 'which', return_value='/opt/node/bin/npx'), \
+        argv, environ, uname, account = self.main_patches(self.root / SCRIPT.name, '--update')
+        with argv, environ, uname, account, patch.object(installer.shutil, 'which', return_value='/opt/node/bin/npx'), \
                 patch.object(installer.subprocess, 'run', side_effect=subprocess.TimeoutExpired('npx', 180)), \
                 patch.object(installer.os, 'execve') as rerun, redirect_stdout(io.StringIO()) as output:
             with self.assertRaises(SystemExit) as exit:
-                installer.refresh_stage(self.root / SCRIPT.name, self.home)
+                installer.main()
         self.assertEqual(exit.exception.code, 1)
-        for line in ('Status: skill-refresh-failed', 'Command: npx skills update sairn sairn-init --global -y',
+        for line in ('Status: skill-refresh-failed', 'Command: npx skills update sairn sairn-init sairn-update --global -y',
                      f'Directory: {self.home}', 'did not finish within 180 seconds'):
             self.assertIn(line, output.getvalue())
         rerun.assert_not_called()
@@ -423,10 +431,40 @@ class InstallerTest(unittest.TestCase):
                 installer.main()
         self.assertEqual(exit.exception.code, 1)
         for line in ('Status: skill-refresh-failed', 'LocalPinVersion: 0.2.40', 'RemoteVersion: 0.2.41',
-                     'Detail: All global skills are up to date', 'Command: npx skills update sairn sairn-init --global -y'):
+                     'Detail: All global skills are up to date',
+                     'Command: npx skills update sairn sairn-init sairn-update --global -y'):
             self.assertIn(line, output.getvalue())
         for call in (refresh, snapshot, update):
             call.assert_not_called()
+
+    def test_cli_update_refresh_failures_keep_diagnostics_out_of_json(self):
+        script = self.root / '.agents/skills/sairn-init/scripts' / SCRIPT.name
+        script.parent.mkdir(parents=True)
+        (self.root / 'skills-lock.json').write_text(json.dumps({'skills': {'sairn-init': {}}}))
+        self.write_pins(script)
+        for refreshed, detail in (('0', 'did not finish within 180 seconds'), ('1', 'private npx output')):
+            env = dict(SAIRN_CLI_UPDATE='1', SAIRN_SKILL_REFRESHED=refreshed, SAIRN_SKILL_REFRESH_DETAIL=detail)
+            argv, environ, uname, account = self.main_patches(script, '--update', env=env)
+            with self.subTest(refreshed=refreshed), argv, environ, uname, account, \
+                    patch.object(installer.shutil, 'which', return_value='/opt/node/bin/npx'), \
+                    patch.object(installer.subprocess, 'run', side_effect=subprocess.TimeoutExpired('npx', 180)) as cli, \
+                    patch.object(installer, 'probe_freshness', return_value=('stale', '0.2.41')) as probe, \
+                    patch.object(installer, 'daemon_snapshot') as snapshot, redirect_stdout(io.StringIO()) as output, \
+                    redirect_stderr(io.StringIO()) as diagnostics:
+                with self.assertRaises(SystemExit) as exit:
+                    installer.main()
+                self.assertEqual(exit.exception.code, 1)
+                self.assertEqual(json.loads(output.getvalue()), {'Status': 'skill-refresh-failed'})
+                self.assertIn(detail, diagnostics.getvalue())
+                self.assertIn('Command: npx skills update sairn sairn-init sairn-update --project -y', diagnostics.getvalue())
+                snapshot.assert_not_called()
+                if refreshed == '0':
+                    self.assertEqual(cli.call_args.args[0][3:],
+                                     ('update', 'sairn', 'sairn-init', 'sairn-update', '--project', '-y'))
+                    probe.assert_not_called()
+                else:
+                    cli.assert_not_called()
+                    probe.assert_called_once_with(VERSION)
 
     def test_main_refuses_a_missing_or_invalid_pin_before_any_staging(self):
         script = self.root / SCRIPT.name
@@ -453,7 +491,11 @@ class InstallerTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS exclusive copy')
     def test_fresh_setup_stages_the_pinned_release_and_remembers_it_for_the_next_update(self):
-        script = self.root / SCRIPT.name
+        script = self.root / 'skills/sairn-init/scripts' / SCRIPT.name
+        script.parent.mkdir(parents=True)
+        script.touch()
+        alias = self.root / SCRIPT.name
+        alias.symlink_to(script)
         self.write_pins(script)
         state = self.home / 'Library/Application Support/agent-social/runtime'
         installed = {installer.APP: 'ad-hoc-desktop'}
@@ -474,14 +516,18 @@ class InstallerTest(unittest.TestCase):
         def install_runtime(*args):
             state.mkdir(mode=0o700, parents=True)
 
-        argv, environ, uname, account = self.main_patches(script, '--yes', '--release-only')
+        argv, environ, uname, account = self.main_patches(alias, '--yes', '--release-only', env={'SAIRN_CLI_UPDATE': '1'})
         with argv, environ, uname, account, patch.object(installer, 'daemon_snapshot', return_value=None), \
                 patch.object(installer, 'run', side_effect=run), patch.object(installer, 'output', return_value=''), \
                 patch.object(installer, 'verify_app', return_value=installed[installer.APP]), patch.object(installer, 'verify_runtime'), \
                 patch.object(installer, 'stage_release', side_effect=stage_release) as stage, \
                 patch.object(installer, 'ensure_jcode', return_value=(Path('/opt/homebrew/bin/jcode'), 'jcode v1.6.0')) as jcode, \
-                patch.object(installer, 'install_runtime', side_effect=install_runtime), patch.object(installer, 'install_desktop'):
+                patch.object(installer, 'install_runtime', side_effect=install_runtime), \
+                patch.object(installer, 'install_desktop'), redirect_stdout(io.StringIO()) as output:
             installer.main()
+        self.assertEqual(output.getvalue(), '')
+        receipt = json.loads((state / installer.UPDATE_RECEIPT).read_text())
+        self.assertEqual(receipt['initSkillDir'], str(script.parent.parent))
         release = stage.call_args.args[0]
         self.assertEqual((release['version'], release['runtime']['urls'][0]), (VERSION, f'{SITE}{VERSION}/sairn-runtime-macos-arm64.tar.gz'))
         self.assertEqual(jcode.call_args.args[2]['urls'][0], f'{SITE}jcode/{UPSTREAM_TAG}/jcode-macos-aarch64.tar.gz')
@@ -522,6 +568,54 @@ class InstallerTest(unittest.TestCase):
                 patch.object(installer, 'confirm_update_path'), patch.object(installer, 'find_jcode', return_value=found),
                 patch.object(installer, 'jcode_version', return_value=jcode))
 
+    def test_cli_update_reports_only_the_verified_versions_and_check_on_stdout(self):
+        script = self.root / 'skills/sairn-init/scripts' / SCRIPT.name
+        script.parent.mkdir(parents=True)
+        self.state = self.home / 'Library/Application Support/agent-social/runtime'
+        baseline, installed, origin, _ = self.update_fixture()
+        env = dict(SAIRN_CLI_UPDATE='1', SAIRN_SKILL_REFRESHED='1')
+        for selected, freshness, check, current in (
+                (VERSION, 'confirmed', 'already-current', VERSION),
+                (VERSION, 'unconfirmed', 'current-unconfirmed', VERSION),
+                ('0.2.9', 'confirmed', 'installed-newer', VERSION),
+                (VERSION, 'confirmed', 'repaired', VERSION),
+                ('0.3.0', 'unconfirmed', 'updated', '0.3.0'),
+                ('0.3.0', 'confirmed', 'blocked', None)):
+            self.write_pins(script, self.pin_document(selected))
+            jcode = None if check == 'repaired' else 'jcode v1.6.0'
+            with self.subTest(check=check), ExitStack() as stack:
+                startup = self.main_patches(script, '--update', env=env)
+                for context in (*startup, *self.update_patches(installed, origin, jcode)):
+                    stack.enter_context(context)
+                stage = tempfile.TemporaryDirectory(dir=self.root)
+                with patch.object(installer.tempfile, 'TemporaryDirectory', return_value=stage), \
+                        patch.object(installer, 'probe_freshness', return_value=(freshness, None)), \
+                        patch.object(installer, 'run', return_value=types.SimpleNamespace(stdout='')), \
+                        patch.object(installer, 'daemon_snapshot', return_value=baseline), \
+                        patch.object(installer, 'ensure_jcode', return_value=(self.home / 'jcode', 'jcode v1.5.0')), \
+                        patch.object(installer, 'stage_release'), patch.object(installer, 'prepare_update'), \
+                        patch.object(installer, 'apply_update') as cutover, redirect_stdout(io.StringIO()) as output, \
+                        redirect_stderr(io.StringIO()) as diagnostics:
+                    if check == 'blocked':
+                        cutover.side_effect = installer.UpdateBlocked('cutover blocked')
+                        with self.assertRaisesRegex(installer.UpdateBlocked, 'cutover blocked'):
+                            installer.main()
+                        self.assertEqual(output.getvalue(), '')
+                        self.assertIn('Previous: verified', diagnostics.getvalue())
+                        continue
+                    installer.main()
+                self.assertEqual(len(output.getvalue().splitlines()), 1)
+                expected = dict(Status='verified', PreviousVersion=VERSION, Version=current,
+                                UpdateCheck=check, SkillRefresh=freshness)
+                self.assertEqual(json.loads(output.getvalue()), expected)
+                for line in (f'verified SAIRN {VERSION}', f'UpdateCheck: {check}', f'SkillRefresh: {freshness}'):
+                    self.assertIn(line, diagnostics.getvalue())
+                if check == 'updated':
+                    self.assertEqual(cutover.call_args.kwargs['init_skill_dir'], script.parent.parent)
+                    self.assertIn('/releases/tag/runtime-v0.3.0', diagnostics.getvalue())
+                else:
+                    cutover.assert_not_called()
+
     def test_update_reports_current_unconfirmed_or_ahead_without_staging(self):
         baseline, installed, origin, paths = self.update_fixture()
         for version, freshness, message, check in (
@@ -534,7 +628,7 @@ class InstallerTest(unittest.TestCase):
                     patch.object(installer, 'ensure_jcode') as jcode, patch.object(installer, 'apply_update') as cutover, \
                     redirect_stdout(io.StringIO()) as output:
                 installer.suite_update(self.release(version=version), self.vendor_pin(), freshness, self.root, 'arm64',
-                                       self.home, self.state, '/bin/zsh', baseline)
+                                       self.home, self.state, '/bin/zsh', baseline, INIT_SKILL_DIR)
                 for line in (message, f'verified SAIRN {VERSION}', 'jcode v1.6.0 (any build) at /opt/homebrew/bin/jcode',
                              f'UpdateCheck: {check}', f'SkillRefresh: {freshness}'):
                     self.assertIn(line, output.getvalue())
@@ -554,7 +648,8 @@ class InstallerTest(unittest.TestCase):
                     patch.object(installer, 'ensure_jcode', return_value=(Path('/x/.local/bin/jcode'), 'jcode v1.5.0')) as ensure, \
                     patch.object(installer, 'stage_release') as stage, patch.object(installer, 'prepare_update') as prepare, \
                     patch.object(installer, 'apply_update') as cutover, redirect_stdout(io.StringIO()) as output:
-                installer.suite_update(release, vendor, 'confirmed', work, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+                installer.suite_update(release, vendor, 'confirmed', work, 'arm64', self.home, self.state, '/bin/zsh', baseline,
+                                       INIT_SKILL_DIR)
                 self.assertEqual(stage.call_args.args, (release, work / 'release', 'arm64', False))
                 self.assertIs(cutover.call_args.args[0], prepare.return_value)
                 self.assertEqual(cutover.call_args.args[1], dict(kind='release', tag='runtime-v0.3.0'))
@@ -576,7 +671,8 @@ class InstallerTest(unittest.TestCase):
                 patch.object(installer, 'ensure_jcode', return_value=(Path('/x/.local/bin/jcode'), 'jcode v1.5.0')) as ensure, \
                 patch.object(installer, 'stage_release') as stage, patch.object(installer, 'apply_update') as cutover, \
                 redirect_stdout(io.StringIO()) as output:
-            installer.suite_update(self.release(), vendor, 'confirmed', work, 'arm64', self.home, self.state, '/bin/zsh', baseline)
+            installer.suite_update(self.release(), vendor, 'confirmed', work, 'arm64', self.home, self.state, '/bin/zsh', baseline,
+                                   INIT_SKILL_DIR)
             ensure.assert_called_once_with(self.home, '/bin/zsh', vendor, work / 'release', 'arm64', ANY)
             self.assertIn('UpdateCheck: repaired', output.getvalue())
             stage.assert_not_called()
@@ -698,12 +794,14 @@ class InstallerTest(unittest.TestCase):
         installed = {name: SHA for name in (*installer.BINARIES, installer.APP)}
         receipt = self.state / installer.UPDATE_RECEIPT
         old = dict(kind='release', tag=TAG, jcode=IDENTITY)
-        installer.write_update_receipt(receipt, 'arm64', VERSION, old, dict(installed, jcode=VENDOR_SHA))
+        legacy = dict(format=1, arch='arm64', version=VERSION, origin=old, files=dict(installed, jcode=VENDOR_SHA))
+        receipt.write_text(json.dumps(legacy))
+        receipt.chmod(0o600)
         self.assertEqual(installer.provenance(self.home, self.state, {}, installed, 'arm64', VERSION, TEAM), old)
         with self.assertRaisesRegex(ValueError, 'no longer match'):
             installer.provenance(self.home, self.state, {}, dict(installed, sairn='0' * 64), 'arm64', VERSION, TEAM)
         receipt.unlink()
-        installer.write_update_receipt(receipt, 'arm64', VERSION, dict(kind='release', tag=TAG), installed)
+        installer.write_update_receipt(receipt, 'arm64', VERSION, dict(kind='release', tag=TAG), installed, INIT_SKILL_DIR)
         self.assertEqual(installer.provenance(self.home, self.state, {}, installed, 'arm64', VERSION, TEAM), dict(kind='release', tag=TAG))
 
     def test_fingerprints_cover_only_the_suite(self):
@@ -742,7 +840,9 @@ class InstallerTest(unittest.TestCase):
                 patch.object(installer, 'transfer_update', side_effect=handoff), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(installer.UpdateBlocked, 'installed candidate differs from staging'):
                 installer.apply_update(suite, origin, self.root, 'arm64', self.home, self.state, '/bin/zsh', {},
-                                       installer.update_paths(self.home, program), baseline, {}, origin, 'jcode v1.5.0 at /x/jcode')
+                                       installer.update_paths(self.home, program), baseline, {}, origin, 'jcode v1.5.0 at /x/jcode',
+                                       init_skill_dir=INIT_SKILL_DIR)
+        self.assertEqual(json.loads((self.root / 'install-receipt.json').read_text())['initSkillDir'], str(INIT_SKILL_DIR))
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS exclusive copy and exchange')
     def test_atomic_update_retains_original_and_refuses_foreign_entry(self):

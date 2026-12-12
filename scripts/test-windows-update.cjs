@@ -1,13 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join, win32 } = require('node:path');
+const { join, resolve, win32 } = require('node:path');
 const { test } = require('node:test');
 const { hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
-const { acquireLock, install, releaseLock, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
+const { acquireLock, cleanupStage, install, releaseLock, update } = require('../skills/sairn-init/scripts/install-windows.cjs');
 const { jcodeVersionOutput } = require('../skills/sairn-init/scripts/windows-release.cjs');
 
 const oldVersion = '1.2.3';
@@ -21,6 +22,7 @@ const binFiles = ['sairn.exe', 'agent-social-runtime.exe', 'agent-social-worker.
 const runtime = 'agent-social-runtime';
 const desktop = 'sairn-desktop';
 const notesBase = 'https://github.com/agentofreef/sairn-skill/releases/tag';
+const initSkillDir = resolve(__dirname, '../skills/sairn-init');
 
 function fixture(t, { running = true, same = false, stockInstalled = same, withoutReceipt = false } = {}) {
   const scratch = fs.mkdtempSync(join(tmpdir(), 'sairn-update-'));
@@ -135,7 +137,9 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       return JSON.stringify(commands);
     }
     if (vars.SAIRN_DESKTOP_PID) return entries.get(Number(vars.SAIRN_DESKTOP_PID)).owner;
-    if (command.includes('Get-Process -Name')) return JSON.stringify([...entries.values()]);
+    if (command.includes('Get-Process -Name')) {
+      return JSON.stringify([...entries.values()].filter(item => item.name !== 'sairn' || command.includes("'sairn'")));
+    }
     if (command.includes('function Snapshot')) {
       if (vars.SAIRN_REGISTRY_AFTER) {
         config.registry = JSON.parse(Buffer.from(vars.SAIRN_REGISTRY_AFTER, 'base64').toString());
@@ -144,9 +148,17 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       return JSON.stringify(config.registry);
     }
     if ('SAIRN_MOVE_FROM' in vars) {
+      const from = vars.SAIRN_MOVE_FROM;
+      const mapped = [...entries.values()].find(item => item.name === 'sairn' && item.path === from);
+      if (mapped) assert.match(command, /\[IO\.File\]::Move/);
+      if ([...entries.values()].some(item => item.name === 'sairn' && item.path.startsWith(`${from}\\`))) {
+        throw new Error('Cannot move a directory containing a mapped CLI.');
+      }
+      config.beforeMove?.(from, vars.SAIRN_MOVE_TO);
       if (vars.SAIRN_MOVE_FROM === win32.join(ctx.stage, 'release', 'SAIRN') && vars.SAIRN_MOVE_TO === ctx.runtimeDir) config.beforePromote?.();
       if (exists(vars.SAIRN_MOVE_TO)) throw new Error('Cannot create a file when that file already exists.');
       fs.renameSync(vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO);
+      if (mapped) mapped.path = vars.SAIRN_MOVE_TO;
       events.push(['move', vars.SAIRN_MOVE_FROM, vars.SAIRN_MOVE_TO]);
       return '';
     }
@@ -163,7 +175,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       return vars.SAIRN_TRACK_START === '1' ? JSON.stringify({ pid: item.pid, born: item.born }) : String(item.pid);
     }
     if ('SAIRN_UPDATE_ACTION' in vars) {
-      const item = entries.get(Number(vars.SAIRN_UPDATE_PID));
+      const item = vars.SAIRN_UPDATE_FILE === process.execPath ? config.launcher : entries.get(Number(vars.SAIRN_UPDATE_PID));
       if (!item) return 'null';
       if (item.path !== vars.SAIRN_UPDATE_FILE || vars.SAIRN_UPDATE_USER !== item.owner || Number(vars.SAIRN_UPDATE_SESSION) !== item.session ||
           (vars.SAIRN_UPDATE_BORN && item.born !== vars.SAIRN_UPDATE_BORN)) throw new Error('Could not confirm the SAIRN process identity. No signal was sent.');
@@ -259,7 +271,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       if (config.installing) assert.equal(options, undefined);
       else {
         assert.deepEqual(options, { update: true });
-        assert.equal(entries.size, 0);
+        assert.deepEqual([...entries.values()], config.caller ? [config.caller] : []);
       }
       events.push(['nsis']);
       if (config.installError) return config.installError(candidate);
@@ -295,6 +307,18 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   function quitDesktop() {
     for (const [pid, item] of entries) if (item.name === desktop) entries.delete(pid);
   }
+  function waitingCli() {
+    config.caller = createProcess('sairn', win32.join(ctx.binDir, 'sairn.exe'));
+    config.launcher = { pid: process.ppid, path: process.execPath, parent: config.caller.pid, born: '20000',
+      owner: ctx.windows.userSid, session: ctx.windows.sessionId };
+    const original = process.env.SAIRN_CLI_UPDATE;
+    process.env.SAIRN_CLI_UPDATE = '1';
+    t.after(() => {
+      if (original === undefined) delete process.env.SAIRN_CLI_UPDATE;
+      else process.env.SAIRN_CLI_UPDATE = original;
+    });
+    return { caller: config.caller, launcher: config.launcher };
+  }
   const run = (freshness = 'confirmed') => update(ctx, release, build, { runtime: exists(ctx.runtimeDir) }, { freshness });
   function previousIntact() {
     assert.deepEqual(config.registry, originalRegistry);
@@ -313,7 +337,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     assert.deepEqual(config.userPath, userPath);
   };
   return { ctx, config, events, checks, run, put, exists, remove, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
-    freshInstall, uninstall, quitDesktop, release, stageOptions, userPath };
+    freshInstall, uninstall, quitDesktop, release, stageOptions, userPath, waitingCli };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
@@ -339,6 +363,139 @@ test('updates a running signed suite and records the actual Jcode and exact vers
   assert.ok(events.some(([action, from, to]) => action === 'move' && from === win32.join(ctx.stage, 'release', 'SAIRN') && to === ctx.runtimeDir));
 });
 
+test('the waiting CLI gets the verified update before only its retired image is cleaned up', async testContext => {
+  const { ctx, events, run, waitingCli, oldReceiptFile, exists } = fixture(testContext);
+  const { caller } = waitingCli();
+  const installed = caller.path;
+  const spawn = testContext.mock.method(childProcess, 'spawn', () => ({ once() {}, unref() {} }));
+  assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile)).initSkillDir, undefined);
+  const result = await run();
+  assert.deepEqual([result.Status, result.UpdateCheck, result.SkillRefresh, result.PreviousVersion, result.Version],
+    ['verified', 'updated', 'confirmed', oldVersion, nextVersion]);
+  assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile)).initSkillDir, initSkillDir);
+  assert.equal(fs.readFileSync(installed, 'utf8'), `${nextVersion}|signed`);
+  assert.equal(fs.readFileSync(caller.path, 'utf8'), `${oldVersion}|old`);
+  assert.ok(!events.some(([action, pid]) => ['stop-daemon', 'cleanup-desktop'].includes(action) && pid === caller.pid));
+  assert.equal(spawn.mock.callCount(), 0);
+  cleanupStage(ctx);
+  assert.ok(!exists(ctx.stage));
+  assert.ok(exists(caller.path));
+  assert.equal(spawn.mock.callCount(), 1);
+  assert.equal(spawn.mock.calls[0].arguments[1].at(-1), caller.path);
+});
+
+for (const failure of ['runtime move', 'desktop install']) {
+  test(`restores the mapped CLI and legacy receipt after failed ${failure}`, async testContext => {
+    const { ctx, config, run, waitingCli, recovered } = fixture(testContext, { running: false });
+    const { caller } = waitingCli();
+    const installed = caller.path;
+    if (failure === 'runtime move') config.beforeMove = from => {
+      if (from === ctx.runtimeDir) throw new Error('Directory locked.');
+    };
+    else config.installError = () => { throw Object.assign(new Error('NSIS failed.'), { installerExited: true }); };
+    await assert.rejects(run(), /Previous suite verified; Daemon still stopped/);
+    assert.equal(caller.path, installed);
+    cleanupStage(ctx);
+    recovered();
+  });
+}
+
+test('unconfirmed cutover keeps the mapped CLI in the recovery backup', async testContext => {
+  const { ctx, config, run, waitingCli, exists } = fixture(testContext);
+  const { caller } = waitingCli();
+  config.installError = () => { throw Object.assign(new Error('Unknown outcome.'), { installerUnconfirmed: true }); };
+  await assert.rejects(run(), /Recovery is unconfirmed/);
+  cleanupStage(ctx);
+  assert.ok(caller.path.startsWith(`${ctx.recoveryDirectory}\\`));
+  assert.equal(fs.readFileSync(caller.path, 'utf8'), `${oldVersion}|old`);
+  assert.ok(exists(win32.join(ctx.recoveryDirectory, 'runtime', 'signed-build.json')));
+});
+
+test('a CLI restore collision keeps the parked image and never overwrites the new occupant', async testContext => {
+  const { ctx, config, put, run, waitingCli } = fixture(testContext, { running: false });
+  const { caller } = waitingCli();
+  const installed = caller.path;
+  config.beforeMove = from => {
+    if (from !== ctx.runtimeDir) return;
+    put(installed, 'unrelated');
+    throw new Error('Directory locked.');
+  };
+  await assert.rejects(run(), /Recovery is unconfirmed.*Do not retry automatically/);
+  assert.equal(fs.readFileSync(installed, 'utf8'), 'unrelated');
+  assert.equal(fs.readFileSync(caller.path, 'utf8'), `${oldVersion}|old`);
+});
+
+for (const defect of ['unrelated parent', 'wrong owner', 'other session', 'other CLI', 'missing opt-in']) {
+  test(`refuses a CLI exemption before shutdown for ${defect}`, async testContext => {
+    const { createProcess, events, run, waitingCli, previousIntact } = fixture(testContext);
+    const { caller, launcher } = waitingCli();
+    if (defect === 'unrelated parent') launcher.parent++;
+    if (defect === 'wrong owner') caller.owner = 'another-user';
+    if (defect === 'other session') caller.session++;
+    if (defect === 'other CLI') createProcess('sairn', caller.path);
+    if (defect === 'missing opt-in') delete process.env.SAIRN_CLI_UPDATE;
+    await assert.rejects(run(), /CLI|process identity/);
+    assert.deepEqual(events, []);
+    previousIntact();
+  });
+}
+
+test('a different CLI appearing after preflight blocks the directory swap', async testContext => {
+  const { config, createProcess, events, run, waitingCli } = fixture(testContext);
+  const { caller } = waitingCli();
+  config.beforeStop = () => createProcess('sairn', caller.path);
+  await assert.rejects(run(), /Close other SAIRN CLI processes/);
+  assert.ok(!events.some(([action]) => action === 'move'));
+});
+
+test('a reused waiting CLI PID is rejected before parking the file', async testContext => {
+  const { config, events, run, waitingCli, recovered } = fixture(testContext);
+  const { caller } = waitingCli();
+  config.beforeStop = () => { caller.born = '30000'; };
+  await assert.rejects(run(), /process identity.*Previous suite verified/);
+  assert.ok(!events.some(([action]) => action === 'move'));
+  recovered();
+});
+
+test('a CLI no-op does not park the executable or rewrite a legacy receipt', async testContext => {
+  const { events, previousIntact, run, waitingCli } = fixture(testContext, { same: true });
+  waitingCli();
+  assert.equal((await run()).UpdateCheck, 'already-current');
+  assert.deepEqual(events, []);
+  previousIntact();
+});
+
+for (const same of [true, false]) {
+  test(`refuses ${same ? 'a no-op' : 'an upgrade'} launched from an unmanaged CLI`, async testContext => {
+    const { events, run, waitingCli, previousIntact } = fixture(testContext, { same });
+    const { caller } = waitingCli();
+    caller.path = 'C:\\Other\\sairn.exe';
+    await assert.rejects(run(), /not the installed SAIRN CLI/);
+    assert.deepEqual(events, []);
+    previousIntact();
+  });
+
+  test(`rejects a shadowed CLI on PATH before ${same ? 'a no-op' : 'an upgrade'}`, async testContext => {
+    const { ctx, config, events, previousIntact, put, run, userPath, waitingCli } = fixture(testContext, { same });
+    waitingCli();
+    config.userPath.machine = win32.join(ctx.windows.localAppData, 'Machine Tools');
+    put(win32.join(config.userPath.machine, 'sairn.exe'), 'other');
+    Object.assign(userPath, config.userPath);
+    await assert.rejects(run(), /different sairn on PATH/);
+    assert.deepEqual(events, []);
+    previousIntact();
+  });
+}
+
+test('a CLI update without a receipt never starts fresh setup', async testContext => {
+  const { events, checks, run, waitingCli, oldReceiptFile, exists } = fixture(testContext, { withoutReceipt: true, running: false });
+  waitingCli();
+  await assert.rejects(run(), /installation receipt/);
+  assert.deepEqual(events, []);
+  assert.equal(checks.stages, 0);
+  assert.equal(exists(oldReceiptFile), false);
+});
+
 test('a fresh install produces a release receipt that supports no-op and cutover', async testContext => {
   const { config, freshInstall, run, quitDesktop, oldReceiptFile } = fixture(testContext, {
     same: true, running: false, withoutReceipt: true,
@@ -346,6 +503,7 @@ test('a fresh install produces a release receipt that supports no-op and cutover
   assert.equal((await freshInstall()).Origin, 'pinned-release');
   const receipt = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
   assert.equal(receipt.schema, 1);
+  assert.equal(receipt.initSkillDir, initSkillDir);
   assert.equal(receipt.releaseTag, `runtime-v${oldVersion}`);
   assert.deepEqual(Object.keys(receipt.desktopPins).sort(), ['AppSha256', 'NoticeSha256', 'UninstallKey', 'UninstallerSha256']);
   assert.equal(receipt.sha256['uninstall.exe'], receipt.desktopPins.UninstallerSha256);
@@ -359,7 +517,9 @@ test('a fresh install produces a release receipt that supports no-op and cutover
   assert.equal(result.PreviousVersion, oldVersion);
   assert.equal(result.Version, nextVersion);
   assert.equal(result.Origin, 'pinned-release');
-  assert.equal(JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8')).releaseTag, `runtime-v${nextVersion}`);
+  const upgraded = JSON.parse(fs.readFileSync(oldReceiptFile, 'utf8'));
+  assert.equal(upgraded.releaseTag, `runtime-v${nextVersion}`);
+  assert.equal(upgraded.initSkillDir, initSkillDir);
 });
 
 test('a verified no-op keeps a stopped Daemon stopped', async testContext => {

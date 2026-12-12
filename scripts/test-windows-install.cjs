@@ -1,12 +1,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
 const { assertLocalPath, assertNative, hash } = require('../skills/sairn-init/scripts/windows-host.cjs');
+const { retireCli } = require('../skills/sairn-init/scripts/windows-update.cjs');
 const { acquireLock, install, releaseLock, startProgram } = require('../skills/sairn-init/scripts/install-windows.cjs');
 
 test('rejects ambiguous paths and accepts a drive-qualified profile', () => {
@@ -40,6 +43,36 @@ test('hashes a complete staged file including its partial final chunk', t => {
   const data = Buffer.concat([Buffer.alloc(1024 * 1024, 1), Buffer.from('tail')]);
   writeFileSync(file, data);
   assert.equal(hash(file), createHash('sha256').update(data).digest('hex'));
+});
+
+test('detached cleanup retries only the unique retired file, never the live CLI or a directory', testContext => {
+  const stage = 'C:\\Users\\Fixture Name\\sairn-install-unique';
+  const retiredCli = `${stage}\\previous-for-release\\sairn.exe`;
+  const file = `${stage}.old-cli`;
+  const env = { SystemRoot: 'C:\\Windows' };
+  const systemDir = 'C:\\Windows\\System32';
+  const unref = testContext.mock.fn();
+  const spawn = testContext.mock.method(childProcess, 'spawn', () => ({ once() {}, unref }));
+  retireCli({ stage, retiredCli, env, windows: { systemDir }, ps(command, params) {
+    assert.match(command, /\[IO\.File\]::Move/);
+    assert.deepEqual(params, { SAIRN_MOVE_FROM: retiredCli, SAIRN_MOVE_TO: file });
+  } });
+  assert.equal(unref.mock.callCount(), 1);
+  const [node, [flag, code, target], options] = spawn.mock.calls[0].arguments;
+  assert.deepEqual([node, flag, target], [process.execPath, '-e', file]);
+  assert.deepEqual(options, { cwd: systemDir, env, detached: true, windowsHide: true, stdio: 'ignore' });
+  for (const [failure, expected] of [['EPERM', 3], ['EBUSY', 3], ['ENOENT', 1], ['EACCES', 120]]) {
+    let attempts = 0;
+    runInNewContext(code, {
+      process: { argv: [node, target] }, setTimeout: retry => retry(),
+      require: () => ({ unlink(path, done) {
+        assert.equal(path, file);
+        attempts++;
+        done(attempts < 3 || failure === 'EACCES' ? { code: failure } : null);
+      } }),
+    });
+    assert.equal(attempts, expected);
+  }
 });
 
 test('release-only stops before prerequisites when no release is usable', async () => {

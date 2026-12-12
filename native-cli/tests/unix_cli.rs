@@ -449,6 +449,7 @@ fn version_help_and_usage_do_not_contact_daemon() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.starts_with("Usage: sairn "));
     for expected in [
+        "update",
         "runtime info",
         "auth login",
         "auth logout",
@@ -475,6 +476,10 @@ fn version_help_and_usage_do_not_contact_daemon() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --prompt"));
     for arguments in [
+        &["update", "--check=yes", "--json"][..],
+        &["update", "--check", "--check", "--json"],
+        &["update", "--force", "--json"],
+        &["update", "extra", "--json"],
         &["auth", "login", "extra", "--json"][..],
         &["auth", "logout", "extra", "--json"],
         &["help", "topic", "unknown", "--json"],
@@ -514,6 +519,7 @@ fn help_alias_matches_both_flags_without_executing_commands() {
     for path in [
         &[][..],
         &["version"],
+        &["update"],
         &["auth", "logout"],
         &["runtime", "bindings"],
         &["runtime", "status"],
@@ -534,6 +540,11 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             let output = fixture.command(path).arg(flag).output().unwrap();
             assert!(output.status.success(), "{path:?} {flag}: {output:?}");
             assert_eq!(output.stdout, help.as_bytes(), "{path:?} {flag}");
+        }
+        if path == ["update"] {
+            assert!(help.contains("--check"));
+            assert!(help.contains("--json"));
+            assert!(!help.contains("--prompt"));
         }
         if path == ["agent", "access"]
             || path == ["runtime", "status"]
@@ -588,6 +599,189 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             assert_eq!(output.stdout, help.as_bytes());
         }
     }
+    fixture.no_connection();
+}
+
+#[test]
+fn update_requires_local_operator_before_launching_anything() {
+    let fixture = Fixture::new();
+    for args in [&["update", "--json"][..], &["update", "--check", "--json"]] {
+        for (key, value) in [
+            ("AGENT_SOCIAL_AGENT_ONLY", "1"),
+            ("AGENT_SOCIAL_TOKEN", AGENT),
+        ] {
+            let output = fixture.command(args).env(key, value).output().unwrap();
+            error_json(output, 4, "local_operator_required");
+        }
+    }
+    let prompt = fixture.command(&["update", "--prompt"]).output().unwrap();
+    assert_eq!(prompt.status.code(), Some(2));
+    fixture.no_connection();
+}
+
+#[cfg(target_os = "macos")]
+fn link_installed_cli(home: &std::path::Path) {
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_sairn"), bin.join("sairn")).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn update_from_another_cli_does_not_refresh_or_replace_the_installed_suite() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let skill = home.join(".agents/skills/sairn-init");
+    fs::create_dir_all(skill.join("scripts")).unwrap();
+    fs::write(skill.join("SKILL.md"), "").unwrap();
+    fs::write(
+        skill.join("scripts/install-macos.sh"),
+        "touch \"$HOME/changed\"",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".local/bin")).unwrap();
+    fs::write(home.join(".local/bin/sairn"), "another CLI").unwrap();
+    let result = fixture.command(&["update", "--json"]).output().unwrap();
+    assert!(!home.join("changed").exists());
+    error_json(result, 1, "update_cli_mismatch");
+    fixture.no_connection();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn update_uses_recorded_skill_or_global_not_the_launch_project() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    link_installed_cli(home);
+    let install = |base: &std::path::Path, script: &str| {
+        let skill = base.join(".agents/skills/sairn-init");
+        fs::create_dir_all(skill.join("scripts")).unwrap();
+        fs::write(skill.join("SKILL.md"), "").unwrap();
+        fs::write(skill.join("scripts/install-macos.sh"), script).unwrap();
+        skill
+    };
+    let launch = home.join("unrelated");
+    install(&launch, "touch \"$HOME/untrusted\"; exit 1");
+    let update = || {
+        fixture
+            .command(&["update", "--json"])
+            .current_dir(&launch)
+            .env("SAIRN_SKILL_REFRESHED", "1")
+            .env("SAIRN_SKILL_REFRESH_DETAIL", "old")
+            .output()
+            .unwrap()
+    };
+    error_json(update(), 1, "updater_missing");
+    install(
+        home,
+        r#"set -eu
+[[ $# = 1 && $1 = --update && $SAIRN_CLI_UPDATE = 1 && $PWD = "$HOME" ]]
+[[ -z ${SAIRN_SKILL_REFRESHED:-} && -z ${SAIRN_SKILL_REFRESH_DETAIL:-} ]]
+echo 'private helper log' >&2
+echo '{"Status":"verified","PreviousVersion":"0.2.9","Version":"0.2.10","UpdateCheck":"updated","SkillRefresh":"confirmed","Detail":"private"}'"#,
+    );
+    assert_eq!(
+        stdout_json(update()),
+        json!({"status":"updated","previous_version":"0.2.9","version":"0.2.10","skill_refresh":"confirmed"})
+    );
+    let recorded = install(
+        &home.join("chosen project"),
+        r#"echo '{"Status":"verified","PreviousVersion":"0.2.10","Version":"0.2.10","UpdateCheck":"already-current","SkillRefresh":"confirmed"}'"#,
+    );
+    let state = home.join("Library/Application Support/agent-social/runtime");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("sairn-init-install.json"),
+        json!({"initSkillDir":recorded}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(stdout_json(update())["status"], "already-current");
+    let text = fixture
+        .command(&["update"])
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("SAIRN 0.2.10 is up to date"));
+    assert!(!home.join("untrusted").exists());
+    fixture.no_connection();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn update_never_claims_success_on_failed_unconfirmed_or_missing_evidence() {
+    let fixture = Fixture::new();
+    link_installed_cli(fixture.root.path());
+    let skill = fixture.root.path().join(".agents/skills/sairn-init");
+    fs::create_dir_all(skill.join("scripts")).unwrap();
+    fs::write(skill.join("SKILL.md"), "").unwrap();
+    for (reply, child_exit, code, exit) in [
+        (
+            json!({"Status":"skill-refresh-failed","Detail":"private"}),
+            0,
+            "skill_refresh_failed",
+            7,
+        ),
+        (
+            json!({"Status":"verified","PreviousVersion":"0.2.9","Version":"0.2.10","UpdateCheck":"updated","SkillRefresh":"confirmed"}),
+            1,
+            "update_failed",
+            1,
+        ),
+        (
+            json!({"Status":"verified","PreviousVersion":"0.2.9","Version":"0.2.9","UpdateCheck":"current-unconfirmed","SkillRefresh":"unconfirmed"}),
+            0,
+            "update_unconfirmed",
+            7,
+        ),
+        (
+            json!({"Status":"verified","PreviousVersion":"0.2.9","Version":"0.2.9","UpdateCheck":"already-current","SkillRefresh":"unconfirmed"}),
+            0,
+            "update_unconfirmed",
+            7,
+        ),
+        (
+            json!({"Status":"verified","PreviousVersion":"0.2.10","Version":"0.2.9","UpdateCheck":"updated","SkillRefresh":"confirmed"}),
+            0,
+            "update_unconfirmed",
+            7,
+        ),
+        (json!({}), 0, "update_unconfirmed", 7),
+    ] {
+        fs::write(
+            skill.join("scripts/install-macos.sh"),
+            format!("echo 'private' >&2; echo '{reply}'; exit {child_exit}"),
+        )
+        .unwrap();
+        let result = error_json(
+            fixture.command(&["update", "--json"]).output().unwrap(),
+            exit,
+            code,
+        );
+        assert!(!result.to_string().contains("private"));
+    }
+    fixture.no_connection();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn update_check_offline_does_not_run_the_installer() {
+    let fixture = Fixture::new();
+    let skill = fixture.root.path().join(".agents/skills/sairn-init");
+    fs::create_dir_all(skill.join("scripts")).unwrap();
+    fs::write(skill.join("SKILL.md"), "").unwrap();
+    fs::write(
+        skill.join("scripts/install-macos.sh"),
+        "touch \"$HOME/changed\"",
+    )
+    .unwrap();
+    let output = fixture
+        .command(&["update", "--check", "--json"])
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    error_json(output, 7, "update_check_failed");
+    assert!(!fixture.root.path().join("changed").exists());
     fixture.no_connection();
 }
 

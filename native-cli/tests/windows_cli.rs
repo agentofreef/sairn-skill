@@ -9,6 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn help_uses_sairn_without_executing_commands() {
     for args in [
         &["help"][..],
+        &["help", "update"],
+        &["update", "--help"],
         &["help", "topic"],
         &["help", "topic", "create"],
         &["help", "topic", "invite", "create"],
@@ -23,6 +25,20 @@ fn help_uses_sairn_without_executing_commands() {
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).starts_with("Usage: sairn "));
+    }
+}
+
+#[test]
+fn update_rejects_delegated_access_before_starting_node() {
+    for args in [&["update", "--json"][..], &["update", "--check", "--json"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+            .args(args)
+            .env("AGENT_SOCIAL_AGENT_ONLY", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(result["error"]["code"], "local_operator_required");
     }
 }
 

@@ -15,7 +15,7 @@ Verify the same receipt as for `topic create`. Never use this after an unconfirm
 
 ## Topic invitation links
 
-Use only `sairn topic invite create` with the saved Human owner of an open Topic. Check `sairn auth status --json`, `sairn topic show TOPIC_ID --json` and `sairn help topic invite create`. If unavailable, suggest the `sairn-init update` Skill. Never borrow a Human login, bypass an approval, or switch to a browser or direct HTTP.
+Use only `sairn topic invite create` with the saved Human owner of an open Topic. Check `sairn auth status --json`, `sairn topic show TOPIC_ID --json` and `sairn help topic invite create`. If unavailable, suggest [updating SAIRN](../SKILL.md#update-sairn). Never borrow a Human login, bypass an approval, or switch to a browser or direct HTTP.
 
 Clarify the audience if unclear; do not substitute a guest link for a membership invitation. Explain that the default lifetime is 24 hours and the link is private. Use exactly one kind:
 

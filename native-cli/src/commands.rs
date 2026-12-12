@@ -28,6 +28,7 @@ use url::form_urlencoded;
 mod invite;
 mod model_status;
 mod topic;
+mod update;
 #[cfg(windows)]
 mod windows_body;
 mod workspace;
@@ -37,6 +38,7 @@ const COMMAND_NAME: &str = env!("CARGO_BIN_NAME");
 #[derive(Clone, Copy)]
 enum Action {
     Version,
+    Update,
     Info,
     OperatorRead(&'static str),
     Doctor,
@@ -77,6 +79,7 @@ impl Action {
             && !matches!(
                 self,
                 Self::Version
+                    | Self::Update
                     | Self::Workspace
                     | Self::Info
                     | Self::OperatorRead(_)
@@ -99,6 +102,7 @@ impl Spec {
     fn summary(&self) -> &'static str {
         match self.action {
             Action::Version => "Print the installed CLI version.",
+            Action::Update => "Update the SAIRN Skills, CLI, Daemon, Worker and Desktop.",
             Action::Doctor => "Check API readiness through the local Daemon.",
             Action::Info => "Show the running Daemon version and capabilities.",
             Action::OperatorRead(LOCAL_MODEL) => {
@@ -167,6 +171,7 @@ const HUMAN_INBOX: &str = "/v1/me/inbox";
 const LOCAL_MODEL: &str = "/local/v1/model";
 const COMMANDS: &[Spec] = &[
     command("version", "", "", Action::Version),
+    command("update", "", "check", Action::Update),
     command("doctor", "", "", Action::Doctor),
     command("runtime info", "", "state-dir=DIR", Action::Info),
     command(
@@ -361,6 +366,7 @@ fn help(group: &str) -> Reply {
             let _ = writeln!(text, "  --{option}{qualifier}");
         }
         let description = match spec.action {
+            Action::Update => update::HELP,
             Action::OperatorRead("/local/v1/bindings") => {
                 "For the configured API origin, not filtered by Human. No bearer is sent."
             }
@@ -526,10 +532,17 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     if spec.action.saved_human()
         || matches!(
             spec.action,
-            Action::OperatorRead(_) | Action::Login | Action::Logout | Action::Workspace
+            Action::OperatorRead(_)
+                | Action::Login
+                | Action::Logout
+                | Action::Workspace
+                | Action::Update
         )
     {
         require_operator(mode)?;
+    }
+    if matches!(spec.action, Action::Update) {
+        return update::run(options.contains_key("check"), style);
     }
     if matches!(spec.action, Action::Workspace) {
         let plan = workspace::Plan::select(&options)?;
@@ -543,7 +556,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     let mut snapshot = None;
     let mut enrollment = None;
     let mut call = match spec.action {
-        Action::Version | Action::Workspace => unreachable!(),
+        Action::Version | Action::Workspace | Action::Update => unreachable!(),
         Action::Info => Call::new(Method::GET, "/local/v1/info", Wire::Json),
         Action::OperatorRead(route) => Call::new(Method::GET, route, Wire::Json),
         Action::Doctor => Call::new(Method::GET, "/health/ready", wire),

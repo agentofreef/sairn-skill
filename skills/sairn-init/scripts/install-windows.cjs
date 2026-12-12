@@ -7,7 +7,7 @@ const { dirname, join } = require('node:path').win32;
 const { setTimeout: delay } = require('node:timers/promises');
 const { host, samePath } = require('./windows-host.cjs');
 const { readJcodeManifest, upstreamJcodeVersion } = require('./windows-release.cjs');
-const { processIdentity, registry, verifyRegistry } = require('./windows-update.cjs');
+const { moveFile, processIdentity, registry, retireCli, updateCaller, verifyRegistry } = require('./windows-update.cjs');
 
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const legacyJcodePattern = /^jcode v1\.4\.0-sairn\.1(?: [ -~]+)?$/;
@@ -30,8 +30,7 @@ function registryPath(ctx) {
   `));
 }
 
-// The sairn and jcode a new terminal finds: Machine PATH first, then the user PATH. This is only
-// reported; Agents run the jcode `sairn agent create` finds, which is the SAIRN bin's when it comes first.
+// The sairn and jcode a new terminal finds: Machine PATH first, then the user PATH.
 function pathCommands(ctx, { machine, expanded } = registryPath(ctx)) {
   const { sairn = null, jcode = null } = JSON.parse(ctx.ps(String.raw`
     $commands=@{}
@@ -109,13 +108,14 @@ function verifyVersions(ctx, candidate, { jcode = true } = {}) {
   }
 }
 
-function processes(ctx) {
-  return JSON.parse(ctx.ps(String.raw`
-    $items=@(Get-Process -Name 'agent-social-runtime','agent-social-worker','sairn-desktop' -ErrorAction SilentlyContinue | ForEach-Object {
+function processes(ctx, includeCli = false) {
+  const items = JSON.parse(ctx.ps(String.raw`
+    $items=@(Get-Process -Name 'agent-social-runtime','agent-social-worker','sairn-desktop'${includeCli ? ",'sairn'" : ''} -ErrorAction SilentlyContinue | ForEach-Object {
         @{name=$_.ProcessName; pid=$_.Id; session=$_.SessionId; path=$_.Path; window=$_.MainWindowHandle -ne [IntPtr]::Zero}
     })
     ConvertTo-Json -InputObject $items -Compress
   `));
+  return items.filter(item => item.name !== 'sairn' || (includeCli && samePath(item.path, join(ctx.binDir, 'sairn.exe'))));
 }
 
 function readDaemon(ctx, version) {
@@ -213,7 +213,7 @@ function releaseReceipt(ctx, candidate) {
   const { version, releaseTag, jcodeTag, jcodeVersion, desktopPins, runtimeDigests } = candidate;
   const sha256 = { ...runtimeDigests, [desktopName]: desktopPins.AppSha256, 'licenses\\OFL-KaTeX.txt': desktopPins.NoticeSha256,
     'uninstall.exe': desktopPins.UninstallerSha256 };
-  return { schema: 1, arch: ctx.arch, version, releaseTag, jcodeTag, jcodeVersion, desktopPins, sha256 };
+  return { schema: 1, arch: ctx.arch, version, releaseTag, jcodeTag, jcodeVersion, desktopPins, sha256, initSkillDir: dirname(__dirname) };
 }
 
 function fileDigests(ctx, files) {
@@ -280,8 +280,10 @@ function runningDaemon(ctx, version) {
   return { ...daemon, born: owned.born };
 }
 
-function assertIdle(ctx) {
-  if (processes(ctx).length) throw new Error('Quit SAIRN Desktop from the tray and stop any other Runtime or Worker before retrying.');
+function assertIdle(ctx, caller) {
+  const active = processes(ctx, true);
+  if (active.some(item => item.name === 'sairn' && item.pid !== caller?.pid)) throw new Error('Close other SAIRN CLI processes before updating.');
+  if (active.some(item => item.name !== 'sairn')) throw new Error('Quit SAIRN Desktop from the tray and stop any other Runtime or Worker before retrying.');
 }
 
 function startCandidate(ctx, file, runtime, remember) {
@@ -324,10 +326,18 @@ async function activateDesktop(ctx, remember) {
   return desktop;
 }
 
+function checkUpdatePath(ctx, commands) {
+  if (process.env.SAIRN_CLI_UPDATE === '1' && !samePath(commands.sairn, join(ctx.binDir, 'sairn.exe'))) {
+    throw new Error('A new terminal cannot find the installed CLI or finds a different sairn on PATH. Check where.exe sairn.');
+  }
+}
+
 function updateResult(ctx, previous, current, { daemon, desktop = null, selected, updateCheck, freshness }) {
-  const noOp = !['updated', 'repaired', 'installed-from-release'].includes(updateCheck);
+  const noOp = !['updated', 'repaired'].includes(updateCheck);
+  const commands = completePath(ctx);
+  checkUpdatePath(ctx, commands);
   return {
-    Status: 'verified', NoOp: noOp, Origin: 'pinned-release', Platform: ctx.arch,
+    Status: 'verified', NoOp: noOp, Origin: 'pinned-release', Platform: ctx.arch, PathCommands: commands,
     PreviousVersion: previous?.version ?? null, PreviousJcode: previous?.jcodeVersion ?? null, PreviousReleaseTag: previous?.releaseTag || null,
     PreviousJcodeSha256: previous?.sha256['jcode.exe'] ?? null,
     Version: current.version, Jcode: current.jcodeVersion, JcodeSha256: current.sha256['jcode.exe'],
@@ -338,20 +348,22 @@ function updateResult(ctx, previous, current, { daemon, desktop = null, selected
 }
 
 function updatePreflight(ctx, previous) {
-  if (processes(ctx).some(item => item.name === 'sairn-desktop')) {
+  const active = processes(ctx, true);
+  if (active.some(item => item.name === 'sairn-desktop')) {
     throw new Error('Quit SAIRN Desktop from the tray before updating. No Desktop process was stopped.');
   }
+  const caller = updateCaller(ctx, active.filter(item => item.name === 'sairn'));
   const daemon = runningDaemon(ctx, previous.version);
   const snapshot = registry(ctx);
   verifyRegistry(ctx, snapshot, previous.version);
   if (daemon && processIdentity(ctx, ctx.runtimeExe, daemon.pid, { born: daemon.born, probeConsole: true, runtime: true })?.outcome !== 'verified') {
     throw new Error('A dedicated console for the verified Daemon is required for update. No signal was sent.');
   }
-  return { daemon, snapshot };
+  return { daemon, snapshot, caller };
 }
 
 // `daemon` and `snapshot` come from updatePreflight; rollback restores them.
-async function replaceSuite(ctx, release, previous, candidate, { daemon, snapshot }) {
+async function replaceSuite(ctx, release, previous, candidate, { daemon, snapshot, caller }) {
   const next = dirname(candidate.bin);
   const parkedRegistry = JSON.stringify({ ...JSON.parse(snapshot), uninstall: null });
 
@@ -361,7 +373,7 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
   const oldRuntime = join(backup, 'runtime');
   const oldDesktop = join(backup, 'desktop');
   let shutdown = 'unchanged', runtimeAway = false, desktopAway = false, runtimeNew = false, nsisExited = false;
-  let startedDaemon, startedDesktop;
+  let startedDaemon, startedDesktop, parkedCli;
   markRecovery(ctx, backup);
   try {
     if (daemon) {
@@ -374,8 +386,14 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
       if (result?.outcome !== 'clean') throw new Error('The original Daemon did not confirm a clean Ctrl+C shutdown.');
       shutdown = 'clean';
     }
-    assertIdle(ctx);
+    assertIdle(ctx, caller);
     if (readDaemon(ctx, previous.version)) throw new Error('Private IPC is still active after shutdown.');
+    if (caller) {
+      if (!processIdentity(ctx, caller.file, caller.pid, { born: caller.born })) throw new Error('The waiting SAIRN CLI exited.');
+      const target = join(backup, 'sairn.exe');
+      moveFile(ctx, caller.file, target);
+      parkedCli = target;
+    }
     moveDirectory(ctx, ctx.runtimeDir, oldRuntime);
     runtimeAway = true;
     moveDirectory(ctx, ctx.desktopDir, oldDesktop);
@@ -390,13 +408,14 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
     fs.writeFileSync(join(ctx.runtimeDir, releaseReceiptName), JSON.stringify(receipt), { flag: 'wx' });
     const running = await activateDaemon(ctx, receipt.version, launch => { startedDaemon = launch; });
     const desktop = await activateDesktop(ctx, launch => { startedDesktop = launch; });
+    ctx.retiredCli = parkedCli;
     ctx.recoveryDirectory = null;
     return { current: receipt, daemon: running, desktop };
   } catch (error) {
     try {
       if (error.installerUnconfirmed || error.processError) throw new Error('A Windows process or mutation did not confirm its outcome.');
       if (shutdown === 'unconfirmed') throw new Error('Cannot confirm the outcome of the original Daemon shutdown.');
-      if (shutdown === 'unchanged' && !runtimeAway && !desktopAway && !runtimeNew) {
+      if (shutdown === 'unchanged' && !parkedCli && !runtimeAway && !desktopAway && !runtimeNew) {
         const original = runningDaemon(ctx, previous.version);
         if (original?.instance !== daemon?.instance || original?.born !== daemon?.born ||
             JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
@@ -408,7 +427,7 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
           const result = processIdentity(ctx, file, launch.pid, { born: launch.born, stop: true, runtime });
           if (runtime && result && result.outcome !== 'clean') throw new Error('The candidate Daemon did not confirm a clean Ctrl+C shutdown.');
         }
-        assertIdle(ctx);
+        assertIdle(ctx, caller);
         if (runtimeNew && readDaemon(ctx, candidate.version)) throw new Error('A candidate still answers on private IPC.');
         nsisExited ||= Boolean(error.installerExited);
         const actual = registry(ctx);
@@ -424,6 +443,7 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
         if (runtimeNew) moveDirectory(ctx, ctx.runtimeDir, join(backup, 'candidate-runtime'));
         if (desktopAway) moveDirectory(ctx, oldDesktop, ctx.desktopDir);
         if (runtimeAway) moveDirectory(ctx, oldRuntime, ctx.runtimeDir);
+        if (parkedCli) moveFile(ctx, parkedCli, caller.file);
         if (JSON.stringify(installedSuite(ctx, release)) !== JSON.stringify(previous) || registry(ctx) !== snapshot) {
           throw new Error('The restored files or registry did not match the previous suite.');
         }
@@ -442,6 +462,9 @@ async function replaceSuite(ctx, release, previous, candidate, { daemon, snapsho
 // only a confirmed refresh may report "already-current".
 async function update(ctx, release, build, initial, { freshness = 'unconfirmed' } = {}) {
   const previous = initial.runtime ? installedSuite(ctx, release) : null;
+  const viaCli = process.env.SAIRN_CLI_UPDATE === '1';
+  if (viaCli && !previous) throw new Error('No SAIRN installation receipt was found. A CLI update cannot perform fresh setup.');
+  if (viaCli) checkUpdatePath(ctx, pathCommands(ctx));
   const selected = release.pinnedRelease(ctx);
   if (!previous) {
     // Without a SAIRN receipt there is nothing to update: this is the same setup as --install.
@@ -453,12 +476,13 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   // The current release is installed again ('repaired') only when its Jcode is missing or does not run.
   const jcode = usableJcode(ctx, release);
   if (order < 0 || (order === 0 && jcode)) {
+    if (viaCli) updateCaller(ctx, processes(ctx, true).filter(item => item.name === 'sairn'));
     verifyRegistry(ctx, registry(ctx), previous.version);
     const daemon = runningDaemon(ctx, previous.version);
     const updateCheck = order < 0 ? 'installed-newer' : freshness === 'confirmed' ? 'already-current' : 'current-unconfirmed';
     // Report the Jcode that runs now, which may have updated itself since the receipt was written.
     const current = jcode ? { ...previous, jcodeVersion: jcode.jcodeVersion, sha256: { ...previous.sha256, 'jcode.exe': jcode.sha256 } } : previous;
-    return { ...updateResult(ctx, previous, current, { daemon, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
+    return updateResult(ctx, previous, current, { daemon, selected, updateCheck, freshness });
   }
   // Jcode is a dependency: the installed one, or the jcode on PATH, is kept whatever its build.
   const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });
@@ -467,7 +491,7 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   build.ensureRuntimeTools(ctx, { update: true });
   const result = await replaceSuite(ctx, release, previous, candidate, preflight);
   const updateCheck = order === 0 ? 'repaired' : 'updated';
-  return { ...updateResult(ctx, previous, result.current, { ...result, selected, updateCheck, freshness }), PathCommands: completePath(ctx) };
+  return updateResult(ctx, previous, result.current, { ...result, selected, updateCheck, freshness });
 }
 
 async function install(ctx, release, build, initial, ready) {
@@ -562,6 +586,14 @@ function releaseLock(ctx) {
   if (!ctx.recoveryDirectory) fs.rmSync(ctx.lock.path, { force: true });
 }
 
+function cleanupStage(ctx) {
+  if (ctx.recoveryDirectory) return;
+  try {
+    if (ctx.retiredCli) retireCli(ctx);
+    fs.rmSync(ctx.stage, { recursive: true });
+  } catch { console.error(`Could not remove the setup stage at ${ctx.stage}.`); }
+}
+
 function parseArgs(args) {
   if (!args.length) return { mode: 'preview' };
   if (args.length === 1 && args[0] === '--update') return { mode: 'update' };
@@ -622,12 +654,7 @@ async function main(args) {
       return await (updating ? update(ctx, release, build, initial, { freshness })
         : install(ctx, release, build, initial, ready));
     }
-    finally {
-      if (!ctx.recoveryDirectory) {
-        try { fs.rmSync(ctx.stage, { recursive: true }); }
-        catch { console.error(`Could not remove the setup stage at ${ctx.stage}.`); }
-      }
-    }
+    finally { cleanupStage(ctx); }
   } finally { releaseLock(ctx); }
 }
 
@@ -638,4 +665,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { install, update, parseArgs, startProgram, verifyVersions, acquireLock, releaseLock };
+module.exports = { install, update, parseArgs, startProgram, verifyVersions, acquireLock, releaseLock, cleanupStage };

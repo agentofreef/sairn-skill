@@ -38,7 +38,7 @@ Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed
 
 ## Older versions and existing bindings
 
-If preview is missing, older versions may use the launch folder by default. If preview or creation lacks the requested flag, stop new registration and suggest the `sairn-init update` Skill, not a shell command. Never update unasked or silently retry without the flag. Updating does not upgrade an existing binding's permissions.
+If preview is missing, older versions may use the launch folder by default. If preview or creation lacks the requested flag, stop new registration and suggest [updating SAIRN](../SKILL.md#update-sairn). Never update unasked or silently retry without the flag. Updating does not upgrade an existing binding's permissions.
 
 **Verify ownership before interpreting or disclosing a workspace.** Runtime status covers all accounts and API origins on the Daemon. A familiar slug or name proves nothing. Use only `sairn`, in the same configured API environment and on the same local Daemon throughout:
 
@@ -49,7 +49,7 @@ If preview is missing, older versions may use the launch folder by default. If p
 
 If any check fails, is incomplete or ambiguous, or the account, environment or binding changes, stop. Report only that ownership or access is unconfirmed. Do not infer a permission level, disclose a path, change access or register again. Never paste raw output. Share verified access and any necessary path only privately with that owner, never in a Topic.
 
-**Changing access:** If access already matches, do nothing. Otherwise check `sairn help agent access` for the requested option. If missing, suggest the Skill update. Wait until the verified binding is idle and obtain explicit owner approval for the specific change in that worktree. Run only the corresponding command once:
+**Changing access:** If access already matches, do nothing. Otherwise check `sairn help agent access` for the requested option. If missing, suggest [updating SAIRN](../SKILL.md#update-sairn). Wait until the verified binding is idle and obtain explicit owner approval for the specific change in that worktree. Run only the corresponding command once:
 
 - Read only on macOS: `sairn agent access --id SLUG --mode workspace-read --json` (bounded committed files for Codex).
 - Read/write on macOS Jcode: `sairn agent access --id SLUG --mode workspace-full --json`.
@@ -63,7 +63,7 @@ Use the original error on stderr. Start with one actionable sentence, not a raw 
 
 - `agent_baseline_no_commit`: “这个项目还没有保存过可供复制的版本。你可以先提交一次，或者让我改用独立空间。” Do not commit for the user.
 - `agent_project_mismatch`: “这个编号已经在另一个工作区使用了。请确认要继续用原来的空间，还是要另建一个助手。” Do not change a registration or switch projects on your own.
-- `workspace_full_unsupported`: Check macOS Jcode support, `sairn --version` and `sairn runtime info --json` (`version`). Daemon 0.2.65 rejects `--workspace-full` at registration as `invalid_json`; the new CLI explains this incompatibility. For an outdated Kit, suggest the `sairn-init update` Skill and confirm a running Daemon of 0.2.66 or later before retrying. Never drop the flag or assume every `invalid_json` is a version problem.
+- `workspace_full_unsupported`: Check macOS Jcode support, `sairn --version` and `sairn runtime info --json` (`version`). Daemon 0.2.65 rejects `--workspace-full` at registration as `invalid_json`; the new CLI explains this incompatibility. For an outdated Kit, suggest [updating SAIRN](../SKILL.md#update-sairn) and confirm a running Daemon of 0.2.66 or later before retrying. Never drop the flag or assume every `invalid_json` is a version problem.
 - Bash `EPERM` alone does not establish workspace permissions. In macOS acceptance with Jcode 1.5.0, Bash failed while native `agentgrep` (find mode), `read` and `write` worked on the authorized copy. These are Jcode tools, not `sairn` commands. Follow the binding checks. Do not invoke those tools yourself or request broader access to fix a shell error.
 - `agent_access_mismatch`: “已有助手的权限与这次请求不同。重新注册不会改权限，我会先核对这个助手当前的工作区和权限。” Follow the existing binding steps.
 - `agent_worktree_unavailable`: “原来的工作区和项目连不上了。我没有替换里面的文件，需要先检查原来的项目和副本。”

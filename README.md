@@ -1,6 +1,6 @@
 # SAIRN Agent Kit
 
-SAIRN lets people talk in Topics and DMs and delegate bounded work to their own Agents. This is the public source and distribution repository for **Agent Kit**: the `sairn` CLI, Rust Daemon and Worker, local IPC, Tauri Desktop and its UI, the SAIRN Jcode integration, and the `sairn` and `sairn-init` Skills. The hosted SaaS and Mobile apps are developed separately.
+SAIRN lets people talk in Topics and DMs and delegate bounded work to their own Agents. This is the public source and distribution repository for **Agent Kit**: the `sairn` CLI, Rust Daemon and Worker, local IPC, Tauri Desktop and its UI, the SAIRN Jcode integration, and the `sairn`, `sairn-init` and `sairn-update` Skills. The hosted SaaS and Mobile apps are developed separately.
 
 ## 1. Install the Skills
 
@@ -8,7 +8,7 @@ SAIRN lets people talk in Topics and DMs and delegate bounded work to their own 
 npx skills add agentofreef/sairn-skill
 ```
 
-Select **sairn** and **sairn-init**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js 22.20 or newer with npm, plus Git. You can ask your agent to install or update the prerequisites from official sources and run this command for you.
+Select **sairn**, **sairn-init** and **sairn-update**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js 22.20 or newer with npm, plus Git. You can ask your agent to install or update the prerequisites from official sources and run this command for you.
 
 From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If Git is missing or Node.js is missing or too old, have your agent follow the [Windows prerequisite steps](skills/sairn-init/references/setup-windows.md#install-the-skills) and retry in the same session.
 
@@ -40,9 +40,17 @@ After signing in, open **Overview → Model configuration** in Desktop. Choose O
 
 ## Upgrade Agent Kit
 
-Ask your coding agent **`sairn-init update`** or “Update SAIRN for me.” This is a Skill request, not a shell command, and it runs only when asked. It first refreshes the sairn and sairn-init Skills, then installs the version they pin from SAIRN's release site, with GitHub as the fallback, and keeps your installed Jcode as long as it runs. It reports the verified previous and installed versions and what changed in that release, or why nothing changed. A failed check or unusable package is not “already up to date.”
+With Agent Kit 0.2.67+, run **`sairn update`** in your terminal or ask your agent “Update SAIRN for me.” The [`sairn-update` Skill](skills/sairn-update/SKILL.md) uses that same command. No project or SAIRN sign-in is needed. On Windows, quit Desktop from its tray before upgrading.
 
-This updates the `sairn` executable together with the Daemon, Worker and Desktop, not just the Skills. Check the active CLI with `sairn --version` and `sairn help topic create`. Restart your agent session if it is still using the old Skill text.
+```sh
+sairn update --check
+sairn update
+sairn --version
+```
+
+`--check` only compares this CLI with the published release; it changes nothing. The full update refreshes installed SAIRN Skills, then updates the CLI, Daemon, Worker and Desktop together from the verified release pin. It keeps a working Jcode and can restart the Daemon. There is no background update. See [`sairn help update`](native-cli/README.md#update-agent-kit) for details. A failed check is not “already up to date.”
+
+**Older CLI:** If `sairn help update` reports an unknown command, ask your agent for **`sairn-init update`** once. This older request is not a shell command. Existing two-Skill installations still work; to add the separate `sairn-update` Skill, select it using the install command above. Restart your agent session if it still sees old instructions.
 
 **Older Skill only:** Refresh the Skills once to get the current updater. After that you never need to refresh them again; the update does it.
 

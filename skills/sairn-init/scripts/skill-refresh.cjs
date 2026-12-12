@@ -13,6 +13,7 @@ const { readPin } = require('./release-pin.cjs');
 const { curl, pick, proxyVariables } = require('./windows-release.cjs');
 
 const skillsCli = 'skills@1.10.1';
+const skillNames = ['sairn', 'sairn-init', 'sairn-update'];
 const mainPin = 'https://raw.githubusercontent.com/agentofreef/sairn-skill/main/skills/sairn-init/scripts/release-pin.json';
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const refreshed = 'SAIRN_SKILL_REFRESHED';
@@ -39,14 +40,14 @@ function skillScope(scriptDir, read = file => fs.readFileSync(file, 'utf8'), hom
 }
 
 function failed(scope, fields) {
-  return { Status: 'skill-refresh-failed', ...fields, Command: `npx.cmd skills update sairn sairn-init ${scope.flag} -y`, Directory: scope.cwd };
+  return { Status: 'skill-refresh-failed', ...fields, Command: `npx.cmd skills update ${skillNames.join(' ')} ${scope.flag} -y`, Directory: scope.cwd };
 }
 
 function refreshSkill(ctx, scope, { execPath = process.execPath, exists = fs.existsSync, env = process.env } = {}) {
   const npx = join(dirname(execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
   if (!exists(npx)) return { ok: false, detail: 'npm npx-cli.js not found' };
   try {
-    const result = ctx.run(execPath, [npx, '--yes', skillsCli, 'update', 'sairn', 'sairn-init', scope.flag, '-y'], {
+    const result = ctx.run(execPath, [npx, '--yes', skillsCli, 'update', ...skillNames, scope.flag, '-y'], {
       cwd: scope.cwd, timeout: 180_000, allowFailure: true,
       env: { ...ctx.env, ...pick([...proxyVariables, 'DO_NOT_TRACK', 'DISABLE_TELEMETRY'], env) },
     });
@@ -62,7 +63,7 @@ function refreshSkill(ctx, scope, { execPath = process.execPath, exists = fs.exi
 function refreshStage(ctx, { scriptDir = __dirname, refresh = refreshSkill } = {}) {
   const scope = skillScope(scriptDir);
   const result = refresh(ctx, scope);
-  if (result.timedOut) return { report: failed(scope, { Detail: result.detail }) };
+  if (!result.ok) return { report: failed(scope, { Detail: result.detail || 'The skills command failed.' }) };
   return { env: { [refreshed]: '1', [refreshDetail]: result.detail || 'no output' } };
 }
 

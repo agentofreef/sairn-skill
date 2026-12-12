@@ -47,6 +47,9 @@ if [[ ${os_version%%.*} -lt 14 || $(/usr/sbin/sysctl -in sysctl.proc_translated)
 fi
 if ! /usr/bin/xcode-select -p >/dev/null 2>&1 || ! /usr/bin/xcrun --find python3 >/dev/null 2>&1 \
     || ! /usr/bin/xcrun --find git >/dev/null 2>&1; then
+    if [[ $1 = --update && ${SAIRN_CLI_UPDATE:-} = 1 ]]; then
+        exec >&2
+    fi
     if [[ ( ${1:-} = --yes || ${1:-} = --update ) ]] && /usr/bin/xcode-select --install; then
         printf '%s\n' 'Apple’s Command Line Tools installer was requested. Finish its normal approval prompt and rerun.' >&2
     else
@@ -76,6 +79,7 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 
 REPO = 'agentofreef/sairn-skill'
@@ -88,6 +92,7 @@ MAIN_PIN = f'https://raw.githubusercontent.com/{REPO}/main/skills/sairn-init/scr
 # --update runs in two stages, like install-windows.cjs: stage 1 refreshes the Skills and re-runs
 # this file from disk as `--update` with these two variables. Never change that contract.
 SKILLS_CLI = 'skills@1.10.1'
+SKILL_NAMES = ('sairn', 'sairn-init', 'sairn-update')
 REFRESHED, REFRESH_DETAIL = 'SAIRN_SKILL_REFRESHED', 'SAIRN_SKILL_REFRESH_DETAIL'
 PROXY_VARIABLES = ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY')
 RUNTIME, WORKER = 'agent-social-runtime', 'agent-social-worker'
@@ -728,9 +733,10 @@ def fingerprints(paths, machine, version, team=None):
     return values
 
 
-def write_update_receipt(path, machine, version, origin, files):
+def write_update_receipt(path, machine, version, origin, files, init_skill_dir):
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
-        json.dump(dict(format=1, arch=ARCHES[machine], version=version, origin=origin, files=files), stream)
+        json.dump(dict(format=1, arch=ARCHES[machine], version=version, origin=origin, files=files,
+                       initSkillDir=str(init_skill_dir)), stream)
 
 
 def provenance(home, state, paths, installed, machine, version, publisher):
@@ -938,7 +944,8 @@ def report_update(action, identity, jcode, origin, *, stopped_after_smoke=False)
     print(f'{action} SAIRN {identity["version"]}; {jcode}; {origin_text(origin)} ({runtime}).', flush=True)
 
 
-def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin, jcode):
+def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, baseline, installed, old_origin, jcode,
+                 *, init_skill_dir):
     candidate, hashes = suite
     version, team, runtime, app = candidate
     helper = runtime / HELPER
@@ -946,7 +953,7 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
     verify_update_job(helper, state, previous, env)
     confirm_snapshot(state, baseline)
     receipt = stage / 'install-receipt.json'
-    write_update_receipt(receipt, machine, version, origin, hashes)
+    write_update_receipt(receipt, machine, version, origin, hashes, init_skill_dir)
     changes = [UpdateFile(paths[APP], app), UpdateFile(paths['sairn'], runtime / 'sairn'), UpdateFile(state / UPDATE_RECEIPT, receipt)]
     print('Installer backup paths: ' + ', '.join(str(change.backup) for change in changes), flush=True)
     app = paths[APP]
@@ -1021,12 +1028,13 @@ def apply_update(suite, origin, stage, machine, home, state, shell, env, paths, 
     report_update('Current: updated and verified', result['info'], jcode, origin, stopped_after_smoke=result['stopped'])
 
 
-def print_update_check(result, freshness):
-    print(f'UpdateCheck: {result}', flush=True)
+def update_result(check, freshness, previous, current):
+    print(f'UpdateCheck: {check}', flush=True)
     print(f'SkillRefresh: {freshness}', flush=True)
+    return dict(Status='verified', PreviousVersion=previous, Version=current, UpdateCheck=check, SkillRefresh=freshness)
 
 
-def suite_update(release, jcode_pin, freshness, stage, machine, home, state, shell, baseline):
+def suite_update(release, jcode_pin, freshness, stage, machine, home, state, shell, baseline, init_skill_dir):
     baseline = baseline or stopped_baseline(home, state)
     program, previous = baseline
     version = previous['version']
@@ -1052,15 +1060,15 @@ def suite_update(release, jcode_pin, freshness, stage, machine, home, state, she
         report_update(f'Current (no cutover): {check}', previous, jcode, old_origin)
         if order < 0:
             print(f'The installed SAIRN {version} is newer than this Skill’s pinned {selected}; no downgrade.', flush=True)
-            print_update_check('installed-newer', freshness)
+            outcome = 'installed-newer'
         elif freshness == 'confirmed':
             print(f'SAIRN {version} is already up to date; no update needed.', flush=True)
-            print_update_check('already-current', freshness)
+            outcome = 'already-current'
         else:
             print(f'SAIRN {version} matches this Skill’s pin, but whether a newer release exists could not be confirmed;'
                   ' nothing changed.', flush=True)
-            print_update_check('current-unconfirmed', freshness)
-        return
+            outcome = 'current-unconfirmed'
+        return update_result(outcome, freshness, version, version)
     report_update('Previous: verified', previous, jcode, old_origin)
     work = stage / 'release'
     work.mkdir()
@@ -1069,13 +1077,13 @@ def suite_update(release, jcode_pin, freshness, stage, machine, home, state, she
         jcode = f'{reported} at {found}'
         if order == 0:
             # Same release: only its Jcode was missing or broken.
-            print_update_check('repaired', freshness)
-            return
+            return update_result('repaired', freshness, version, version)
     suite = prepare_update(stage_release(release, work, machine, False), work, machine)
     apply_update(suite, dict(kind='release', tag=release['tag']), work, machine, home, state, shell, env,
-                 paths, baseline, installed, old_origin, jcode)
-    print_update_check('updated', freshness)
+                 paths, baseline, installed, old_origin, jcode, init_skill_dir=init_skill_dir)
+    result = update_result('updated', freshness, version, selected)
     print(f'Release notes: https://github.com/{REPO}/releases/tag/{release["tag"]}', flush=True)
+    return result
 
 
 def skill_scope(script_dir, home):
@@ -1093,9 +1101,9 @@ def refresh_failed(flag, directory, **fields):
     print('Status: skill-refresh-failed', flush=True)
     for key, value in fields.items():
         print(f'{key}: {value}', flush=True)
-    print(f'Command: npx skills update sairn sairn-init {flag} -y', flush=True)
+    print(f'Command: npx skills update {" ".join(SKILL_NAMES)} {flag} -y', flush=True)
     print(f'Directory: {directory}', flush=True)
-    sys.exit(1)
+    return dict(Status='skill-refresh-failed')
 
 
 def refresh_stage(script, home):
@@ -1103,21 +1111,20 @@ def refresh_stage(script, home):
     flag, directory = skill_scope(script.parent, home)
     npx = shutil.which('npx')
     if npx is None:
-        detail = 'npx was not found on PATH'
-    else:
-        # The skills CLI's exit code and message are not trusted (skills 1.10.1 says "up to date"
-        # after a failed global check); stage 2 checks the refreshed pin against main's instead.
-        try:
-            result = subprocess.run((npx, '--yes', SKILLS_CLI, 'update', 'sairn', 'sairn-init', flag, '-y'),
-                                    cwd=directory, env=dict(os.environ, DO_NOT_TRACK='1', DISABLE_TELEMETRY='1'),
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=180)
-            detail = (result.stderr or result.stdout or '')[-500:] or 'no output'
-        except subprocess.TimeoutExpired:
-            # Only the direct child was stopped; the skills CLI may still be rewriting the Skill.
-            refresh_failed(flag, directory, Detail='The Skill refresh did not finish within 180 seconds and may still be '
-                           'changing the Skill files. Wait a minute, then run the update again.')
-        except OSError as error:
-            detail = f'npx could not run: {error}'
+        return refresh_failed(flag, directory, Detail='npx was not found on PATH')
+    try:
+        result = subprocess.run((npx, '--yes', SKILLS_CLI, 'update', *SKILL_NAMES, flag, '-y'),
+                                cwd=directory, env=dict(os.environ, DO_NOT_TRACK='1', DISABLE_TELEMETRY='1'),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=180)
+    except subprocess.TimeoutExpired:
+        return refresh_failed(flag, directory,
+                              Detail='The Skill refresh did not finish within 180 seconds and may still be '
+                                     'changing the Skill files. Wait a minute, then run the update again.')
+    except OSError as error:
+        return refresh_failed(flag, directory, Detail=f'npx could not run: {error}')
+    if result.returncode != 0:
+        return refresh_failed(flag, directory, Detail=f'The skills command failed (exit {result.returncode}).')
+    detail = (result.stderr or result.stdout or '')[-500:] or 'no output'
     os.chdir(home)  # the refresh may have replaced the Skill directory this run started in
     os.execve('/bin/bash', ['/bin/bash', str(script), '--update'], dict(os.environ, **{REFRESHED: '1', REFRESH_DETAIL: detail}))
 
@@ -1149,21 +1156,32 @@ def main():
     args = parser.parse_args(sys.argv[2:])
     require(not args.update or sys.argv[2:] == ['--update'], '--update does not accept additional options')
     require(not args.add_to_path or (args.yes and not args.desktop_only), '--add-to-path requires a full --yes install')
+    cli_update = args.update and os.environ.get('SAIRN_CLI_UPDATE') == '1'
+    with redirect_stdout(sys.stderr if cli_update else sys.stdout):
+        result = run_installer(script, args)
+    if cli_update:
+        print(json.dumps(result), flush=True)
+    if args.update and result['Status'] == 'skill-refresh-failed':
+        sys.exit(1)
+
+
+def run_installer(script, args):
     machine = os.uname().machine
     require(machine in ARCHES, 'unsupported macOS CPU architecture')
     account = pwd.getpwuid(UID)
     home = Path(account.pw_dir)
     require(Path(os.environ.get('HOME', '')) == home and home.resolve() == home, 'use the logged-in GUI user’s physical home directory')
     if args.update and os.environ.get(REFRESHED) != '1':
-        refresh_stage(script, home)
+        return refresh_stage(script, home)
+    init_skill_dir = script.parent.parent
     release = read_release_pin(script.with_name('release-pin.json'), machine)
     jcode = read_jcode_pin(script.with_name('jcode-release.json'), machine)
     freshness = None
     if args.update:
         freshness, remote = probe_freshness(release['version'])
         if freshness == 'stale':
-            refresh_failed(*skill_scope(script.parent, home), LocalPinVersion=release['version'], RemoteVersion=remote,
-                           Detail=os.environ.get(REFRESH_DETAIL, ''))
+            return refresh_failed(*skill_scope(script.parent, home), LocalPinVersion=release['version'],
+                                  RemoteVersion=remote, Detail=os.environ.get(REFRESH_DETAIL, ''))
     home_path(home, home)
     run('/bin/launchctl', 'print', f'gui/{UID}')
     state = home / 'Library/Application Support/agent-social/runtime'
@@ -1182,8 +1200,8 @@ def main():
     before = daemon_snapshot(state)
     if args.update:
         with tempfile.TemporaryDirectory(prefix='sairn-init-update-', dir='/private/tmp') as directory:
-            suite_update(release, jcode, freshness, Path(directory), machine, home, state, account.pw_shell, before)
-        return
+            return suite_update(release, jcode, freshness, Path(directory), machine, home, state, account.pw_shell,
+                                before, init_skill_dir)
     if not args.desktop_only and before is None:
         require(not args.verify and not state_exists, 'Runtime state already exists or no Daemon is running; no replacement')
     app = home / 'Applications' / APP
@@ -1206,7 +1224,7 @@ def main():
             if not home_path(home, receipt, stat.S_ISREG, optional=True):
                 draft = stage / UPDATE_RECEIPT
                 files = {APP: identity, **{name: digest(runtime / name) for name in BINARIES}}
-                write_update_receipt(draft, machine, version, dict(kind='release', tag=release['tag']), files)
+                write_update_receipt(draft, machine, version, dict(kind='release', tag=release['tag']), files, init_skill_dir)
                 copy_new(draft, receipt)
 
 

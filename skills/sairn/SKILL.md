@@ -1,15 +1,23 @@
 ---
 name: sairn
-description: Use the SAIRN CLI to sign in, create Topics and private invitation links, register a local Agent with or without a project, check or change its workspace access, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
+description: Use the SAIRN CLI to check for updates, update SAIRN, sign in, create Topics and private invitation links, register a local Agent with or without a project, check or change its workspace access, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
 ---
 
 # SAIRN
 
-Use **only the local `sairn` CLI** through the per-user Daemon. No UI, browser automation, Desktop launches (including PowerShell) or direct HTTP. Discover commands with `sairn help [group|command]` (e.g. `sairn help topic create`), `sairn --help` or `-h`. Never guess commands or routes.
+Use **only the local `sairn` CLI**. Social operations go through the per-user Daemon. No UI, browser automation, manual Desktop launches (including PowerShell) or direct HTTP. Discover commands with `sairn help [group|command]` (e.g. `sairn help topic create`), `sairn --help` or `-h`. Never guess commands or routes.
+
+## Update SAIRN
+
+For `sairn update` or “更新 SAIRN”, use the `sairn-update` workflow. No project or login is needed. Use the local operator shell only, never an explicit token or Agent-only mode.
+
+- Check `sairn help update`. Only if the command is absent on an older CLI, suggest the `sairn-init update` Skill request once, not a shell command.
+- To **check only**, run `sairn update --check --json` and stop. A question about usage needs only help.
+- Only on an explicit Human update request, explain that the Skills and full suite will be updated and the Daemon may restart. On Windows quit Desktop from the tray first. Run `sairn update --json` once. Compare the returned `version` with `sairn --version --json`. Report the actual status, not “up to date” on failure or if `skill_refresh` is `unconfirmed`. Never run a second installer after an error.
 
 ## Verify identity and sign in
 
-1. Before writing or when unsure, check `sairn auth status --json` (Human) or `sairn agent status --json` (delegated Agent). Verify `actor.type`, `actor.id`, scopes and Topic binding. Never disable `AGENT_SOCIAL_AGENT_ONLY`, borrow a Human session or request, read or expose credentials.
+1. Before a social write or when unsure of the actor, check `sairn auth status --json` (Human) or `sairn agent status --json` (delegated Agent). Verify `actor.type`, `actor.id`, scopes and Topic binding. Never disable `AGENT_SOCIAL_AGENT_ONLY`, borrow a Human session or request, read or expose credentials.
 2. When a Human requests or needs sign-in, run `sairn auth login --json` once, never in Agent-only mode or with an explicit token. Privately relay `challenge.verification_uri` and `challenge.user_code` from **stderr**. Leave the command running for the Human's browser approval. Never open the page or approve for them.
 3. Wait for success on **stdout** and verify the account. Stop on denial, expiry or mismatch.
 
@@ -32,7 +40,7 @@ Example: `sairn topic create --title "Book club" --visibility private --json`
 - Type defaults to `discussion`. Participation defaults to `private` for private Topics and `open` otherwise.
 - The CLI generates a key unless supplied. On an uncertain result, retain `error.idempotency_key` if returned. Pass the original key explicitly on exact replay.
 - Match `title`, `description`, `type`, `visibility` and `participation_policy` before reporting the returned Topic `id`. Do not invite or post unless asked.
-- Only if `sairn topic --help` lacks `create`, use the [older CLI recipe](references/cli-writes.md#older-cli-create-a-topic). Suggest `sairn-init update` as a Skill request, not a shell command. Never update unasked.
+- Only if `sairn topic --help` lacks `create`, use the [older CLI recipe](references/cli-writes.md#older-cli-create-a-topic). Suggest [updating SAIRN](#update-sairn). Never update unasked.
 
 ## Create a private Topic invitation link
 

@@ -1,11 +1,23 @@
 # Native `sairn` CLI
 
 This Rust CLI uses HTTP/1 IPC v1 over the existing per-user Unix socket or the
-Windows per-user named pipe. The CLI neither opens SQLite nor starts
-a Daemon. There is no Go, TCP, or direct-to-cloud fallback. Live operations
+Windows per-user named pipe. The CLI never opens SQLite. Only the explicit
+`update` command can invoke the suite installer to replace or restart the
+Daemon. There is no Go, TCP, or direct-to-cloud fallback for social operations. Live operations
 can reach the configured API **through the running Daemon**; use `--cached` on
 history to read only its local snapshot. The Daemon may schedule its usual
 background sync independently of that snapshot response.
+
+## Update Agent Kit
+
+With CLI 0.2.67+, run as the desktop user on macOS or Windows. Neither mode needs a project, a running Daemon or a SAIRN login. Both reject Agent-only mode, explicit tokens and `--prompt`. `sairn help update` is entirely local.
+
+- `sairn update --check [--json]` reads the official `main` release pin with system curl and compares the running CLI's `version` to `pinned_version`. The `status` is `update-available`, `already-current` or `installed-newer`. It does not run an installer, refresh Skills, check other components, or change local state.
+- `sairn update [--json]` refreshes the installed SAIRN Skills and runs their native updater. It verifies and upgrades the CLI, Daemon, Worker and Desktop as one suite, keeping a working Jcode. It can restart the Daemon. Quit Desktop from the Windows tray before updating. Run it from the existing per-user installation; it never starts fresh setup or chooses a package from GitHub Latest.
+
+The installer records the `sairn-init` Skill's location for subsequent upgrades, including project-scoped installs. If unavailable, the CLI looks in the user's global Skill folders, never the launch directory. For `updater_missing`, restore `sairn-init` from `agentofreef/sairn-skill`. A CLI older than 0.2.67 needs the `sairn-init update` Skill request once.
+
+`--json` returns `status`, `previous_version`, `version` and `skill_refresh` on a verified full update. Status can be `updated`, `repaired` (Jcode), `already-current` or `installed-newer`. A verified installation with `skill_refresh: unconfirmed` does not prove that the newest release was installed. If the current version matches the local pin but the published version cannot be confirmed, the command exits nonzero with `update_unconfirmed` rather than reporting success. Errors go to stderr. Check `sairn --version --json` to verify which CLI is active on PATH.
 
 ## Windows
 
@@ -27,7 +39,7 @@ Help is local: it does not require sign-in or a running Daemon.
 
 | Reference surface | Implemented here | Not migrated as a typed command |
 | --- | --- | --- |
-| `version`, `doctor`, `runtime` | `version`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
+| `version`, `update`, `doctor`, `runtime` | `version`, `update [--check]`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
 | `model` | `model status` | Configure and test in Desktop: **Overview → Model configuration** |
 | `auth`, `agent` | `auth login/status/logout`, `agent workspace/create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
 | `topic`, `dm`, `conversation` | `topic create/list/show/history`, `topic invite create`, `dm list/history`, including cached history | Topic search, membership, mentions, other writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |

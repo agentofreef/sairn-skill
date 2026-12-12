@@ -1,5 +1,6 @@
 'use strict';
 
+const childProcess = require('node:child_process');
 const { join } = require('node:path').win32;
 const { samePath } = require('./windows-host.cjs');
 
@@ -83,6 +84,42 @@ function processIdentity(ctx, file, pid, { born, stop = false, runtime = false, 
   return result;
 }
 
+function updateCaller(ctx, clients) {
+  if (!clients.length) {
+    if (process.env.SAIRN_CLI_UPDATE === '1') throw new Error('This is not the installed SAIRN CLI. Check where.exe sairn.');
+    return null;
+  }
+  if (clients.length !== 1 || process.env.SAIRN_CLI_UPDATE !== '1') {
+    throw new Error('Close other SAIRN CLI processes before updating.');
+  }
+  const launcher = processIdentity(ctx, process.execPath, process.ppid);
+  const file = join(ctx.binDir, 'sairn.exe');
+  const caller = launcher?.parent === clients[0].pid && processIdentity(ctx, file, launcher.parent);
+  if (!caller || BigInt(caller.born) > BigInt(launcher.born)) throw new Error('Could not confirm the waiting SAIRN CLI.');
+  return { ...caller, file };
+}
+
+function moveFile(ctx, from, to) {
+  ctx.ps('[IO.File]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to });
+}
+
+function retireCli(ctx) {
+  const file = `${ctx.stage}.old-cli`;
+  moveFile(ctx, ctx.retiredCli, file);
+  const cleanup = childProcess.spawn(process.execPath, ['-e', String.raw`
+    const fs = require('node:fs');
+    let attempts = 120;
+    function remove() {
+      fs.unlink(process.argv[1], error => {
+        if (error && ['EBUSY', 'EPERM', 'EACCES'].includes(error.code) && --attempts) setTimeout(remove, 500);
+      });
+    }
+    remove();
+  `, file], { cwd: ctx.windows.systemDir, env: ctx.env, detached: true, windowsHide: true, stdio: 'ignore' });
+  cleanup.once('error', () => console.error(`Could not schedule removal of the retired CLI at ${file}.`));
+  cleanup.unref();
+}
+
 const readRegistry = String.raw`
 $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
 $paths = [ordered]@{
@@ -161,4 +198,4 @@ function verifyRegistry(ctx, snapshot, version, { partial = false } = {}) {
   if (!partial && !product.values.some(entry => entry.name === '')) throw new Error('The SAIRN Desktop product registry is incomplete.');
 }
 
-module.exports = { processIdentity, registry, verifyRegistry };
+module.exports = { moveFile, processIdentity, registry, retireCli, updateCaller, verifyRegistry };

@@ -42,13 +42,23 @@ test('runs the pinned skills CLI without prompting, with the shell proxy and tel
   assert.equal(result.ok, true);
   assert.equal(calls[0].file, node);
   assert.deepEqual(calls[0].args, ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js', '--yes',
-    'skills@1.10.1', 'update', 'sairn', 'sairn-init', '--global', '-y']);
+    'skills@1.10.1', 'update', 'sairn', 'sairn-init', 'sairn-update', '--global', '-y']);
   assert.equal(calls[0].options.cwd, 'C:\\Users\\me');
   assert.equal(calls[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890');
   assert.equal(calls[0].options.env.DO_NOT_TRACK, '1');
   assert.equal(calls[0].options.env.SECRET, undefined);
   assert.deepEqual(refreshSkill(ctx, { flag: '--global', cwd: 'C:\\' }, { execPath: node, exists: () => false, env: {} }),
     { ok: false, detail: 'npm npx-cli.js not found' });
+});
+
+test('missing npx or a nonzero refresh never hands off to the pin check', () => {
+  const ctx = { env: {}, run: () => ({ status: 1, stdout: 'Up to date' }) };
+  for (const available of [false, true]) {
+    const stage = refreshStage(ctx, { scriptDir: globalScripts,
+      refresh: (context, scope) => refreshSkill(context, scope, { execPath: node, exists: () => available }) });
+    assert.equal(stage.env, undefined);
+    assert.equal(stage.report.Status, 'skill-refresh-failed');
+  }
 });
 
 test('a refresh that times out stops the update and is not re-run', () => {
@@ -59,7 +69,7 @@ test('a refresh that times out stops the update and is not re-run', () => {
   assert.equal(stage.env, undefined);
   assert.equal(stage.report.Status, 'skill-refresh-failed');
   assert.match(stage.report.Detail, /did not finish/);
-  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init --global -y$/);
+  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update --global -y$/);
   assert.equal(typeof stage.report.Directory, 'string');
 });
 
@@ -96,7 +106,7 @@ test('stage 2 reads the refreshed pin itself and reports a refresh that did not 
   assert.equal(check.report.Status, 'skill-refresh-failed');
   assert.deepEqual([check.report.LocalPinVersion, check.report.RemoteVersion, check.report.Detail],
     ['0.2.52', '0.2.53', 'All global skills are up to date']);
-  assert.match(check.report.Command, /^npx\.cmd skills update sairn sairn-init --global -y$/);
+  assert.match(check.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update --global -y$/);
   assert.equal(typeof check.report.Directory, 'string');
 });
 
