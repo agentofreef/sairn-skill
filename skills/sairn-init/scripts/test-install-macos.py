@@ -1023,6 +1023,54 @@ class InstallerTest(unittest.TestCase):
                 installer.daemon_snapshot(self.state)
             socket.assert_not_called()
 
+    def test_empty_netstat_requires_exact_machine_lock_for_ipc_peer(self):
+        program = self.state / installer.RUNTIME
+        info = dict(pid=123, version=VERSION, protocol=1, instance='test')
+        valid = 'p123\nf7\nn127.0.0.1:28041\n'
+
+        def identify(pid, path, size):
+            path.value = os.fsencode(program)
+            return len(path.value)
+
+        with patch.object(installer, 'entry'), patch.object(installer.ctypes, 'CDLL') as library, \
+                patch.object(installer.ctypes, 'c_uint', return_value=installer.ctypes.c_uint(installer.UID)), \
+                patch.object(installer.socket, 'socket') as socket, patch.object(installer.http.client, 'HTTPConnection') as http:
+            library.return_value.proc_pidpath.side_effect = identify
+            library.return_value.getpeereid.return_value = 0
+            client = socket.return_value.__enter__.return_value
+            client.getsockopt.return_value = info['pid'].to_bytes(4, sys.byteorder)
+            response = http.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.headers.get_all.return_value = ['1']
+            response.read.return_value = json.dumps(info).encode()
+            for status, stdout, stderr in ((0, valid, ''), (1, '', ''), (0, '', ''), (1, valid, ''), (0, valid, 'warning'),
+                                           (0, valid.replace('123', '456'), ''), (0, valid.replace('f7', 'fx'), ''),
+                                           (0, valid.replace('127.0.0.1', '*'), ''), (0, valid.replace('28041', '28042'), ''),
+                                           (0, valid + 'f8\nn127.0.0.1:28041\n', ''), (0, valid * 2, '')):
+                result = subprocess.CompletedProcess([], status, stdout, stderr)
+                with self.subTest(result=result), patch.object(installer, 'output', side_effect=['', f'123 {program}']), \
+                        patch.object(installer, 'run', return_value=result) as run:
+                    if (status, stdout, stderr) == (0, valid, ''):
+                        self.assertEqual(installer.daemon_snapshot(self.state), (program, info))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'machine lock'):
+                            installer.daemon_snapshot(self.state)
+                    run.assert_called_once_with('/usr/sbin/lsof', '-nP', '-a', '-i4UDP:28041', '-Fpfn', check=False)
+            client.bind.assert_not_called()
+
+    def test_empty_netstat_idle_requires_no_lock_holder_without_binding(self):
+        with patch.object(installer.socket, 'socket') as socket:
+            for status, stdout, stderr in ((1, '', ''), (0, 'p456\nf7\nn127.0.0.1:28041\n', ''), (1, '', 'warning'), (0, '', '')):
+                result = subprocess.CompletedProcess([], status, stdout, stderr)
+                with self.subTest(result=result), patch.object(installer, 'output', side_effect=['', '456 /bin/other']), \
+                        patch.object(installer, 'run', return_value=result):
+                    if (status, stdout, stderr) == (1, '', ''):
+                        self.assertIsNone(installer.daemon_snapshot(self.state))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'machine lock'):
+                            installer.daemon_snapshot(self.state)
+            socket.assert_not_called()
+
     def test_preexisting_stopped_runtime_does_not_activate(self):
         self.state.mkdir(mode=0o700)
         with patch.object(installer, 'output') as command, patch.object(installer, 'ensure_cli') as cli:

@@ -422,6 +422,14 @@ def verify_runtime(runtime, machine, version, team, env, fresh_runtime):
         require(re.search(r'^\s+--fresh-only(?:\s|$)', help_text, re.MULTILINE), 'Runtime helper lacks --fresh-only; cannot safely activate')
 
 
+def machine_lock_fields():
+    result = run('/usr/sbin/lsof', '-nP', '-a', f'-i4UDP:{LOCK[1]}', '-Fpfn', check=False)
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return []
+    require(result.returncode == 0 and not result.stderr and result.stdout, 'cannot verify the Daemon machine lock')
+    return result.stdout.splitlines()
+
+
 def daemon_snapshot(state):
     sockets = output('/usr/sbin/netstat', '-an', '-p', 'udp')
     if sockets:
@@ -434,6 +442,8 @@ def daemon_snapshot(state):
         if name == RUNTIME or name.startswith(f'{RUNTIME}-'):
             processes.add(int(pid))
     endpoint = state / 'daemon.sock'
+    if not sockets and not processes:
+        held = bool(machine_lock_fields())
     if not held and not processes:
         if entry(endpoint, stat.S_ISSOCK, optional=True, private=True):
             with socket.socket(socket.AF_UNIX) as client:
@@ -444,7 +454,7 @@ def daemon_snapshot(state):
                     return None
             raise ValueError('a live IPC socket exists without a verified Daemon')
         return None
-    require(held and len(processes) == 1, 'Daemon process or machine lock is not attributable; no takeover')
+    require((held or not sockets) and len(processes) == 1, 'Daemon process or machine lock is not attributable; no takeover')
     pid, = processes
     entry(state, stat.S_ISDIR, private=True)
     entry(endpoint, stat.S_ISSOCK, private=True)
@@ -472,7 +482,7 @@ def daemon_snapshot(state):
     require(info.get('pid') == pid and type(info.get('protocol')) is int and info['protocol'] == 1
             and matches(VERSION, info.get('version')) and matches('[A-Za-z0-9-]{1,128}', info.get('instance')),
             'invalid Daemon baseline identity')
-    lock = output('/usr/sbin/lsof', '-nP', '-a', f'-i4UDP:{LOCK[1]}', '-Fpn').splitlines()
+    lock = machine_lock_fields()
     require(len(lock) == 3 and lock[0] == f'p{pid}' and matches(r'f[0-9]+', lock[1]) and lock[2] == f'n{LOCK[0]}:{LOCK[1]}',
             'the machine lock does not belong to the IPC peer')
     return program, {key: info[key] for key in ('protocol', 'pid', 'instance', 'version')}
