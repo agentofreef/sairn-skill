@@ -30,7 +30,7 @@ Example: `sairn topic create --title "Book club" --visibility private --json`
 
 - Type defaults to `discussion`. Participation defaults to `private` for private Topics and `open` otherwise.
 - The CLI generates a key unless supplied. On an uncertain result, retain `error.idempotency_key` if returned. Pass the original key explicitly on exact replay.
-- Match `title`, `visibility` and `participation_policy` before reporting the returned Topic `id`. Do not invite or post unless asked.
+- Match `title`, `description`, `type`, `visibility` and `participation_policy` before reporting the returned Topic `id`. Do not invite or post unless asked.
 - Only if `sairn topic --help` lacks `create`, use the [older CLI recipe](references/cli-writes.md#older-cli-create-a-topic). Suggest `sairn-init update` as a Skill request, not a shell command. Never update unasked.
 
 ## Conversations and requests

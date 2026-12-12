@@ -533,6 +533,9 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             ] {
                 assert!(help.contains(option), "{help}");
             }
+            assert!(help.contains("sairn agent status --json"), "{help}");
+            assert!(help.contains("same actor"), "{help}");
+            assert!(!help.contains("same account"), "{help}");
             assert!(!help.contains("--prompt"));
             let output = fixture
                 .command(path)
@@ -2368,11 +2371,17 @@ fn topic_create_never_retries_or_switches_to_the_saved_human() {
         "malformed_json",
         "missing_id",
         "wrong_policy",
+        "wrong_type",
+        "missing_type",
+        "wrong_description",
+        "missing_description",
         "wrong_actor",
         "forbidden",
         "lost",
     ] {
-        let (child, mut peer) = fixture.connect(fixture.agent(CREATE_TOPIC).arg("--json"));
+        let mut command = fixture.agent(CREATE_TOPIC);
+        command.args(["--type=social", "--description=Spring flowers", "--json"]);
+        let (child, mut peer) = fixture.connect(&mut command);
         let (key, body) = peer.topic_create_request("agent", AGENT);
         let mut receipt = topic_receipt(body);
         match outcome {
@@ -2386,12 +2395,21 @@ fn topic_create_never_retries_or_switches_to_the_saved_human() {
                 ],
                 b"{",
             ),
-            "missing_id" => {
-                receipt.as_object_mut().unwrap().remove("id");
+            "missing_id" | "missing_type" | "missing_description" => {
+                let field = outcome.strip_prefix("missing_").unwrap();
+                receipt.as_object_mut().unwrap().remove(field);
                 peer.json("201 Created", Some("agent"), receipt);
             }
             "wrong_policy" => {
                 receipt["participation_policy"] = json!("open");
+                peer.json("201 Created", Some("agent"), receipt);
+            }
+            "wrong_type" => {
+                receipt["type"] = json!("discussion");
+                peer.json("201 Created", Some("agent"), receipt);
+            }
+            "wrong_description" => {
+                receipt["description"] = json!("Winter flowers");
                 peer.json("201 Created", Some("agent"), receipt);
             }
             "wrong_actor" => peer.json("201 Created", Some("human"), receipt),
@@ -2494,7 +2512,7 @@ fn passthrough_forwards_exact_body_and_headers_and_redacts_output() {
         "\"rev-4\"",
         "--body-file",
     ]);
-    command.arg(body);
+    command.arg(&body);
     let (child, mut peer) = fixture.connect(&mut command);
     peer.info();
     let request = peer.request("PATCH", "/v1/topics/topic_fixture?cursor=opaque%2B");
@@ -2510,6 +2528,24 @@ fn passthrough_forwards_exact_body_and_headers_and_redacts_output() {
         stdout_json(child.wait_with_output().unwrap()),
         json!({"result": [{"detail": "echo [redacted]", "sequence": 9007199254740993_u64}]})
     );
+
+    for route in ["/v1/posts", "/v1/posts/post_fixture/comments"] {
+        let key = "one,two";
+        let mut command = fixture.agent(&["api", "request", "POST", route]);
+        command
+            .args(["--idempotency-key", key, "--body-file"])
+            .arg(&body);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.info();
+        let request = peer.request("POST", route);
+        request.scope(Some(BASE), Some(("agent", AGENT)));
+        assert_eq!(request.header("idempotency-key"), Some(key), "{route}");
+        assert_eq!(request.body, payload);
+        let receipt = json!({"ok": true});
+        peer.json("201 Created", Some("agent"), receipt.clone());
+        peer.done();
+        assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    }
 }
 
 #[test]

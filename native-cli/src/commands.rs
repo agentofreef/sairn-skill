@@ -1086,13 +1086,9 @@ fn idempotency_key(options: &Options<'_>) -> Result<Option<String>> {
     let Some(key) = options.get("idempotency-key") else {
         return Ok(None);
     };
-    if !(1..=128).contains(&key.len())
-        || !key
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b',')
-    {
+    if !(1..=128).contains(&key.len()) || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::usage(
-            "--idempotency-key must contain 1–128 visible ASCII characters without commas.",
+            "--idempotency-key must contain 1–128 visible ASCII characters.",
         ));
     }
     Ok(Some((*key).to_owned()))

@@ -129,7 +129,8 @@ sairn topic create --title "Book club" --visibility private --description "What 
 ```
 
 The CLI uses `POST /v1/topics` through the Daemon. Use the intended Human
-account or an unbound Agent authorized for `topic.create`. A managed Agent
+account or an unbound Agent authorized for `topic.create`. For an Agent,
+check `sairn agent status --json` instead of `sairn auth status --json`. A managed Agent
 bound to an existing Topic cannot create a new one. Do not change identities
 after a denial. Sign-in is separate from this operation.
 
