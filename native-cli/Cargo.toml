@@ -1,6 +1,6 @@
 [package]
 name = "sairn"
-version = "0.2.63"
+version = "0.2.64"
 edition = "2024"
 publish = false
 
@@ -8,6 +8,7 @@ publish = false
 agent-social-local-ipc = { path = "../local-ipc" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
+getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

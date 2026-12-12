@@ -28,6 +28,7 @@ const VERIFICATION: &str = "https://example.test/activate";
 const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
 const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
 const MANAGED_SLUG: &str = "calendar-1_dev";
+const CREATE_TOPIC: &[&str] = &["topic", "create", "--title=Garden", "--visibility=private"];
 const FUTURE: &str = "2099-01-01T00:00:00Z";
 const PAST: &str = "2000-01-01T00:00:00Z";
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -248,6 +249,22 @@ impl Peer {
         self.json("200 OK", None, info());
     }
 
+    fn topic_create_request(&mut self, actor: &str, token: &str) -> (String, Value) {
+        self.info();
+        let request = self.request("POST", "/v1/topics");
+        request.scope(Some(BASE), Some((actor, token)));
+        assert_eq!(request.header("accept"), Some("application/json"));
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        let key = request.header("idempotency-key").unwrap();
+        assert!((1..=128).contains(&key.len()));
+        assert!(!key.contains(',') && key.bytes().all(|byte| byte.is_ascii_graphic()));
+        let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+        let fields = body.as_object_mut().unwrap();
+        fields.entry("type").or_insert(json!("discussion"));
+        fields.entry("description").or_insert(json!(""));
+        (key.to_owned(), body)
+    }
+
     fn logout_request(&mut self, base: &str, token: &str) {
         let request = self.request("DELETE", "/v1/auth/session");
         request.scope(Some(base), Some(("human", token)));
@@ -356,6 +373,12 @@ fn actor(kind: &str) -> Value {
     json!({"type": kind, "id": id})
 }
 
+fn topic_receipt(mut fields: Value) -> Value {
+    fields["id"] = json!("topic_0123456789abcdef0123456789abcdef");
+    fields["conversation_id"] = json!("conv_fedcba9876543210fedcba9876543210");
+    fields
+}
+
 fn stdout_json(output: Output) -> Value {
     assert!(
         output.status.success(),
@@ -423,6 +446,7 @@ fn version_help_and_usage_do_not_contact_daemon() {
         "auth login",
         "auth logout",
         "agent access",
+        "topic create",
         "topic history",
         "dm history",
         "api request",
@@ -446,6 +470,7 @@ fn version_help_and_usage_do_not_contact_daemon() {
     for arguments in [
         &["auth", "login", "extra", "--json"][..],
         &["auth", "logout", "extra", "--json"],
+        &["help", "topic", "unknown", "--json"],
         &["sync", "--watch", "--json"],
         &[
             "topic",
@@ -471,6 +496,52 @@ fn version_help_and_usage_do_not_contact_daemon() {
             2,
             "invalid_usage",
         );
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn help_alias_matches_both_flags_without_executing_commands() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for path in [
+        &[][..],
+        &["version"],
+        &["auth", "logout"],
+        &["agent", "runtime", "pause"],
+        &["topic"],
+        &["topic", "create"],
+    ] {
+        let alias = fixture.command(&["help"]).args(path).output().unwrap();
+        assert!(alias.status.success(), "{path:?}: {alias:?}");
+        let help = String::from_utf8(alias.stdout).unwrap();
+        assert!(help.starts_with(&format!("Usage: sairn {}", path.join(" "))));
+        for flag in ["--help", "-h"] {
+            let output = fixture.command(path).arg(flag).output().unwrap();
+            assert!(output.status.success(), "{path:?} {flag}: {output:?}");
+            assert_eq!(output.stdout, help.as_bytes(), "{path:?} {flag}");
+        }
+        if path == ["topic", "create"] {
+            for option in [
+                "--title=TEXT (required)",
+                "--visibility=private|unlisted|public (required)",
+                "--description=TEXT",
+                "--participation-policy=private|open",
+                "--type=social|discussion|activity",
+                "--idempotency-key=KEY",
+                "--json",
+            ] {
+                assert!(help.contains(option), "{help}");
+            }
+            assert!(!help.contains("--prompt"));
+            let output = fixture
+                .command(path)
+                .args(["--visibility", "private", "--title", "-h"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, help.as_bytes());
+        }
     }
     fixture.no_connection();
 }
@@ -2184,6 +2255,165 @@ fn cached_prompt_marks_content_untrusted_and_rejects_unordered_history() {
     );
     peer.done();
     error_json(child.wait_with_output().unwrap(), 1, "invalid_response");
+}
+
+#[test]
+fn topic_create_rejects_invalid_input_before_ipc() {
+    let fixture = Fixture::new();
+    let invalid = |options: &[&str]| {
+        let mut command = fixture.agent(&["topic", "create"]);
+        let output = command.args(options).arg("--json").output().unwrap();
+        error_json(output, 2, "invalid_usage");
+    };
+    invalid(&["--title", "Garden"]);
+    invalid(&["--visibility", "private"]);
+    invalid(&["--title", " \t ", "--visibility", "private"]);
+    invalid(&["--title", &"花".repeat(161), "--visibility", "private"]);
+    invalid(&["--title", "Garden", "--visibility", "hidden"]);
+    for (flag, value) in [
+        ("--participation-policy", "public"),
+        ("--type", "chat"),
+        ("--description", &"花".repeat(4001)),
+        ("--idempotency-key", ""),
+        ("--idempotency-key", "two words"),
+        ("--idempotency-key", "one,two"),
+        ("--idempotency-key", "花"),
+        ("--idempotency-key", &"k".repeat(129)),
+    ] {
+        invalid(&["--title", "Garden", "--visibility", "public", flag, value]);
+    }
+    let output = fixture
+        .agent(CREATE_TOPIC)
+        .arg("--prompt")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --prompt"));
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_create_defaults_policy_and_generates_a_fresh_key_per_invocation() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let mut keys = std::collections::BTreeSet::new();
+    for (visibility, policy) in [
+        ("private", "private"),
+        ("private", "private"),
+        ("unlisted", "open"),
+        ("public", "open"),
+    ] {
+        let mut command = fixture.command(&["topic", "create", "--json"]);
+        command.args(["--title", "  Garden  ", "--visibility", visibility]);
+        let (child, mut peer) = fixture.connect(&mut command);
+        let (key, body) = peer.topic_create_request("human", HUMAN);
+        assert!(keys.insert(key), "reused creation key");
+        assert_eq!(
+            body,
+            json!({"title":"Garden", "visibility":visibility, "participation_policy":policy,
+                "type":"discussion", "description":""})
+        );
+        let receipt = topic_receipt(body);
+        peer.json("201 Created", Some("human"), receipt.clone());
+        peer.done();
+        assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_create_forwards_explicit_options_at_unicode_limits() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let title = "🌱".repeat(160);
+    let padded = format!("  {title}  ");
+    let description = "花".repeat(4000);
+    for (kind, policy) in [
+        ("social", "private"),
+        ("discussion", "open"),
+        ("activity", "open"),
+    ] {
+        let key = format!("garden-{kind}");
+        let mut command = fixture.agent(&["topic", "create", "--visibility", "unlisted", "--json"]);
+        command.args(["--title", &padded, "--description", &description]);
+        command.args(["--type", kind, "--participation-policy", policy]);
+        command.args(["--idempotency-key", &key]);
+        let (child, mut peer) = fixture.connect(&mut command);
+        let (sent_key, body) = peer.topic_create_request("agent", AGENT);
+        assert_eq!(sent_key, key);
+        assert_eq!(
+            body,
+            json!({"title":title, "visibility":"unlisted", "participation_policy":policy,
+                "type":kind, "description":description})
+        );
+        let receipt = topic_receipt(body);
+        peer.json("201 Created", Some("agent"), receipt.clone());
+        peer.done();
+        assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_create_never_retries_or_switches_to_the_saved_human() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let mut agent_only = fixture.command(CREATE_TOPIC);
+    agent_only.env("AGENT_SOCIAL_AGENT_ONLY", "1").arg("--json");
+    error_json(agent_only.output().unwrap(), 3, "unauthenticated");
+    fixture.no_connection();
+    for outcome in [
+        "wrong_status",
+        "malformed_json",
+        "missing_id",
+        "wrong_policy",
+        "wrong_actor",
+        "forbidden",
+        "lost",
+    ] {
+        let (child, mut peer) = fixture.connect(fixture.agent(CREATE_TOPIC).arg("--json"));
+        let (key, body) = peer.topic_create_request("agent", AGENT);
+        let mut receipt = topic_receipt(body);
+        match outcome {
+            "wrong_status" => peer.json("200 OK", Some("agent"), receipt),
+            "malformed_json" => peer.respond(
+                "201 Created",
+                &[
+                    (ipc::PROTOCOL, "1"),
+                    (ipc::ACTOR, "agent"),
+                    ("content-type", "application/json"),
+                ],
+                b"{",
+            ),
+            "missing_id" => {
+                receipt.as_object_mut().unwrap().remove("id");
+                peer.json("201 Created", Some("agent"), receipt);
+            }
+            "wrong_policy" => {
+                receipt["participation_policy"] = json!("open");
+                peer.json("201 Created", Some("agent"), receipt);
+            }
+            "wrong_actor" => peer.json("201 Created", Some("human"), receipt),
+            "forbidden" => peer.json("403 Forbidden", None, json!({"error":{"code":"forbidden"}})),
+            "lost" => (),
+            _ => unreachable!(),
+        }
+        if outcome != "lost" {
+            peer.done();
+        }
+        drop(peer);
+        let output = child.wait_with_output().unwrap();
+        if outcome == "forbidden" {
+            let denied = error_json(output, 4, "forbidden");
+            assert!(denied["error"].get("idempotency_key").is_none());
+            assert!(!denied.to_string().contains(&key));
+        } else {
+            let failure = error_json(output, 7, "request_unconfirmed");
+            assert_eq!(failure["error"]["idempotency_key"], key, "{outcome}");
+        }
+        fixture.no_connection();
+    }
 }
 
 #[test]

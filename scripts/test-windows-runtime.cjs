@@ -159,6 +159,11 @@ async function main() {
         participation_updated_at: generation, message_deletion_revision: 3 });
     }
     if (actor === 'human') {
+      if (method === 'POST' && path === '/v1/topics') {
+        assert.match(headers['idempotency-key'], /^[\x21-\x2b\x2d-\x7e]{1,128}$/);
+        assert.deepEqual(body, { title: '读书会', description: '', type: 'discussion', visibility: 'private', participation_policy: 'private' });
+        return json(response, 201, actor, { ...body, id: topic, conversation_id: id('conv', 5), state: 'open', participant: true });
+      }
       if (method === 'POST' && path === '/v1/agent/connections') {
         assert.ok(!status.issued && headers['idempotency-key']);
         assert.deepEqual(body, { name: alias, description, topic_id: topic, scopes });
@@ -303,6 +308,10 @@ async function main() {
     console.log(`PASS: Windows ${architecture} CLI/Daemon/Worker ${version}, Jcode ${reported}, IPC v1, machine singleton.`);
 
     assert.equal((await cli(['auth', 'login'])).user.id, owner);
+    const created = await cli(['topic', 'create', '--title', '读书会', '--visibility', 'private']);
+    assert.equal(created.id, topic);
+    assert.equal(created.visibility, 'private');
+    console.log('PASS: Human sign-in and private Topic creation through the CLI and Daemon.');
     await mkdir(repo);
     await writeFile(provider, `OPENAI_BASE_URL=${base}/v1\nOPENAI_TOKEN=${providerToken}\nJCODE_MODEL=${model}\n`, { flag: 'wx' });
     const projectGit = (...args) => execute(git, ['-C', repo, '-c', 'core.hooksPath=NUL', ...args], {

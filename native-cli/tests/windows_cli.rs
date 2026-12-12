@@ -6,6 +6,25 @@ use std::process::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
+fn help_uses_sairn_without_executing_commands() {
+    for args in [
+        &["help"][..],
+        &["help", "topic"],
+        &["help", "topic", "create"],
+        &["auth", "logout", "--help"],
+        &["version", "-h"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+            .args(args)
+            .env("AGENT_SOCIAL_AGENT_ONLY", "invalid")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("Usage: sairn "));
+    }
+}
+
+#[test]
 fn commands_do_not_bypass_agent_only_validation() {
     let connection = "agtc_0123456789abcdef0123456789abcdef";
     let revoke_path = format!("/v1/agent/connections/{connection}");

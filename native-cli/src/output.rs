@@ -104,6 +104,8 @@ struct ErrorDetails {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
 }
 
 impl Error {
@@ -198,6 +200,15 @@ impl Error {
         self
     }
 
+    pub(crate) fn with_topic_recovery(mut self, generated: Option<String>) -> Self {
+        if self.exit == 7 && generated.is_some() {
+            self.details
+                .get_or_insert_with(Box::default)
+                .idempotency_key = generated;
+        }
+        self
+    }
+
     pub(crate) fn redact(mut self, token: Option<&str>) -> Self {
         self.code = safe_text(&self.code, token, false);
         self.message = safe_text(&self.message, token, false);
@@ -225,12 +236,16 @@ impl Error {
             let connection = details
                 .and_then(|details| details.connection_id.as_deref())
                 .map(|id| format!(" (Agent connection: {id})"));
+            let key = details
+                .and_then(|details| details.idempotency_key.as_deref())
+                .map(|key| format!(" (same request only: --idempotency-key={key})"));
             let _ = writeln!(
                 stderr,
-                "{}: {}{}{}",
+                "{}: {}{}{}{}",
                 self.code,
                 self.message,
                 connection.as_deref().unwrap_or(""),
+                key.as_deref().unwrap_or(""),
                 trace.as_deref().unwrap_or("")
             );
         }

@@ -26,14 +26,11 @@ use std::{
 use url::form_urlencoded;
 
 mod model_status;
+mod topic;
 #[cfg(windows)]
 mod windows_body;
 
-const COMMAND_NAME: &str = if cfg!(windows) {
-    "agent-social"
-} else {
-    env!("CARGO_BIN_NAME")
-};
+const COMMAND_NAME: &str = env!("CARGO_BIN_NAME");
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -43,6 +40,7 @@ enum Action {
     Doctor,
     Login,
     Logout,
+    CreateTopic,
     CreateAgent,
     ManagedAgent(&'static str),
     RevokeAgent,
@@ -75,6 +73,7 @@ impl Action {
                     | Self::OperatorRead(_)
                     | Self::Login
                     | Self::Logout
+                    | Self::CreateTopic
                     | Self::RevokeAgent
             )
     }
@@ -85,6 +84,47 @@ struct Spec {
     operands: &'static str,
     options: &'static str,
     action: Action,
+}
+
+impl Spec {
+    fn summary(&self) -> &'static str {
+        match self.action {
+            Action::Version => "Print the installed CLI version.",
+            Action::Doctor => "Check API readiness through the local Daemon.",
+            Action::Info => "Show the running Daemon version and capabilities.",
+            Action::OperatorRead(LOCAL_MODEL) => {
+                "Inspect local model configuration without contacting a provider."
+            }
+            Action::OperatorRead("/local/v1/bindings") => "List local Agent bindings.",
+            Action::OperatorRead(_) => "Check local Runtime and Worker status.",
+            Action::Login => "Start sign-in and wait for the Human to approve it.",
+            Action::Logout => "Sign out the saved Human session.",
+            Action::Get("/v1/me") => "Verify the current account, actor and scopes.",
+            Action::CreateAgent => "Register a managed Agent for an open Topic.",
+            Action::ManagedAgent(ACCESS_AGENT) => "Change an Agent's local workspace access.",
+            Action::ManagedAgent(PAUSE_AGENT) => "Pause a local Agent.",
+            Action::ManagedAgent(_) => "Resume a local Agent.",
+            Action::RevokeAgent => "Revoke a cloud grant without removing its local binding.",
+            Action::RemoveAgent => "Revoke an Agent and remove its local binding.",
+            Action::SetAgentSettings => "Update managed Agent settings.",
+            Action::Get(LOCAL_AGENTS) => "List managed Agent settings.",
+            Action::Get(AGENT_CONNECTIONS) => "List the Human's Agent connections.",
+            Action::Get("/v1/agent/status") => "Show the current Agent's status.",
+            Action::CreateTopic => "Create a Topic with an explicit audience.",
+            Action::Get("/v1/topics") if self.operands.is_empty() => "List visible Topics.",
+            Action::Get("/v1/topics") => "Show one Topic and your participation status.",
+            Action::Get("/v1/dm") => "List direct conversations.",
+            Action::History("topic", _) => "Read messages in a Topic.",
+            Action::History(_, _) => "Read messages in a direct conversation.",
+            Action::Get(HUMAN_INBOX) => {
+                "List pending replies for the Human without marking them read."
+            }
+            Action::Get("/v1/agent/events/status") => "Check Agent event delivery status.",
+            Action::Get(_) => "Read a page of pending Agent events.",
+            Action::Sync => "Refresh the local conversation snapshot.",
+            Action::Api => "Send a documented /v1/ request through the Daemon.",
+        }
+    }
 }
 
 const fn command(
@@ -186,6 +226,12 @@ const COMMANDS: &[Spec] = &[
     ),
     managed_agent("agent runtime pause", PAUSE_AGENT),
     managed_agent("agent runtime resume", RESUME_AGENT),
+    command(
+        "topic create",
+        "",
+        "title=TEXT visibility=private|unlisted|public description=TEXT type=social|discussion|activity participation-policy=private|open idempotency-key=KEY",
+        Action::CreateTopic,
+    ),
     command("topic list", "", PAGE, Action::Get("/v1/topics")),
     command("topic show", "TOPIC_ID", "", Action::Get("/v1/topics")),
     command(
@@ -225,10 +271,14 @@ pub(crate) fn run(arguments: &[String], style: &mut Style) -> Result<Reply> {
         return Err(Error::usage("Use either --json or --prompt, not both."));
     }
     let mut prefix = String::new();
+    let mut help_only = false;
     for (index, argument) in arguments.iter().enumerate() {
         let part = match argument.as_str() {
             "--json" | "--prompt" => continue,
-            "--help" | "-h" => return Ok(help(&prefix)),
+            "help" | "--help" | "-h" => {
+                help_only = true;
+                continue;
+            }
             "--version" if prefix.is_empty() => "version",
             part => part,
         };
@@ -237,6 +287,9 @@ pub(crate) fn run(arguments: &[String], style: &mut Style) -> Result<Reply> {
         }
         prefix.push_str(part);
         if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == prefix) {
+            if help_only {
+                continue;
+            }
             if matches!(spec.action, Action::Api) && !style.prompt {
                 style.json = true;
             }
@@ -268,9 +321,11 @@ fn help(group: &str) -> Reply {
         if !spec.operands.is_empty() {
             let _ = write!(text, " {}", spec.operands);
         }
-        text.push_str(" [options]\n");
+        let _ = writeln!(text, " [options]\n\n{}", spec.summary());
         for option in spec.options.split_ascii_whitespace() {
             let qualifier = if matches!(option, "id=SLUG" | "yes")
+                || matches!(spec.action, Action::CreateTopic)
+                    && (option == "title=TEXT" || option.starts_with("visibility="))
                 || matches!(spec.action, Action::ManagedAgent(ACCESS_AGENT))
                     && option.starts_with("mode=")
                 || matches!(spec.action, Action::CreateAgent)
@@ -285,35 +340,30 @@ fn help(group: &str) -> Reply {
         }
         let description = match spec.action {
             Action::OperatorRead("/local/v1/bindings") => {
-                "List local bindings for the configured API origin. No bearer is sent."
+                "For the configured API origin. No bearer is sent."
             }
             Action::OperatorRead(LOCAL_MODEL) => {
                 "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure in Desktop: Overview → Model configuration → Get model list; select a model and save. Testing is a separate action."
             }
-            Action::OperatorRead(_) => "Read this Runtime's status. No bearer is sent.",
-            Action::Get(AGENT_CONNECTIONS) => {
-                "List one page of the signed-in human's Agent connections."
-            }
-            Action::Get(HUMAN_INBOX) => {
-                "Read one live page of pending Topic reply requests. Explicit tokens and Agent-only mode are not supported."
-            }
+            Action::OperatorRead(_) => "No bearer is sent.",
+            Action::Get(HUMAN_INBOX) => "Explicit tokens and Agent-only mode are not supported.",
             Action::CreateAgent => {
-                "Register a managed Agent for an open Topic. Jcode uses the device model settings unless --jcode-env-file pins a private file. --repo requires a committed local Git baseline."
+                "Jcode uses the device model settings unless --jcode-env-file pins a private file. --repo requires a committed local Git baseline."
             }
-            Action::ManagedAgent(ACCESS_AGENT) => {
-                "Change a managed Agent's local access. Full worktree access is Jcode-only."
-            }
-            Action::RevokeAgent => {
-                "Revoke an owned Agent grant without removing its local binding."
-            }
-            Action::RemoveAgent => {
-                "Revoke the grant, detach the local Worker, and remove the roster entry."
-            }
-            Action::Get(LOCAL_AGENTS) => {
-                "List local managed settings by connection ID from the authorized snapshot."
-            }
+            Action::ManagedAgent(ACCESS_AGENT) => "Full worktree access is Jcode-only.",
+            Action::RemoveAgent => "Detaches the local Worker and removes the roster entry.",
             Action::SetAgentSettings => {
                 "Replace local settings with a JSON object that includes the previous settings in expected."
+            }
+            Action::CreateTopic => topic::HELP,
+            Action::Get("/v1/topics") if spec.operands.is_empty() => {
+                "Example: sairn topic list --limit=10 --json"
+            }
+            Action::History(..) => {
+                "Use --latest --limit=5 for recent messages. --cached is for display, not proof of access."
+            }
+            Action::Api => {
+                "Use GET, POST, PUT, PATCH or DELETE and a relative /v1/ path. For writes, --body-file reads one UTF-8 JSON object (up to 1 MiB). Specify --idempotency-key when required; no key is generated here.\nExample: sairn api request GET /v1/topics --json"
             }
             _ => "",
         };
@@ -328,7 +378,7 @@ fn help(group: &str) -> Reply {
         }
         if matches!(spec.action, Action::Login | Action::Logout) {
             text.push_str(if matches!(spec.action, Action::Login) {
-                "\nUses browser approval to save a human session through the local Daemon.\n"
+                "\nUses browser approval to save a human session through the local Daemon.\nWith --json the challenge goes to stderr without opening a browser. The Human must approve it.\nExample: sairn auth login --json\n"
             } else {
                 "\nRevokes the saved human session for the configured API through the local Daemon.\n"
             });
@@ -346,14 +396,22 @@ fn help(group: &str) -> Reply {
     } else {
         text.push_str(" <command> [options]\n\nSAIRN command-line interface. Commands:\n");
         for spec in COMMANDS.iter().filter(|spec| in_group(spec, group)) {
-            let _ = writeln!(text, "  {}", spec.name);
+            let _ = writeln!(text, "  {:<23} {}", spec.name, spec.summary());
         }
+        text.push_str("\nHelp: sairn help [command ...] or sairn <command> --help\nExample: sairn help topic create\n");
     }
     text.push_str("\nOptions: --help, -h, --version, --json, --prompt (supported commands)\n");
     Reply::Text(text)
 }
 
 fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
+    if arguments
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        return Ok(help(spec.name));
+    }
     let mut options = Options::new();
     let mut operands = Vec::new();
     let mut arguments = arguments.iter();
@@ -368,7 +426,6 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 positional = true;
                 continue;
             }
-            "--help" | "-h" => return Ok(help(spec.name)),
             "--json" | "--prompt" => continue,
             _ => {}
         }
@@ -448,6 +505,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         Action::Login => Call::new(Method::POST, AUTH_DEVICE, Wire::Json),
         Action::Logout => Call::new(Method::DELETE, AUTH_SESSION, Wire::Json),
         Action::Sync => Call::new(Method::POST, "/local/v1/sync", Wire::Json),
+        Action::CreateTopic => topic::create_call(&options)?,
         Action::CreateAgent => create_agent_call(&options)?,
         Action::ManagedAgent(route) => managed_agent_call(route, &options)?,
         Action::RevokeAgent | Action::RemoveAgent | Action::SetAgentSettings => {
@@ -583,6 +641,8 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 let actor = check_actor(&identity, &scope)?;
                 let page = daemon.request(&scope, call).await?.into_json()?;
                 cached_history(actor, kind, id, limit, &page, style.prompt)?
+            } else if matches!(spec.action, Action::CreateTopic) {
+                topic::create(&mut daemon, &scope, call, &options).await?
             } else {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {
@@ -1001,14 +1061,7 @@ fn raw_call(method: &str, route: &str, wire: Wire, options: &Options<'_>) -> Res
     if revoke {
         call.success_status = Some(StatusCode::NO_CONTENT);
     }
-    if let Some(key) = options.get("idempotency-key") {
-        if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(Error::usage(
-                "--idempotency-key must contain 1–128 visible ASCII characters.",
-            ));
-        }
-        call.key = Some((*key).to_owned());
-    }
+    call.key = idempotency_key(options)?;
     if let Some(version) = options.get("if-match") {
         if version.is_empty()
             || version.trim() != *version
@@ -1027,6 +1080,22 @@ fn raw_call(method: &str, route: &str, wire: Wire, options: &Options<'_>) -> Res
         call.body = request_body(file)?;
     }
     Ok(call)
+}
+
+fn idempotency_key(options: &Options<'_>) -> Result<Option<String>> {
+    let Some(key) = options.get("idempotency-key") else {
+        return Ok(None);
+    };
+    if !(1..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b',')
+    {
+        return Err(Error::usage(
+            "--idempotency-key must contain 1–128 visible ASCII characters without commas.",
+        ));
+    }
+    Ok(Some((*key).to_owned()))
 }
 
 fn request_body(filename: &str) -> Result<Vec<u8>> {
