@@ -18,6 +18,7 @@ pub(crate) const MODEL_ROUTE: &str = "/local/v1/model";
 pub(crate) const MODEL_CHECK_ROUTE: &str = "/local/v1/model/check";
 pub(crate) const MODEL_CATALOG_ROUTE: &str = "/local/v1/model/catalog";
 pub(crate) const UNREAD_ROUTE: &str = "/local/v1/unread";
+pub(crate) const WORKSPACE_ACCESS_ROUTE: &str = "/local/v1/managed-agents/access";
 pub(crate) const UNREAD_RUNTIME_UNSUPPORTED: &str = "unread_runtime_unsupported";
 
 #[derive(Debug, Serialize)]
@@ -393,7 +394,7 @@ impl ScopedClient {
 
 fn request_timeout(method: &Method, route: &str) -> Duration {
     Duration::from_secs(match (method, route) {
-        (&Method::POST, "/local/v1/sync") => 30,
+        (&Method::POST, "/local/v1/sync" | WORKSPACE_ACCESS_ROUTE) => 30,
         // Three seconds to read the draft, twenty for all provider pages, plus IPC overhead.
         (&Method::POST, MODEL_CATALOG_ROUTE) => 26,
         (&Method::POST, MODEL_CHECK_ROUTE) => 16,

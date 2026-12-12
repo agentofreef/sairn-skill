@@ -370,8 +370,14 @@ async fn process(
     if journal.data.pending.is_none() {
         let trigger = trigger.ok_or("missing Agent Inbox trigger")?;
         let harness = field(local, "harness")?;
-        let workspace_read = local.may_read_worktree(event.lane(), exact.actor_id());
-        let pin_snapshot = workspace_read && harness == "codex";
+        let access = if !local.may_read_worktree(event.lane(), exact.actor_id()) {
+            WorkspaceAccess::None
+        } else if local.config["workspaceFull"] == true {
+            WorkspaceAccess::Full
+        } else {
+            WorkspaceAccess::Read
+        };
+        let pin_snapshot = access == WorkspaceAccess::Read && harness == "codex";
         let repo = Path::new(field(local, "repo")?).to_owned();
         let baseline = field(local, "baseline")?.to_owned();
         if harness == "jcode" && baseline.is_empty() {
@@ -443,7 +449,8 @@ async fn process(
             &trigger.text,
             &local.settings,
             &local.token,
-            workspace_read,
+            access,
+            local.owner_request(event.lane(), exact.actor_id()),
         )?;
         let turn = Turn {
             executable: &executable,
@@ -474,7 +481,7 @@ async fn process(
         journal.save(&local.state)?;
         local.still_current()?;
         let result = {
-            let provider = invoke(local, harness, turn, workspace_read, snapshot);
+            let provider = invoke(local, harness, turn, access, snapshot);
             tokio::pin!(provider);
             let mut monitor = time::interval(Duration::from_secs(1));
             let mut refresh = Instant::now() + Duration::from_secs(5);
@@ -593,15 +600,27 @@ fn model_prompt(
     request: &str,
     settings: &Value,
     token: &str,
-    workspace_read: bool,
+    access: WorkspaceAccess,
+    owner_request: bool,
 ) -> Result<String> {
     let mut prompt = json!({"request": request});
     if harness == "jcode" {
-        if workspace_read {
-            prompt["worktree_guidance"] = json!(
-                "For questions about current files, inspect the assigned worktree with native tools before replying. For a directory inventory, actually enumerate the directory; do not substitute README text or earlier turns. If a tool fails, try another authorized tool and report any remaining gaps."
-            );
-        }
+        prompt["worktree_guidance"] = Value::String(match access {
+            WorkspaceAccess::None if !owner_request =>
+                "This request has no file access. Do not inspect or disclose local paths or files. If asked, explain that only the owner's own direct messages or requests in the linked Topic can use the workspace.".into(),
+            WorkspaceAccess::None if cfg!(windows) =>
+                "Windows Agents currently support conversations only. If asked about files, explain that this runtime does not provide file tools. Do not guess file contents or paths.".into(),
+            WorkspaceAccess::None =>
+                "File access is off for this Agent. The session directory is not its workspace. If asked about files, explain that messaging still works, but the owner must first choose Read only or Read and write in Devices → Agent details. Do not guess paths or contents.".into(),
+            WorkspaceAccess::Read | WorkspaceAccess::Full => {
+                let permission = if access == WorkspaceAccess::Full {
+                    "Read and write only inside your assigned worktree. Edit files only when requested."
+                } else {
+                    "Your assigned worktree is read-only. Do not attempt edits."
+                };
+                format!("{permission} Use native file tools first: agentgrep in find mode with path '.' to actually enumerate workspace files, read for contents, and write only when authorized. Use relative paths. Do not infer the current files from README text or earlier turns. Bash may be blocked even when file access works. Report only what you verified, including any gaps or tool errors.")
+            }
+        });
         if let Some(introduction) = settings["introduction"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
@@ -627,21 +646,15 @@ async fn invoke(
     local: &Local,
     harness: &str,
     turn: Turn<'_>,
-    workspace_read: bool,
+    access: WorkspaceAccess,
     provider: Option<ProviderSnapshot>,
 ) -> Result<TurnResult> {
     match harness {
-        "codex" if workspace_read => Ok(codex::run_workspace_read(turn).await?),
+        "codex" if access == WorkspaceAccess::Read => Ok(codex::run_workspace_read(turn).await?),
         "codex" => Ok(codex::run(turn).await?),
         "jcode" => Ok(jcode::run_prepared(
             turn,
-            if !workspace_read {
-                WorkspaceAccess::None
-            } else if local.config["workspaceFull"].as_bool() == Some(true) {
-                WorkspaceAccess::Full
-            } else {
-                WorkspaceAccess::Read
-            },
+            access,
             &local.directory,
             Path::new(field(local, "repo")?),
             provider.ok_or(codex::TurnError::ModelSettings)?,
@@ -658,40 +671,69 @@ fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
     let settings = json!({"introduction":"Answer as the project historian."});
     let token = "synthetic Agent credential";
     let prompt = |harness: &str, request: &str, settings: &Value| {
-        let raw = model_prompt(harness, request, settings, token, false).unwrap();
+        let raw = model_prompt(
+            harness,
+            request,
+            settings,
+            token,
+            WorkspaceAccess::None,
+            true,
+        )
+        .unwrap();
         serde_json::from_str::<Value>(&raw).unwrap()
     };
-    assert_eq!(
-        prompt("jcode", request, &settings),
-        json!({
-            "request":request, "introduction":"Answer as the project historian."
-        })
+    let chat = prompt("jcode", request, &settings);
+    assert_eq!(chat["request"], request);
+    assert_eq!(chat["introduction"], settings["introduction"]);
+    assert!(
+        chat["worktree_guidance"]
+            .as_str()
+            .unwrap()
+            .contains(if cfg!(windows) {
+                "Windows"
+            } else {
+                "File access is off"
+            })
     );
-    assert_eq!(
-        prompt("jcode", request, &json!({"introduction":" \n"})),
-        json!({"request":request})
+    assert!(
+        prompt("jcode", request, &json!({"introduction":" \n"}))
+            .get("introduction")
+            .is_none()
     );
     assert_eq!(
         prompt("codex", request, &settings),
         json!({"request":request})
     );
-    let owner: Value =
-        serde_json::from_str(&model_prompt("jcode", request, &settings, token, true).unwrap())
-            .unwrap();
-    assert_eq!(owner["request"], request);
+    for (access, owner, expected) in [
+        (WorkspaceAccess::None, false, "no file access"),
+        (WorkspaceAccess::Read, true, "read-only"),
+        (WorkspaceAccess::Full, true, "Read and write only inside"),
+    ] {
+        let raw = model_prompt("jcode", request, &settings, token, access, owner).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let guidance = parsed["worktree_guidance"].as_str().unwrap();
+        assert!(guidance.contains(expected));
+        assert_eq!(guidance.contains("actually enumerate"), owner);
+        assert_eq!(guidance.contains("agentgrep in find mode"), owner);
+    }
     assert!(
-        owner["worktree_guidance"]
-            .as_str()
-            .unwrap()
-            .contains("actually enumerate")
+        model_prompt(
+            "jcode",
+            token,
+            &settings,
+            token,
+            WorkspaceAccess::Read,
+            true
+        )
+        .is_err()
     );
-    assert!(model_prompt("jcode", token, &settings, token, true).is_err());
     assert!(
         model_prompt(
             "jcode",
             request,
             &json!({"introduction":token}),
             token,
+            WorkspaceAccess::Read,
             true
         )
         .is_err()

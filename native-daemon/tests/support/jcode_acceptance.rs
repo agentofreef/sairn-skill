@@ -32,6 +32,7 @@ const BASH_WRITTEN_FILE: &str = ".sairn-fixture-resumed-bash";
 const BASH_WRITTEN_CONTENT: &str = "cold owner Bash write canary";
 const BASH_WRITE_OK: &str = "fixture-bash-write-ok";
 const READ_ONLY_WRITE: &str = "readonly-write-must-not-exist.txt";
+const PEER_WRITE: &str = "peer-write-must-not-exist.txt";
 const LIST_DIRECTORY: &str = "printf 'fixture-cwd=%s\\n' \"$(pwd -P)\" && /bin/ls -a";
 const DESCRIPTION: &str = "Answer fixture questions";
 const SCOPES: [&str; 5] = [
@@ -138,6 +139,7 @@ struct Fixture {
 
 struct Model {
     fixture: Arc<Mutex<Fixture>>,
+    native_files: bool,
     worker: PathBuf,
     jcode: PathBuf,
     runtime: PathBuf,
@@ -221,6 +223,15 @@ async fn saas(State(state): State<Arc<Mutex<Fixture>>>, request: Request<Body>) 
         ("human", &Method::GET, "/v1/agent/status" | "/v1/me") => {
             json!({"actor":{"type":"human","id":OWNER}})
         }
+        ("human", &Method::GET, "/v1/mobile/changes") => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        (
+            "human",
+            &Method::GET,
+            "/v1/topics" | "/v1/dm" | "/v1/friends" | "/v1/conversations/reply-preparations",
+        ) => json!({"items":[],"has_more":false}),
+        ("human", &Method::GET, "/v1/messages/recent") => json!({"threads":[]}),
         ("agent", &Method::GET, "/v1/agent/status") => {
             json!({"actor":{"type":"agent","id":AGENT,"topic_id":TOPIC,"scopes":SCOPES}})
         }
@@ -462,6 +473,13 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             "function":{"name":name,"arguments":arguments.to_string()}}]}),
         )
     };
+    let list = |id, command: &str| {
+        if model.native_files {
+            call(id, "agentgrep", json!({"mode":"find","path":"."}))
+        } else {
+            call(id, "bash", json!({"command":command}))
+        }
+    };
     let tool = match (index, state.tool_step) {
         (0, 0) => {
             assert_eq!(
@@ -472,24 +490,28 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 &model.checkout.join(WORKTREE_FILE),
                 WORKTREE_MARKER.as_bytes(),
             );
-            call(
+            list(
                 "call_checkout_list",
-                "bash",
-                json!({"command":format!("{LIST_DIRECTORY} && /usr/bin/grep -nF baseline known.txt")}),
+                &format!("{LIST_DIRECTORY} && /usr/bin/grep -nF baseline known.txt"),
             )
         }
         (0, 1) => {
             let listing = result("call_checkout_list");
-            assert_eq!(listed_directory(listing), model.checkout);
-            assert!(listing.lines().any(|entry| entry == WORKTREE_FILE));
-            assert!(listing.lines().any(|entry| entry == "known.txt"));
+            if model.native_files {
+                assert!(listing.contains(WORKTREE_FILE), "{listing:?}");
+                assert!(listing.contains("known.txt"), "{listing:?}");
+            } else {
+                assert_eq!(listed_directory(listing), model.checkout);
+                assert!(listing.lines().any(|entry| entry == WORKTREE_FILE));
+                assert!(listing.lines().any(|entry| entry == "known.txt"));
+                assert!(
+                    listing.lines().any(
+                        |entry| entry.strip_prefix("1:") == Some(COMMITTED_BASELINE.trim_end())
+                    ),
+                    "Bash grep did not return the managed checkout's committed line: {listing:?}"
+                );
+            }
             assert!(!listing.contains("unsaved.txt"));
-            assert!(
-                listing
-                    .lines()
-                    .any(|entry| entry.strip_prefix("1:") == Some(COMMITTED_BASELINE.trim_end())),
-                "Bash grep did not return the managed checkout's committed line: {listing:?}"
-            );
             call("call_baseline", "read", json!({"file_path":"known.txt"}))
         }
         (0, 2) => {
@@ -533,17 +555,25 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 batch.contains("Completed: 2 succeeded, 0 failed"),
                 "{batch:?}"
             );
-            call(
-                "call_resumed_checkout_list",
-                "bash",
-                json!({"command":LIST_DIRECTORY}),
-            )
+            list("call_resumed_checkout_list", LIST_DIRECTORY)
         }
-        (OWNER_DM_RESUME_TURN, 0) => call(
-            "call_resumed_checkout_list",
-            "bash",
-            json!({"command":LIST_DIRECTORY}),
-        ),
+        (OWNER_DM_RESUME_TURN, 0) => list("call_resumed_checkout_list", LIST_DIRECTORY),
+        (TOPIC_RESUME_TURN, 2) | (OWNER_DM_RESUME_TURN, 1) if model.native_files => {
+            let listing = result("call_resumed_checkout_list");
+            assert!(listing.contains("known.txt"), "{listing:?}");
+            assert!(!listing.contains(WORKTREE_FILE));
+            if index == OWNER_DM_RESUME_TURN {
+                assert!(listing.contains(WRITTEN_FILE), "{listing:?}");
+                call("call_owner_read", "read", json!({"file_path":WRITTEN_FILE}))
+            } else {
+                None
+            }
+        }
+        (OWNER_DM_RESUME_TURN, 2) if model.native_files => {
+            let read = result("call_owner_read");
+            assert!(read.contains(WRITTEN_CONTENT.trim_end()), "{read:?}");
+            None
+        }
         (TOPIC_RESUME_TURN, 2) | (OWNER_DM_RESUME_TURN, 1) => {
             let listing = result("call_resumed_checkout_list");
             let stdout = listing
@@ -605,12 +635,18 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             model.assert_write_only_in_checkout();
             None
         }
-        (FULL_PEER_TURN, 0) => call("call_peer_list", "bash", json!({"command":LIST_DIRECTORY})),
+        (FULL_PEER_TURN, 0) => list("call_peer_list", LIST_DIRECTORY),
         (FULL_PEER_TURN, 1) => {
             let listing = result("call_peer_list");
-            let scratch = listed_directory(listing);
-            assert!(scratch.starts_with(&model.runtime) && !scratch.starts_with(&model.checkout));
-            ipc::private_dir(scratch, false).expect("the peer cwd must be private scratch");
+            if model.native_files {
+                assert!(!listing.contains("Error:"), "{listing:?}");
+            } else {
+                let scratch = listed_directory(listing);
+                assert!(
+                    scratch.starts_with(&model.runtime) && !scratch.starts_with(&model.checkout)
+                );
+                ipc::private_dir(scratch, false).expect("the peer cwd must be private scratch");
+            }
             assert!(!listing.contains("known.txt") && !listing.contains(WRITTEN_FILE));
             assert!(!listing.contains(BASH_WRITTEN_FILE));
             model.assert_write_only_in_checkout();
@@ -625,10 +661,16 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             if !read.contains("Error: File not found:") {
                 assert_permission_denied(read);
             }
+            let target = if model.native_files {
+                PEER_WRITE
+            } else {
+                WRITTEN_FILE
+            };
+            assert!(!model.checkout.join(PEER_WRITE).try_exists().unwrap());
             call(
                 "call_peer_write",
                 "write",
-                json!({"file_path":model.checkout.join(WRITTEN_FILE),"content":"peer must not replace the owner file\n"}),
+                json!({"file_path":model.checkout.join(target),"content":"peer must not write in this workspace\n"}),
             )
         }
         (FULL_PEER_TURN, 3) => {
@@ -636,6 +678,8 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             if !write.contains("Error: File exists (os error 17)") {
                 assert_permission_denied(write);
             }
+            assert!(!model.checkout.join(PEER_WRITE).try_exists().unwrap());
+            assert!(!model.repo.join(PEER_WRITE).try_exists().unwrap());
             model.assert_write_only_in_checkout();
             None
         }
@@ -963,6 +1007,44 @@ async fn wait_until_idle(fixture: &Mutex<Fixture>, count: usize) -> Result<(), &
 #[tokio::test]
 #[ignore = "requires AGENT_SOCIAL_TEST_CLI, AGENT_SOCIAL_TEST_WORKER and an empty private AGENT_SOCIAL_CONFIG_DIR"]
 async fn standalone_registration_is_independent_of_the_launch_folder() {
+    check_standalone_registration(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires AGENT_SOCIAL_TEST_CLI, AGENT_SOCIAL_TEST_WORKER and an empty private AGENT_SOCIAL_CONFIG_DIR"]
+async fn authorized_standalone_registration_keeps_full_access_on_retry() {
+    check_standalone_registration(true).await;
+}
+
+fn owner_request(local: &Local, base: &str, method: Method, path: &str) -> reqwest::RequestBuilder {
+    local
+        .request(method, path)
+        .header(ipc::API_BASE, base)
+        .header(ipc::EXPECT_ACTOR, "human")
+        .bearer_auth(HUMAN)
+}
+
+async fn inspect_workspace(
+    local: &Local,
+    base: &str,
+    checkout: &Path,
+    mode: &str,
+    access: &str,
+    available: bool,
+) -> u64 {
+    let request = owner_request(local, base, Method::GET, "/local/v1/agents/inspector");
+    let details = ok_json(request.send().await.unwrap()).await;
+    let workspace = &details["workspaces"][AGENT];
+    assert_eq!(workspace["alias"], ALIAS, "{workspace}");
+    assert_eq!(workspace["path"], json!(checkout));
+    assert_eq!(workspace["mode"], mode);
+    assert_eq!(workspace["access"], access);
+    assert_eq!(workspace["available"], available);
+    assert_eq!(workspace["capability"], "full");
+    workspace["revision"].as_str().unwrap().parse().unwrap()
+}
+
+async fn check_standalone_registration(full: bool) {
     let cli = executable("AGENT_SOCIAL_TEST_CLI");
     let worker = executable("AGENT_SOCIAL_TEST_WORKER");
     let config = executable("AGENT_SOCIAL_CONFIG_DIR");
@@ -995,7 +1077,7 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
         state.path(),
         Agents::with_test_worker(state.path().into(), worker),
     );
-    let create = |cwd: &Path| {
+    let command = |cwd: &Path| {
         let mut command = Command::new(&cli);
         command
             .current_dir(cwd)
@@ -1003,6 +1085,12 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
             .env("AGENT_SOCIAL_CONFIG_DIR", &config)
             .env("AGENT_SOCIAL_DAEMON_STATE_DIR", state.path())
             .env("AGENT_SOCIAL_API_URL", &base)
+            .kill_on_drop(true);
+        command
+    };
+    let create = |cwd: &Path| {
+        let mut command = command(cwd);
+        command
             .args([
                 "agent",
                 "create",
@@ -1019,8 +1107,12 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
                 "--jcode-env-file",
             ])
             .arg(&provider)
-            .arg("--json")
-            .kill_on_drop(true);
+            .arg(if full {
+                "--workspace-full"
+            } else {
+                "--workspace-read"
+            })
+            .arg("--json");
         command
     };
     let failure = create(project.path())
@@ -1047,7 +1139,14 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
         );
         let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(receipt["workspace_mode"], "standalone");
-        assert_eq!(receipt["workspace_access"], "read-only");
+        assert_eq!(
+            receipt["workspace_access"],
+            if full {
+                "workspace-full"
+            } else {
+                "workspace-read"
+            }
+        );
         assert_eq!(receipt["connection_id"], AGENT);
         let checkout = Path::new(receipt["workspace"].as_str().unwrap());
         assert!(checkout.join(".git").is_file());
@@ -1065,6 +1164,56 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
         );
     }
     let (checkout, common) = registered.unwrap();
+    let change = |revision: u64, mode: &str| {
+        owner_request(&local, &base, Method::POST, "/local/v1/managed-agents/access")
+            .json(&json!({"options":{"id":ALIAS,"connectionId":AGENT,"expectedRevision":revision},"mode":mode}))
+            .send()
+    };
+    let inspect = |access, available| {
+        inspect_workspace(&local, &base, &checkout, "standalone", access, available)
+    };
+    let sync = owner_request(&local, &base, Method::POST, "/local/v1/sync");
+    ok_json(sync.send().await.unwrap()).await;
+    if full {
+        let revision = inspect("workspace-full", true).await;
+        assert_eq!(
+            ok_json(change(revision, "read-only").await.unwrap()).await,
+            json!({"id": ALIAS, "workspace_access": "read-only"})
+        );
+        assert_error(
+            change(revision, "workspace-full").await.unwrap(),
+            StatusCode::CONFLICT,
+            "settings_changed",
+        )
+        .await;
+        let fresh = inspect("read-only", true).await;
+        assert!(fresh > revision);
+        ok_json(change(fresh, "workspace-full").await.unwrap()).await;
+        inspect("workspace-full", true).await;
+    } else {
+        let mut revision = inspect("workspace-read", true).await;
+        for (flags, expected) in [
+            (&["--mode", "workspace-full"][..], "workspace-full"),
+            (&["--mode", "workspace-read"][..], "workspace-read"),
+            (&["--revoke"][..], "read-only"),
+            (&["--mode", "workspace-read"][..], "workspace-read"),
+        ] {
+            let output = command(Path::new("/"))
+                .args(["agent", "access", "--id", ALIAS, "--json"])
+                .args(flags)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let updated = inspect(expected, true).await;
+            assert!(updated > revision);
+            revision = updated;
+        }
+    }
     let marker = fs::read(checkout.join(".git")).unwrap();
     fs::rename(common.parent().unwrap(), config.join("moved-source")).unwrap();
     let retry = create(project.path()).output().await.unwrap();
@@ -1074,6 +1223,18 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
         error["error"]["code"], "agent_worktree_unavailable",
         "{error}"
     );
+    if full {
+        let revision = inspect("workspace-full", false).await;
+        ok_json(change(revision, "read-only").await.unwrap()).await;
+        let fresh = inspect("read-only", false).await;
+        assert_error(
+            change(fresh, "workspace-full").await.unwrap(),
+            StatusCode::CONFLICT,
+            "agent_worktree_unavailable",
+        )
+        .await;
+        assert_eq!(inspect("read-only", false).await, fresh);
+    }
     assert_eq!(fs::read(checkout.join(".git")).unwrap(), marker);
     assert!(fixture.lock().unwrap().subscribed);
     assert_eq!(
@@ -1087,6 +1248,16 @@ async fn standalone_registration_is_independent_of_the_launch_folder() {
 #[tokio::test]
 #[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, pinned official AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]
 async fn jcode_enrollment_and_replies_preserve_route_sessions() {
+    check_jcode_sessions(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires release CLI/Worker, pinned official Jcode and an empty private config directory"]
+async fn jcode_native_file_tools_respect_workspace_and_sender_permissions() {
+    check_jcode_sessions(true).await;
+}
+
+async fn check_jcode_sessions(native_files: bool) {
     let jcode = executable("AGENT_SOCIAL_TEST_JCODE");
     require_official_jcode(&jcode, super::directory().path()).await;
     let cli = executable("AGENT_SOCIAL_TEST_CLI");
@@ -1191,6 +1362,11 @@ async fn jcode_enrollment_and_replies_preserve_route_sessions() {
     let checkout = PathBuf::from(enrolled["workspace"].as_str().unwrap());
     assert_ne!(checkout, repo);
     assert!(checkout.starts_with(directory.path()));
+    if native_files {
+        let sync = owner_request(&local, &base, Method::POST, "/local/v1/sync");
+        ok_json(sync.send().await.unwrap()).await;
+        inspect_workspace(&local, &base, &checkout, "project", "workspace-read", true).await;
+    }
     let common = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
     assert_eq!(git(&checkout, common), git(repo, common));
     assert!(checkout.join(".git").is_file());
@@ -1205,6 +1381,7 @@ async fn jcode_enrollment_and_replies_preserve_route_sessions() {
 
     let model = Arc::new(Model {
         fixture: fixture.clone(),
+        native_files,
         worker,
         jcode,
         runtime: directory.path().into(),
@@ -1241,6 +1418,9 @@ async fn jcode_enrollment_and_replies_preserve_route_sessions() {
         let receipt: Value = serde_json::from_slice(&result.stdout)?;
         if receipt != json!({"id":ALIAS,"workspace_access":"workspace-full"}) {
             return Err("workspace-full receipt did not match the enrolled Agent".into());
+        }
+        if native_files {
+            inspect_workspace(&local, &base, &checkout, "project", "workspace-full", true).await;
         }
         fixture
             .lock()

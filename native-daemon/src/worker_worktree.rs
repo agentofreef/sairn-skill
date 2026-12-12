@@ -962,12 +962,77 @@ fn inspect_checkout(
 
 const LINK_LIMIT: u64 = 8192;
 
+pub(crate) fn checkout_available(
+    repo: &Path,
+    baseline: &str,
+    checkout: &Path,
+    branch: &str,
+) -> bool {
+    if verify_checkout_links(repo, checkout).is_err() {
+        return false;
+    }
+    let source = format!("refs/heads/{baseline}");
+    let expected = format!("refs/heads/{branch}\n{source}");
+    LOCAL_GIT
+        .run(
+            checkout,
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                "--revs-only",
+                "HEAD",
+                &source,
+                "--",
+            ],
+        )
+        .is_ok_and(|output| one_line(&output) == expected.as_bytes())
+}
+
+pub(crate) fn verify_checkout_links(repo: &Path, checkout: &Path) -> io::Result<()> {
+    let (repo, checkout) = workspace_paths(repo, checkout)?;
+    #[cfg(windows)]
+    {
+        let _guard = windows::private_checkout(&checkout)?;
+        let primary = windows::primary_git_dir(&repo)?;
+        let linked = windows::linked_checkout(&checkout, &primary.path)?;
+        require_index(&linked.path)
+    }
+    #[cfg(unix)]
+    {
+        let info = directory(&checkout)?;
+        if !agent_social_local_ipc::private(&info) || info.mode() & 0o700 != 0o700 {
+            return Err(invalid_checkout());
+        }
+        let marker = checkout.join(".git");
+        let git_dir = gitfile_target(&checkout)?;
+        let common = if regular_file(&repo.join(".git")) {
+            gitfile_target(&repo)?
+        } else {
+            repo.join(".git")
+        };
+        if git_dir.parent() != Some(&common.join("worktrees")) {
+            return Err(invalid_checkout());
+        }
+        verify_backlink(&git_dir, &marker)?;
+        require_index(&git_dir)
+    }
+}
+
 #[cfg(unix)]
-fn verify_backlink(git_dir: &Path, marker: &Path) -> io::Result<()> {
+fn gitfile_target(root: &Path) -> io::Result<PathBuf> {
+    let data = read_git_link(&root.join(".git"))?;
+    let target = one_line(&data)
+        .strip_prefix(b"gitdir: ")
+        .ok_or_else(invalid_checkout)?;
+    canonical_directory(&root.join(OsStr::from_bytes(target)))
+}
+
+#[cfg(unix)]
+fn read_git_link(path: &Path) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(git_dir.join("gitdir"))
+        .open(path)
         .map_err(|_| invalid_checkout())?;
     if !file
         .metadata()
@@ -979,8 +1044,17 @@ fn verify_backlink(git_dir: &Path, marker: &Path) -> io::Result<()> {
     file.take(LINK_LIMIT + 1)
         .read_to_end(&mut data)
         .map_err(|_| invalid_checkout())?;
+    if data.len() as u64 > LINK_LIMIT {
+        return Err(invalid_checkout());
+    }
+    Ok(data)
+}
+
+#[cfg(unix)]
+fn verify_backlink(git_dir: &Path, marker: &Path) -> io::Result<()> {
+    let data = read_git_link(&git_dir.join("gitdir"))?;
     let target = Path::new(OsStr::from_bytes(one_line(&data)));
-    if data.len() as u64 > LINK_LIMIT || target.as_os_str().is_empty() || !safe_path(target) {
+    if target.as_os_str().is_empty() || !safe_path(target) {
         return Err(invalid_checkout());
     }
     let target = git_dir.join(target);
@@ -1878,6 +1952,22 @@ pub(crate) mod tests {
             fs::read_to_string(fixture.repo.join("tracked")).unwrap(),
             "dirty source"
         );
+    }
+
+    #[test]
+    fn inspector_requires_the_registered_branch_and_an_existing_baseline() {
+        let fixture = Fixture::new();
+        fs::set_permissions(&fixture.checkout, fs::Permissions::from_mode(0o700)).unwrap();
+        let available = || checkout_available(&fixture.repo, BASELINE, &fixture.checkout, BRANCH);
+        assert!(available());
+        run(&fixture.repo, &["pack-refs", "--all"]);
+        assert!(available());
+        run(&fixture.checkout, &["checkout", "-q", "--detach"]);
+        assert!(!available());
+        run(&fixture.checkout, &["checkout", "-q", BRANCH]);
+        assert!(available());
+        run(&fixture.repo, &["branch", "-m", BASELINE, "renamed"]);
+        assert!(!available());
     }
 
     #[test]

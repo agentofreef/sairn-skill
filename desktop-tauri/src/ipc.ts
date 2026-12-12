@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Kind, ModelConnection, ProviderFormat, Settings } from './model';
+import type { Kind, ModelConnection, ProviderFormat, Settings, WorkspaceAccess } from './model';
 
 export type Session = { revision: string | null; signing_out?: boolean; version: string };
 export type Challenge = { code: string; interval: number; expires_in: number };
@@ -32,6 +32,7 @@ export type ProtectedRequest = (ReadRequest & { snapshot?: boolean })
   | { op: 'mentions'; id: string; query: string }
   | { op: 'read'; id: string; sequence: number }
   | { op: 'save_settings'; id: string; settings: Settings; expected: Settings }
+  | { op: 'workspace_access'; id: string; alias: string; expected_revision: string; mode: WorkspaceAccess }
   | { op: 'hide_agent' | 'remove_agent'; id: string }
   | { op: 'start_dm'; agent_id: string };
 export type Request = { op: 'session' | 'begin_login' | 'open_login' | 'poll_login' | 'cancel_login' }

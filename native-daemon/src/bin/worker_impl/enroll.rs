@@ -57,6 +57,8 @@ struct Options {
     claude_env_file: String,
     context_file: String,
     workspace_read: bool,
+    #[serde(deserialize_with = "agent_social_runtime::explicit_workspace_full")]
+    workspace_full: bool,
 }
 
 fn private_credential(path: &Path, repo: &Path, directory: &Path) -> Result<String, SetError> {
@@ -115,9 +117,8 @@ pub(crate) fn manage(
         {
             return Err(SetError::Invalid);
         }
-        let state = State::open(directory).map_err(|_| SetError::State)?;
         return management::access(
-            &state,
+            directory,
             base,
             owner,
             request.options.get(),
@@ -143,7 +144,12 @@ pub(crate) fn manage(
     {
         return Err(SetError::Invalid);
     }
-    check_enrollment_support(&options.harness, options.workspace_read).map_err(Enrollment)?;
+    let access = check_enrollment_support(
+        &options.harness,
+        options.workspace_read,
+        options.workspace_full,
+    )
+    .map_err(Enrollment)?;
     if !options.claude.is_empty()
         || !options.claude_env_file.is_empty()
         || !options.context_file.is_empty()
@@ -314,11 +320,6 @@ pub(crate) fn manage(
         return Err(Enrollment(Rejection::BaselineInvalid));
     }
     let checkout = directory.join(format!("worktree-{alias}"));
-    let access = if options.workspace_read {
-        "workspace-read"
-    } else {
-        "read-only"
-    };
     if let Some(record) = existing {
         if !request.reuse
             || record["id"] != alias.as_str()
@@ -354,7 +355,7 @@ pub(crate) fn manage(
             return Err(Enrollment(Rejection::HarnessMismatch));
         }
         if record["workspaceRead"].as_bool().unwrap_or(false) != options.workspace_read
-            || record["workspaceFull"] == true
+            || (record["workspaceFull"] == true) != options.workspace_full
             || !matches!(
                 record["workspaceAccess"].as_str(),
                 None | Some("" | "read-only")
@@ -434,6 +435,9 @@ pub(crate) fn manage(
             "baseline":baseline, "branch":branch, "apiOrigin":base, "senderId":owner, "topicId":options.topic_id,
             "connectionId":options.connection_id, "deviceId":options.device_id, "credentialFile":options.credential_file,
             "harness":harness, "workspaceRead":options.workspace_read});
+        if options.workspace_full {
+            record["workspaceFull"] = json!(true);
+        }
         record
             .as_object_mut()
             .unwrap()
@@ -556,14 +560,14 @@ fn baseline_error(error: std::io::Error) -> SetError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[cfg(target_os = "macos")]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    #[cfg(target_os = "macos")]
-    fn committed_repo(repo: &Path) {
+    #[cfg(unix)]
+    pub(crate) fn committed_repo(repo: &Path) {
         for args in [
             &["init", "-q", "--template=", "-b", "main"][..],
             &[
@@ -921,6 +925,129 @@ mod tests {
             provider,
         );
         assert_eq!(result.unwrap()["baseline"], "main");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn jcode_full_enrollment_preserves_exact_access_on_pending_and_registered_retries() {
+        use axum::{Json, Router, extract::Request};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
+        const TOPIC: &str = "topic_0123456789abcdef0123456789abcdef";
+        const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
+        let router = Router::new().fallback(|request: Request| async move {
+            assert_eq!(request.method(), "GET");
+            let value = match request.uri().path() {
+                "/v1/agent/status" => json!({"actor":{"type":"agent","id":CONNECTION,"topic_id":TOPIC,
+                    "scopes":["topic.read","conversation.read","message.send","event.read","event.ack"]}}),
+                path if path == format!("/v1/topics/{TOPIC}") => json!({"id":TOPIC,"state":"open","participant":true}),
+                "/v1/agent/events/status" => json!({"subscribed":true,"types":["topic.message.created"],
+                    "checkpoint":URL_SAFE_NO_PAD.encode(format!("{CONNECTION}:0")),
+                    "checkpoint_sequence":0,"expired_through":0,"webhook_configured":false}),
+                path => panic!("unexpected enrollment route: {path}"),
+            };
+            ([(ipc::ACTOR, "agent")], Json(value))
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("runtime");
+        let repo = root.join("project");
+        for folder in [&directory, &repo] {
+            fs::DirBuilder::new().mode(0o700).create(folder).unwrap();
+        }
+        committed_repo(&repo);
+        let provider = root.join("provider.env");
+        let token = root.join("agent.token");
+        fs::write(
+            &provider,
+            "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1",
+        )
+        .unwrap();
+        fs::write(&token, format!("as_a_{}", URL_SAFE_NO_PAD.encode([0; 32]))).unwrap();
+        for file in [&provider, &token] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let deadline = Utc::now() + chrono::TimeDelta::minutes(1);
+        let run = |action: &str, harness: &str, read: bool, full: bool| {
+            let mut body = json!({"action":action,"reuse":true,"options":{
+                "id":"calendar","description":"Answer questions","topicId":TOPIC,"repo":repo,
+                "harness":harness,"jcode":"/usr/bin/true","jcodeEnvFile":provider,"workspaceRead":read}});
+            if full {
+                body["options"]["workspaceFull"] = json!(true);
+            }
+            if action == "add" {
+                body["publishBefore"] = json!(deadline);
+                body["options"]["baseline"] = json!("main");
+                body["options"]["connectionId"] = json!(CONNECTION);
+                body["options"]["deviceId"] = json!("dev_0123456789abcdef0123456789abcdef");
+                body["options"]["credentialFile"] = json!(token);
+            }
+            manage(&directory, &base, OWNER, body.to_string().as_bytes())
+        };
+        for action in ["prepare", "add"] {
+            for (harness, read) in [("jcode", false), ("codex", true)] {
+                assert_eq!(
+                    run(action, harness, read, true),
+                    Err(Enrollment(Rejection::WorkspaceFullUnsupported))
+                );
+            }
+        }
+        let full = |action| run(action, "jcode", true, true);
+        assert_eq!(full("prepare").unwrap()["baseline"], "main");
+        assert!(registry::configs(&directory).unwrap().is_empty());
+        let receipt = full("add").unwrap();
+        assert_eq!(receipt["workspaceAccess"], "workspace-full");
+        assert_eq!(
+            receipt["workspace"],
+            json!(directory.join("worktree-calendar"))
+        );
+        let configs = registry::configs(&directory).unwrap();
+        assert_eq!(configs[0]["workspaceRead"], true);
+        assert_eq!(configs[0]["workspaceFull"], true);
+        assert!(configs[0].get("workspaceAccess").is_none());
+        assert!(configs[0].get("writeGrant").is_none());
+        let state = State::open(&directory).unwrap();
+        state
+            .write(c"managed-calendar.enrollment.json", &configs[0])
+            .unwrap();
+        state.write(c"managed-agents.json", &json!([])).unwrap();
+        for pending in [true, false] {
+            for action in ["prepare", "add"] {
+                for read in [true, false] {
+                    assert_eq!(
+                        run(action, "jcode", read, false),
+                        Err(Enrollment(Rejection::AccessMismatch))
+                    );
+                }
+            }
+            assert_eq!(full("prepare").unwrap()["enrollmentPending"], pending);
+            assert_eq!(full("add").unwrap(), receipt);
+            assert_eq!(registry::configs(&directory).unwrap(), configs);
+        }
+        let target = json!({"id":"calendar","connectionId":CONNECTION,"expectedRevision":0});
+        management::access(
+            &directory,
+            &base,
+            OWNER,
+            &target.to_string(),
+            "workspace-read",
+            deadline,
+        )
+        .unwrap();
+        let downgraded = registry::configs(&directory).unwrap();
+        assert!(downgraded[0].get("workspaceFull").is_none());
+        for action in ["prepare", "add"] {
+            assert_eq!(full(action), Err(Enrollment(Rejection::AccessMismatch)));
+        }
+        assert_eq!(registry::configs(&directory).unwrap(), downgraded);
+        server.abort();
     }
 
     #[cfg(target_os = "macos")]

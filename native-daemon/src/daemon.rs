@@ -113,7 +113,10 @@ impl IntoResponse for Failure {
                 "This Runtime does not support the selected harness. Use --harness jcode on Windows or choose jcode or codex on macOS."
             }
             "workspace_read_unsupported" => {
-                "Windows Agents do not support project file access. Omit --workspace-read to continue without file access."
+                "Windows Agents do not support workspace file access. Omit --workspace-read to continue without file access."
+            }
+            "workspace_full_unsupported" => {
+                "Read and write access requires Jcode on macOS. Only request --workspace-full on a supported device with the owner's permission."
             }
             "invalid_agent_harness" => {
                 "The Agent harness is unavailable or misconfigured. Check the executable and use only flags for the selected --harness."

@@ -1,4 +1,4 @@
-use super::{AgentKey, Failure, StatusCode, ipc, runtime_unavailable, valid_id};
+use super::{AgentKey, Failure, Grant, StatusCode, enrollment, ipc, runtime_unavailable, valid_id};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -35,15 +35,59 @@ pub(super) struct WorkerEntry {
     alias: String,
     pub(super) settings: Option<Value>,
     pub(super) binding: Option<Value>,
+    workspace: Option<Workspace>,
     #[serde(default)]
     pub(super) token: String,
     #[serde(default)]
     pub(super) runnable: bool,
 }
 
+#[derive(Deserialize)]
+struct Workspace {
+    owner: String,
+    available: bool,
+    path: PathBuf,
+    mode: String,
+    access: String,
+    harness: String,
+    revision: u64,
+}
+
 impl WorkerEntry {
     pub(super) fn key(&self) -> AgentKey {
         (self.base.clone(), self.id.clone())
+    }
+
+    pub(super) fn inspector_workspace(&self, owner: &str, grant: &Grant) -> Option<Value> {
+        let workspace = self.workspace.as_ref()?;
+        let binding = self.binding.as_ref()?;
+        let device = &grant.device.as_ref()?.id;
+        if workspace.owner != owner
+            || grant.id != self.id
+            || grant.revoked_at.is_some()
+            || grant.expires_at? <= chrono::Utc::now()
+            || !valid_id(device, "dev_")
+            || !valid_id(&grant.topic_id, "topic_")
+            || !enrollment::valid_alias(&self.alias)
+            || binding["AgentID"] != self.alias
+            || binding["ConnectionID"] != self.id
+            || binding["DeviceID"] != *device
+            || binding["TopicID"] != grant.topic_id
+            || !workspace.path.is_absolute()
+            || !workspace.path.ends_with(format!("worktree-{}", self.alias))
+        {
+            return None;
+        }
+        let capability = match workspace.harness.as_str() {
+            "jcode" if cfg!(target_os = "macos") => "full",
+            "codex" if cfg!(target_os = "macos") => "read",
+            _ => "none",
+        };
+        Some(serde_json::json!({
+            "alias": self.alias, "deviceId": device, "path": workspace.path,
+            "mode": workspace.mode, "access": workspace.access, "harness": workspace.harness,
+            "revision": workspace.revision.to_string(), "available": workspace.available, "capability": capability,
+        }))
     }
 }
 
@@ -114,8 +158,14 @@ impl WorkerProgram {
         }
     }
 
-    pub(super) async fn inventory(&self) -> Result<Inventory, Failure> {
-        let output = self.call(&["roster"], None).await?;
+    pub(super) async fn inventory(
+        &self,
+        inspector: Option<(&str, &str)>,
+    ) -> Result<Inventory, Failure> {
+        let output = match inspector {
+            Some((base, owner)) => self.call(&["roster", base, owner], None).await?,
+            None => self.call(&["roster"], None).await?,
+        };
         if !output.status.success() {
             return Err(runtime_unavailable());
         }
@@ -196,6 +246,7 @@ impl WorkerProgram {
                 StatusCode::BAD_REQUEST,
                 "invalid_jcode_env_file",
             )),
+            Some(7) => Err(Failure::new(StatusCode::CONFLICT, "settings_changed")),
             _ => Err(unconfirmed()),
         }
     }

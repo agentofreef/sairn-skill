@@ -140,6 +140,13 @@ pub(crate) fn runnable(
 }
 
 pub(crate) fn roster(state: &Path) -> Result<Value, RegistryError> {
+    roster_for(state, None)
+}
+
+pub(crate) fn roster_for(
+    state: &Path,
+    inspector: Option<(&str, &str)>,
+) -> Result<Value, RegistryError> {
     let state = State::open(state)?;
     let guard = state.snapshot_guard().map_err(|_| RegistryError::State)?;
     let configs = state.configs()?;
@@ -181,6 +188,34 @@ pub(crate) fn roster(state: &Path) -> Result<Value, RegistryError> {
         return Err(RegistryError::State);
     }
     drop(guard);
+    if let Some((base, owner)) = inspector {
+        for ((_, config), entry) in configs.iter().zip(&mut entries) {
+            if config.device_id.is_empty()
+                || entry["base"] != base
+                || config.sender_id != owner
+                || config.baseline.is_empty()
+                || !matches!(config.harness.as_str(), "jcode" | "codex")
+                || config.access() == "read-write"
+            {
+                continue;
+            }
+            let checkout = state.workspace(config);
+            let repo = Path::new(&config.repo);
+            let key = ipc::standalone_repo_key(base, owner, &config.topic_id, &config.id);
+            let standalone = repo.ends_with(Path::new("agent-repositories").join(key));
+            let available = super::worker_worktree::checkout_available(
+                repo,
+                &config.baseline,
+                &checkout,
+                &config.branch,
+            );
+            entry["workspace"] = json!({
+                "owner":owner, "revision":config.revision, "available":available,
+                "path":checkout, "mode":if standalone { "standalone" } else { "project" },
+                "access":config.access(), "harness":config.harness,
+            });
+        }
+    }
     collect_tokens(
         &mut entries,
         paths,
@@ -374,12 +409,16 @@ impl State {
         Some(runtime)
     }
 
-    fn view(&self, config: &ManagedConfig, now: DateTime<Utc>) -> Value {
-        let workspace = if config.baseline.is_empty() {
+    fn workspace(&self, config: &ManagedConfig) -> PathBuf {
+        if config.baseline.is_empty() {
             PathBuf::from(&config.repo)
         } else {
             self.path.join(format!("worktree-{}", config.id))
-        };
+        }
+    }
+
+    fn view(&self, config: &ManagedConfig, now: DateTime<Utc>) -> Value {
+        let workspace = self.workspace(config);
         let (mut status, mut online, mut ready, mut last_seen) =
             ("configured".to_owned(), false, false, None);
         let worker_lock = format!("managed-{}.worker-lock.json", config.id);

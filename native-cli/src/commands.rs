@@ -194,13 +194,13 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent workspace",
         "",
-        "repo=DIR current-project workspace-read",
+        "repo=DIR current-project workspace-read workspace-full harness=jcode|codex",
         Action::Workspace,
     ),
     command(
         "agent create",
         "",
-        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR baseline=BRANCH workspace-read harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
+        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR baseline=BRANCH workspace-read workspace-full harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
         Action::CreateAgent,
     ),
     command(
@@ -238,7 +238,7 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent access",
         "",
-        "id=SLUG mode=read-only|workspace-read|workspace-full state-dir=DIR",
+        "id=SLUG mode=workspace-read|workspace-full revoke state-dir=DIR",
         Action::ManagedAgent(ACCESS_AGENT),
     ),
     managed_agent("agent runtime pause", PAUSE_AGENT),
@@ -350,8 +350,6 @@ fn help(group: &str) -> Reply {
                 || matches!(spec.action, Action::CreateTopic)
                     && (option == "title=TEXT" || option.starts_with("visibility="))
                 || matches!(spec.action, Action::CreateInvite) && option.starts_with("kind=")
-                || matches!(spec.action, Action::ManagedAgent(ACCESS_AGENT))
-                    && option.starts_with("mode=")
                 || matches!(spec.action, Action::CreateAgent)
                     && matches!(option, "description=TEXT" | "topic-id=TOPIC_ID")
                 || option == "body-file=FILE" && matches!(spec.action, Action::SetAgentSettings)
@@ -364,18 +362,24 @@ fn help(group: &str) -> Reply {
         }
         let description = match spec.action {
             Action::OperatorRead("/local/v1/bindings") => {
-                "For the configured API origin. No bearer is sent."
+                "For the configured API origin, not filtered by Human. No bearer is sent."
             }
             Action::OperatorRead(LOCAL_MODEL) => {
                 "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure in Desktop: Overview → Model configuration → Get model list; select a model and save. Testing is a separate action."
             }
+            Action::OperatorRead("/local/v1/runtime") => {
+                "No bearer is sent. In raw JSON, legacy workspaceAccess 'read-only' means NO file access. Only workspace-read and workspace-full grant file access."
+            }
             Action::OperatorRead(_) => "No bearer is sent.",
+            Action::Get(AGENT_CONNECTIONS) => {
+                "One live page of grants in items[]. While has_more is true, pass next_cursor as --cursor."
+            }
             Action::Get(HUMAN_INBOX) => "Explicit tokens and Agent-only mode are not supported.",
             Action::Workspace => {
-                "Use --current-project only when the user means the project containing this folder. Pass the returned project_root to agent create --repo. Without a project, a separate workspace is planned. This local preview does not verify commits, sign in or grant access."
+                "Use --current-project only when the user means the project containing this folder. Pass the returned project_root to agent create --repo. A project starts from a separate copy of committed files; otherwise the workspace starts empty. This local preview does not verify commits, sign in or grant access."
             }
             Action::CreateAgent => workspace::HELP,
-            Action::ManagedAgent(ACCESS_AGENT) => "Full worktree access is Jcode-only.",
+            Action::ManagedAgent(ACCESS_AGENT) => workspace::CHANGE_HELP,
             Action::RemoveAgent => "Detaches the local Worker and removes the roster entry.",
             Action::SetAgentSettings => {
                 "Replace local settings with a JSON object that includes the previous settings in expected."
@@ -395,6 +399,16 @@ fn help(group: &str) -> Reply {
         };
         if !description.is_empty() {
             let _ = writeln!(text, "\n{description}");
+        }
+        if matches!(spec.action, Action::Workspace | Action::CreateAgent) {
+            let _ = writeln!(text, "\n{}", workspace::ACCESS_HELP);
+        }
+        if matches!(
+            spec.action,
+            Action::OperatorRead("/local/v1/runtime" | "/local/v1/bindings")
+                | Action::ManagedAgent(ACCESS_AGENT)
+        ) {
+            let _ = writeln!(text, "\n{}", workspace::BINDING_HELP);
         }
         if cfg!(windows) && spec.action.managed_write() {
             text.push_str("\nRequires a local Daemon with managed Agent control enabled.\n");
@@ -519,9 +533,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     }
     if matches!(spec.action, Action::Workspace) {
         let plan = workspace::Plan::select(&options)?;
-        let mut preview = json!({"preview":true});
-        plan.describe(&mut preview);
-        return Ok(Reply::Json(preview));
+        return Ok(Reply::Json(plan.preview()));
     }
     let wire = if style.prompt {
         Wire::Prompt
@@ -549,9 +561,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         }
         Action::CreateAgent => {
             let project = options.contains_key("repo");
-            let plan = workspace::Plan::select(&options)
+            let plan = workspace::Plan::for_creation(&options)
                 .map_err(|error| error.registration("workspace_selection", project, None))?;
-            let fields = create_agent_options(&options)
+            let fields = create_agent_options(&options, &plan)
                 .map_err(|error| error.registration("agent_configuration", project, None))?;
             enrollment = Some((plan, fields));
             let mut call = Call::new(Method::POST, CREATE_AGENT, Wire::Json);
@@ -691,8 +703,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 verified_owner(&mut daemon, &scope).await?;
             }
             let mut reply = if let Some((plan, mut fields)) = enrollment {
+                let version = info["version"].as_str();
                 let diagnostic = |error: Error, stage| {
-                    error.registration(stage, plan.project.is_some(), info["version"].as_str())
+                    error.registration(stage, plan.project.is_some(), version)
                 };
                 if !style.json {
                     eprintln!("{}", plan.summary());
@@ -712,8 +725,10 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 }
                 call.body = json!({"options": fields}).to_string().into_bytes();
                 let result = daemon.request(&scope, call).await
-                    .map_err(|error| diagnostic(error, "registration"))?;
-                let mut receipt = result.into_json().and_then(|value| create_agent_receipt(value, &options))
+                    .map_err(|error| error.registration_request(
+                        plan.project.is_some(), options.contains_key("workspace-full"), version,
+                    ))?;
+                let mut receipt = result.into_json().and_then(|value| create_agent_receipt(value, &options, &plan))
                     .map_err(|error| diagnostic(error, "verify_receipt"))?;
                 plan.describe(&mut receipt);
                 Reply::Json(receipt)
@@ -731,11 +746,20 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {
                     Action::ManagedAgent(ACCESS_AGENT) => {
-                        let value = reply.into_json()?;
-                        if value != json!({"id":managed_slug(&options)?,"workspace_access":options["mode"]}) {
+                        let mut value = reply.into_json()?;
+                        if value != json!({"id":managed_slug(&options)?,"workspace_access":workspace::change_mode(&options)?}) {
                             return Err(Error::unconfirmed());
                         }
+                        if options.contains_key("revoke") {
+                            value["workspace_access"] = Value::Null;
+                            value["workspace_access_revoked"] = json!(true);
+                        }
                         Reply::Json(value)
+                    }
+                    Action::OperatorRead("/local/v1/runtime") if !style.json => {
+                        let mut status = reply.into_json()?;
+                        workspace::describe_status(&mut status);
+                        Reply::Json(status)
                     }
                     Action::Sync => sync_report(reply.into_json()?, &scope, style.prompt)?,
                     Action::Get("/v1/me" | "/v1/agent/status") if !style.prompt => {
@@ -790,14 +814,7 @@ fn managed_agent_call(route: &str, options: &Options<'_>) -> Result<Call> {
     let mut call = Call::new(Method::POST, route, Wire::Json);
     let mut body = json!({"options": {"id": slug}});
     call.success_status = if route == ACCESS_AGENT {
-        let mode = options
-            .get("mode")
-            .copied()
-            .filter(|mode| matches!(*mode, "read-only" | "workspace-read" | "workspace-full"))
-            .ok_or_else(|| {
-                Error::usage("Use --mode read-only, workspace-read, or workspace-full.")
-            })?;
-        body["mode"] = json!(mode);
+        body["mode"] = json!(workspace::change_mode(options)?);
         Some(StatusCode::OK)
     } else {
         Some(StatusCode::NO_CONTENT)
@@ -806,7 +823,7 @@ fn managed_agent_call(route: &str, options: &Options<'_>) -> Result<Call> {
     Ok(call)
 }
 
-fn create_agent_options(options: &Options<'_>) -> Result<Value> {
+fn create_agent_options(options: &Options<'_>, plan: &workspace::Plan) -> Result<Value> {
     let id = managed_slug(options)?;
     let flag = |name| options.get(name).copied();
     let description = flag("description")
@@ -820,27 +837,19 @@ fn create_agent_options(options: &Options<'_>) -> Result<Value> {
     let topic = flag("topic-id")
         .filter(|value| prefixed_id(value, "topic_"))
         .ok_or_else(|| Error::usage("Supply a canonical Topic ID with --topic-id."))?;
-    let harness = flag("harness").unwrap_or("jcode");
-    if cfg!(windows) && harness == "codex" {
-        return Err(Error::new(
-            2,
-            "agent_harness_unsupported",
-            "Windows Agents support Jcode only. Use --harness jcode or register the Codex Agent on macOS.",
-        ));
-    }
-    let workspace_read = options.contains_key("workspace-read");
-    let (env_flag, env_field, other_flags) = match harness {
-        "jcode" => (
+    let harness = plan.harness;
+    let (env_flag, env_field, other_flags) = if harness == "jcode" {
+        (
             "jcode-env-file",
             "jcodeEnvFile",
             ["codex", "codex-env-file"],
-        ),
-        "codex" => (
+        )
+    } else {
+        (
             "codex-env-file",
             "codexEnvFile",
             ["jcode", "jcode-env-file"],
-        ),
-        _ => return Err(Error::usage("--harness must be jcode or codex.")),
+        )
     };
     if other_flags.iter().any(|other| options.contains_key(other)) {
         return Err(Error::usage("Harness flags must match --harness."));
@@ -887,7 +896,8 @@ fn create_agent_options(options: &Options<'_>) -> Result<Value> {
         ),
     };
     let mut fields = json!({"id":id,"name":flag("name").map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id),
-        "description":description,"topicId":topic,"harness":harness,"workspaceRead":workspace_read});
+        "description":description,"topicId":topic,"harness":harness});
+    plan.set_access_options(&mut fields);
     fields[harness] = json!(executable);
     fields[env_field] = provider;
     if let Some(baseline) = flag("baseline") {
@@ -951,7 +961,18 @@ fn harness_executable(program: &str) -> Option<PathBuf> {
     })
 }
 
-fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Value> {
+fn create_agent_receipt(
+    mut value: Value,
+    options: &Options<'_>,
+    plan: &workspace::Plan,
+) -> Result<Value> {
+    if value["workspace_access"] != plan.wire_access() {
+        return Err(Error::new(
+            7,
+            "request_unconfirmed",
+            "The Runtime did not confirm the requested workspace access. Verify the signed-in Human's grant and local binding as described in 'sairn help agent access' before retrying.",
+        ));
+    }
     let matches_id = |field: &str, prefix| {
         value[field]
             .as_str()
@@ -959,13 +980,7 @@ fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Value
     };
     if value["id"].as_str() != options.get("id").copied()
         || value["topic_id"].as_str() != options.get("topic-id").copied()
-        || value["harness"].as_str() != Some(options.get("harness").copied().unwrap_or("jcode"))
-        || value["workspace_access"]
-            != if options.contains_key("workspace-read") {
-                "workspace-read"
-            } else {
-                "read-only"
-            }
+        || value["harness"] != plan.harness
         || !matches_id("connection_id", "agtc_")
         || !matches_id("device_id", "dev_")
         || options
@@ -1364,6 +1379,27 @@ fn sync_report(value: Value, scope: &Scope, prompt: bool) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_description_preserves_the_windows_no_access_receipt() {
+        let plan = workspace::Plan::select(&Options::new()).unwrap();
+        assert_eq!(plan.wire_access(), "read-only");
+        let mut fields = json!({});
+        plan.set_access_options(&mut fields);
+        assert_eq!(fields, json!({"workspaceRead":false}));
+        let mut receipt = json!({"workspace_access":"read-only"});
+        plan.describe(&mut receipt);
+        assert_eq!(receipt["workspace_access"], "read-only");
+        assert!(receipt.get("workspace_access_required").is_none());
+        if cfg!(windows) {
+            assert!(
+                receipt["workspace_summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not support file access")
+            );
+        }
+    }
 
     #[test]
     fn inbox_list_uses_saved_human_scope_and_paging() {

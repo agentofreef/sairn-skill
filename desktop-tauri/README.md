@@ -14,6 +14,16 @@ Within the signed-in workspace, closing an unconfirmed Agent removal dialog does
 
 In **Devices**, select an Agent and use **Expand editor** to edit its introduction. It can be blank or a single paragraph of up to 500 characters. **Join into one paragraph** replaces pasted line breaks and tabs with spaces in the draft. Jcode includes the introduction in each model request. Turning off automatic replies keeps the selected reply scope and does not change access. Choose **Save settings** or press ⌘S on macOS or Ctrl+S on Windows to apply edits.
 
+### Working directory on this device
+
+With Desktop and Runtime 0.2.66 or newer, select the Agent in **Devices** to see and copy its local path. A project uses a dedicated Git worktree, not the original checkout. Without a project the Agent gets a separate, initially empty worktree that survives across conversations. Only the matching account and local binding can show the path. Being online means the Agent can receive messages, not that it can access files.
+
+Use **Change access** to choose **Read-only** or **Read/write** and confirm for this Agent. On macOS, Jcode works only in its own copy; Codex can only read committed files, not uncommitted changes. Windows does not support file access. **Not granted** means the Agent cannot access files. Older configurations stay that way until you explicitly grant access.
+
+To stop file access, choose **Revoke file access** and confirm. This works even if the directory is unavailable. It does not delete files or disconnect the Agent. Changing or revoking access requires an online connection and a verified device binding.
+
+Only your requests as the owner in a direct message or the linked Topic can use files. Other participants may see replies in that Topic, including file contents. Use a direct message for private information.
+
 ## Model configuration
 
 After signing in, use **Model configuration** near the top of **Overview**. Choose OpenAI-compatible or Anthropic, enter the HTTPS service URL and API key, and select **Get model list**. Choose a model returned by that connection, then **Save and apply**. The model selector is populated from the provider, not a list of hardcoded model IDs or a free-text field. Changing the protocol, URL or entered key requires fetching a matching list again.

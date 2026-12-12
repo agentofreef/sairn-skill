@@ -9,7 +9,7 @@ use url::{Host, Url, form_urlencoded};
 
 use crate::client::{
     Client, ClientError, MODEL_CATALOG_ROUTE, MODEL_CHECK_ROUTE, MODEL_ROUTE, ScopedClient,
-    UNREAD_ROUTE, invalid_response,
+    UNREAD_ROUTE, WORKSPACE_ACCESS_ROUTE, invalid_response,
 };
 
 const SETTINGS: &str = "/local/v1/agents";
@@ -112,6 +112,7 @@ enum Operation {
         connection: ManualProvider,
     },
     Settings,
+    WorkspaceAccess(WorkspaceChange),
     SaveSettings {
         id: String,
         settings: AgentSettings,
@@ -123,6 +124,44 @@ enum Operation {
     RemoveAgent {
         id: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceChange {
+    id: String,
+    alias: String,
+    expected_revision: String,
+    mode: String,
+}
+
+impl WorkspaceChange {
+    fn payload(&self) -> Result {
+        checked_id(&self.id, "agtc_")?;
+        let revision = self
+            .expected_revision
+            .parse::<u64>()
+            .map_err(|_| invalid())?;
+        if revision.to_string() != self.expected_revision
+            || self.alias.len() > 40
+            || !self
+                .alias
+                .starts_with(|letter: char| letter.is_ascii_lowercase())
+            || !self.alias.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
+            })
+            || !matches!(
+                self.mode.as_str(),
+                "read-only" | "workspace-read" | "workspace-full"
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(json!({
+            "options": {"id":self.alias, "connectionId":self.id, "expectedRevision":revision},
+            "mode":self.mode,
+        }))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -765,7 +804,34 @@ impl Desktop {
                     .await?,
                 connection.key.as_deref(),
             ),
-            Settings => client.request("GET", SETTINGS, false, None).await,
+            Settings => {
+                match client
+                    .request("GET", "/local/v1/agents/inspector", false, None)
+                    .await
+                {
+                    Err(error) if error.status == 404 && error.code == "not_found" => {
+                        client.request("GET", SETTINGS, false, None).await
+                    }
+                    result => result,
+                }
+            }
+            WorkspaceAccess(change) => {
+                if snapshot {
+                    return Err(invalid());
+                }
+                let receipt = client
+                    .request(
+                        "POST",
+                        WORKSPACE_ACCESS_ROUTE,
+                        false,
+                        Some(change.payload()?),
+                    )
+                    .await?;
+                if receipt != json!({"id":change.alias, "workspace_access":change.mode}) {
+                    return Err(invalid_response());
+                }
+                Ok(receipt)
+            }
             SaveSettings {
                 id,
                 settings,

@@ -13,6 +13,7 @@ import type { Locale, Translate } from './locale';
 import { agentPresence, authorization, introductionLimit, validSettings, type Agent, type Settings } from './model';
 import type { Desktop, View } from './state';
 import { copyText, Identity, Notice } from './ui';
+import { WorkspacePanel } from './workspace';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
 export type LeaveDevice = (leave: () => void, opener: HTMLButtonElement) => void;
@@ -313,7 +314,7 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
   const [hideNotice, setHideNotice] = useState('');
   const [removalCheck, setRemovalCheck] = useState<'checking' | 'unconfirmed' | Agent>();
   const [settingsActivity, setSettingsActivity] = useState<SettingsActivity>('idle');
-  const [pendingAction, setPendingAction] = useState<RosterAction>();
+  const [pendingAction, setPendingAction] = useState<RosterAction | 'workspace_access'>();
   const inFlight = useRef(false);
   const removalTrigger = useRef<HTMLButtonElement>(null);
   const removalClose = useRef<HTMLButtonElement>(null);
@@ -410,10 +411,6 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
         <dt>{t('authorization')}</dt>
         <dd className="inspector-auth-pill" data-tone={authTone}>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</dd>
       </HStack>
-      {agent.workPath && <HStack className="inspector-workpath" gap={2} align="center">
-        <dt>{t('workspace')}</dt>
-        <dd><code>{agent.workPath}</code></dd>
-      </HStack>}
     </dl>
     {agent.description && (access !== 'active' || !settings) && <p className="inspector-readonly-desc">{agent.description}</p>}
   </section>;
@@ -511,6 +508,9 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
     <main className="inspector-scroll">
       <article className="inspector-column inspector-body">
         {summary}
+        <WorkspacePanel desktop={desktop} view={view} agent={agent} name={name} translate={t}
+          editing={settingsActivity === 'dirty'} blocked={saving || pendingAction !== undefined}
+          pending={pendingAction === 'workspace_access'} onPending={busy => setPendingAction(busy ? 'workspace_access' : undefined)} />
         {editor ?? (agent.revoked || access === 'expired' ? <section className="inspector-card">
           <div className="inspector-action-row">
             <div className="inspector-action-copy">
@@ -543,7 +543,8 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
     {footer}
   </div>;
 
-  return access === 'active' && settings ? <SettingsForm current={settings} id={agent.id} desktop={desktop} t={t} reportActivity={setSettingsActivity} layout={layout} /> : layout();
+  return access === 'active' && settings ? <SettingsForm current={settings} id={agent.id} desktop={desktop} t={t}
+    locked={pendingAction !== undefined} reportActivity={setSettingsActivity} layout={layout} /> : layout();
 }
 
 function sameSettings(left: Settings, right: Settings) {
@@ -551,14 +552,15 @@ function sameSettings(left: Settings, right: Settings) {
     left.replyPolicy === right.replyPolicy && left.lazyLoading === right.lazyLoading && left.contextMessages === right.contextMessages;
 }
 
-function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
-  current: Settings; id: string; t: Translate; desktop: Desktop; reportActivity: (activity: SettingsActivity) => void;
+function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout }: {
+  current: Settings; id: string; t: Translate; desktop: Desktop; locked: boolean; reportActivity: (activity: SettingsActivity) => void;
   layout: (editor: ReactNode, footer: ReactNode) => ReactNode;
 }) {
   const [draft, setDraft] = useState<{ base: Settings; values: Settings; stale?: boolean }>();
   const [notice, setNotice] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const busy = saving || locked;
   const [expanded, setExpanded] = useState(false);
   const submitting = useRef(false);
   const nameInput = useRef<HTMLInputElement>(null);
@@ -581,14 +583,14 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const valid: boolean = validSettings(values);
   const changed = draft !== undefined;
   const stale = draft !== undefined && (draft.stale || !sameSettings(draft.base, current));
-  const canSave = valid && changed && !stale;
+  const canSave = valid && changed && !stale && !busy;
   const invalidName = !valid && !validSettings({ ...current, name: values.name });
   const invalidIntro = !valid && !validSettings({ ...current, introduction: values.introduction });
   const invalidContext = !valid && !validSettings({ ...current, contextMessages: values.contextMessages });
-  const status = busy ? 'settingsSaving' : stale ? 'settingsDraftConflict' : !valid ? 'settingsInvalid'
+  const status = saving ? 'settingsSaving' : stale ? 'settingsDraftConflict' : !valid ? 'settingsInvalid'
     : notice || (changed ? 'settingsSaveReady' : 'settingsUnchanged');
   const statusTone = stale || !valid || notice === 'actionUnavailable' ? 'attention' : notice === 'saved' ? 'success' : changed ? 'dirty' : 'idle';
-  const activity = busy ? 'saving' : changed ? 'dirty' : 'idle';
+  const activity = saving ? 'saving' : changed ? 'dirty' : 'idle';
   useLayoutEffect(() => {
     reportActivity(activity);
     return () => reportActivity('idle');
@@ -610,19 +612,19 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const editor = <form id={form} className="inspector-card settings-form" data-expanded={expanded} aria-label={t('agentSettings')} onKeyDown={event => {
     if (event.key.toLowerCase() !== 's' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
     event.preventDefault();
-    if (canSave && !busy) event.currentTarget.requestSubmit();
+    if (canSave) event.currentTarget.requestSubmit();
   }} onSubmit={event => {
     event.preventDefault();
     if (!canSave || submitting.current) return;
     submitting.current = true;
-    setBusy(true);
+    setSaving(true);
     setNotice('');
     void desktop.deviceAction({ op: 'save_settings', id, settings: values, expected: current }).then(error => {
       if (!error) setDraft(undefined);
       else if (error === 'settingsChanged') setDraft(draft => draft && { ...draft, stale: true });
       setNotice(error || 'saved');
     })
-      .finally(() => { submitting.current = false; setBusy(false); });
+      .finally(() => { submitting.current = false; setSaving(false); });
   }}>
     {stale && <HStack className="inspector-stale-bar" gap={2} align="center" wrap="wrap">
       <button
@@ -780,9 +782,9 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
           form={form}
           className="topic-btn topic-btn-primary"
           aria-keyshortcuts="Meta+S Control+S"
-          disabled={!canSave || busy}
+          disabled={!canSave}
         >
-          {t(busy ? 'settingsSaving' : 'save')}
+          {t(saving ? 'settingsSaving' : 'save')}
         </button>
       </HStack>
     </HStack>

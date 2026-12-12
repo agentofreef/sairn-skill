@@ -29,6 +29,8 @@ After an update, verify both installed Skills (`sairn` and `sairn-init`) in the 
 
 For Kit 0.2.65 and newer also verify `sairn help topic invite create` and `sairn help agent workspace` locally. Check the installed `sairn` Skill covers both workflows. Do not register an Agent or issue an invitation to test an update.
 
+For Kit 0.2.66 and newer, check `sairn help agent access` for `workspace-read`, `workspace-full` and the separate `--revoke` action. Verify the installed `sairn` Skill explains both permissions. Do not change an Agent's file access during setup or update.
+
 ## Model configuration handoff
 
 After setup and `sairn auth login`, direct the Human to **Overview → Model configuration** in Desktop. The flow is **OpenAI-compatible or Anthropic → service URL and API key → Get model list → choose a returned model → Save and apply**. It also shows the provider source, effective Jcode model and connection status. Fetching models does not apply the draft or test inference; **Test current model** explicitly sends a real test prompt to the saved provider. Do not ask the Human to type a model ID, ask for credentials in chat, configure a provider, fetch a catalog, or run inference as part of install or sign-in.

@@ -32,6 +32,7 @@ case "$4" in
     diagnostic) printf '%s' "$body"; printf '/private/stderr as_a_secret' >&2; exit 2 ;;
     unconfirmed) printf '%s' "$body"; exit 1 ;;
     missing) exit 3 ;;
+    changed) exit 7 ;;
     *) exit 1 ;;
 esac
 "#;
@@ -153,6 +154,12 @@ async fn management_preserves_output_and_exit_codes() {
             code
         );
     }
+    let conflict = worker
+        .manage(BASE, "changed", b"null".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(conflict.code, "settings_changed");
 }
 
 #[tokio::test]
@@ -215,6 +222,12 @@ async fn only_known_worker_rejections_produce_specific_ipc_diagnostics() {
             400,
             "workspace_read_unsupported",
             "--workspace-read",
+        ),
+        (
+            WorkspaceFullUnsupported,
+            400,
+            "workspace_full_unsupported",
+            "--workspace-full",
         ),
         (
             InvalidCodexEnvFile,

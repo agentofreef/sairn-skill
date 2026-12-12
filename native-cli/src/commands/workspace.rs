@@ -4,19 +4,129 @@ use std::process::{Command, Stdio};
 
 pub(super) const HELP: &str =
     "Without --repo, use a separate, empty workspace. No files from this folder are included.
-For a specific project, use --repo DIR with its main Git folder. Only committed files are copied.
-The Agent uses conversation context only unless you explicitly grant --workspace-read.
-Preview without registering: sairn agent workspace [--current-project | --repo DIR] --json
-Jcode uses device model settings unless --jcode-env-file pins a private file.
-Windows supports Jcode with conversations only. Codex and project reading require macOS.";
+For a project, use --repo DIR with its main Git folder. Only committed files are copied. --baseline requires --repo.
+Preview without registering: sairn agent workspace [--current-project | --repo DIR] [--workspace-read | --workspace-full] --json
+Jcode uses device model settings unless --jcode-env-file pins a private file.";
+
+pub(super) const ACCESS_HELP: &str =
+    "On macOS, agent create requires exactly one owner-authorized file permission, with or without --repo:
+  --workspace-read  Read files without edits. Codex can only inspect bounded committed files.
+  --workspace-full  Read and write files in the Agent's own worktree (Jcode on macOS only).
+Preview may omit both flags to leave the choice pending. Registration never changes an existing Agent's access.
+File access applies only to the owner's requests in a private DM or the bound Topic.
+Windows Jcode has no file access; omit both flags on Windows.";
+
+pub(super) const CHANGE_HELP: &str =
+    "With the owner's authorization, specify exactly one of --mode or --revoke.
+On macOS, workspace-read permits inspection without edits (bounded committed files for Codex);
+workspace-full permits reads and writes in the Agent's own worktree (Jcode only).
+--revoke removes local file access without revoking the cloud grant. Windows cannot grant file access.
+Verify the same binding and workspace before and after the change. Never upgrade an old binding automatically.";
+
+pub(super) const BINDING_HELP: &str =
+    "Runtime status is global. A slug alone does not establish ownership.
+On the same API origin and Daemon, verify the saved Human with sairn auth status --json.
+Match one active grant from sairn agent connections --json (all pages) to sairn runtime bindings --json:
+id = ConnectionID, device.id = DeviceID, topic_id = TopicID for the intended Topic, AgentID = the local slug.
+Only then check agents[].id = AgentID in the output of sairn runtime status --json.
+If the match is missing or ambiguous, do not disclose paths or permissions or change access.";
+
+const NO_ACCESS_WIRE: &str = "read-only";
+
+pub(super) fn describe_status(status: &mut Value) {
+    if let Some(agents) = status.get_mut("agents").and_then(Value::as_array_mut) {
+        for agent in agents {
+            if agent["workspaceAccess"] == NO_ACCESS_WIRE {
+                agent["workspaceAccess"] = json!("No file access authorized");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    Full,
+}
+
+impl Access {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Read => "workspace-read",
+            Self::Full => "workspace-full",
+        }
+    }
+
+    fn supported(self) -> Result<Self> {
+        if cfg!(windows) {
+            return Err(Error::new(
+                2,
+                match self {
+                    Self::Read => "workspace_read_unsupported",
+                    Self::Full => "workspace_full_unsupported",
+                },
+                "Windows Jcode does not support file access. Neither workspace-read nor workspace-full is available.",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+pub(super) fn change_mode(options: &Options<'_>) -> Result<&'static str> {
+    let access = match (options.get("mode").copied(), options.contains_key("revoke")) {
+        (None, true) => return Ok(NO_ACCESS_WIRE),
+        (Some("workspace-read"), false) => Access::Read,
+        (Some("workspace-full"), false) => Access::Full,
+        _ => {
+            return Err(Error::usage(
+                "Choose exactly one: --mode workspace-read, --mode workspace-full, or --revoke to remove file access.",
+            ));
+        }
+    };
+    Ok(access.supported()?.name())
+}
 
 pub(super) struct Plan {
     pub(super) project: Option<PathBuf>,
-    read: bool,
+    pub(super) harness: &'static str,
+    access: Option<Access>,
 }
 
 impl Plan {
     pub(super) fn select(options: &Options<'_>) -> Result<Self> {
+        let access = match (
+            options.contains_key("workspace-read"),
+            options.contains_key("workspace-full"),
+        ) {
+            (false, false) => None,
+            (true, false) => Some(Access::Read),
+            (false, true) => Some(Access::Full),
+            (true, true) => {
+                return Err(Error::usage(
+                    "Choose --workspace-read or --workspace-full, not both.",
+                ));
+            }
+        };
+        let harness = match options.get("harness").copied() {
+            None | Some("jcode") => "jcode",
+            Some("codex") if cfg!(windows) => {
+                return Err(Error::new(
+                    2,
+                    "agent_harness_unsupported",
+                    "Windows Agents support Jcode only. Use --harness jcode or register the Codex Agent on macOS.",
+                ));
+            }
+            Some("codex") => "codex",
+            _ => return Err(Error::usage("--harness must be jcode or codex.")),
+        };
+        let access = access.map(Access::supported).transpose()?;
+        if access == Some(Access::Full) && (harness != "jcode" || !cfg!(target_os = "macos")) {
+            return Err(Error::new(
+                2,
+                "workspace_full_unsupported",
+                "--workspace-full requires Jcode on macOS. Codex supports only --workspace-read for bounded committed-file inspection.",
+            ));
+        }
         let project = match (options.get("repo"), options.contains_key("current-project")) {
             (Some(_), true) => {
                 return Err(Error::usage(
@@ -32,10 +142,9 @@ impl Plan {
             (None, true) => Some(project_root(Path::new("."), true)?),
             (None, false) => None,
         };
-        let read = options.contains_key("workspace-read");
-        if project.is_none() && (read || options.contains_key("baseline")) {
+        if project.is_none() && options.contains_key("baseline") {
             return Err(Error::usage(
-                "Choose the project with --repo before requesting file access or a branch. For a separate workspace, omit --workspace-read and --baseline.",
+                "--baseline requires a project selected with --repo.",
             ));
         }
         if options
@@ -44,28 +153,71 @@ impl Plan {
         {
             return Err(Error::usage("--baseline needs a local branch name."));
         }
-        if cfg!(windows) && read {
-            return Err(Error::new(
-                2,
-                "workspace_read_unsupported",
-                "Windows Agents currently use conversations only. Omit --workspace-read to continue without file access.",
-            ));
-        }
-        Ok(Self { project, read })
+        Ok(Self {
+            project,
+            harness,
+            access,
+        })
     }
 
-    pub(super) fn summary(&self) -> &'static str {
-        match (&self.project, self.read) {
-            (None, _) => {
-                "Separate workspace. No files from this folder are included. The Agent uses conversations only."
-            }
-            (Some(_), false) => {
-                "Separate copy of the project's committed files. The Agent uses conversations only and cannot read the files."
-            }
-            (Some(_), true) => {
-                "Separate copy of the project's committed files. The Agent may read them for authorized requests, but cannot edit them."
-            }
+    fn pending_message(&self) -> &'static str {
+        if self.harness == "codex" {
+            "File permission pending. Codex requires the owner's approval for --workspace-read (bounded committed files only, no edits)."
+        } else if !cfg!(target_os = "macos") {
+            "File permission pending. Registration requires the owner's approval for --workspace-read (inspection only)."
+        } else {
+            "File permission pending. Before registering, ask the owner to choose --workspace-read (read only) or --workspace-full (read and write)."
         }
+    }
+
+    pub(super) fn for_creation(options: &Options<'_>) -> Result<Self> {
+        let plan = Self::select(options)?;
+        if !cfg!(windows) && plan.access.is_none() {
+            return Err(Error::usage(plan.pending_message()));
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn wire_access(&self) -> &'static str {
+        self.access.map_or(NO_ACCESS_WIRE, Access::name)
+    }
+
+    pub(super) fn set_access_options(&self, fields: &mut Value) {
+        fields["workspaceRead"] = json!(self.access.is_some());
+        if self.access == Some(Access::Full) {
+            fields["workspaceFull"] = json!(true);
+        }
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let source = if self.project.is_some() {
+            "Separate copy of the project's committed files."
+        } else {
+            "Separate empty workspace. No files from this folder are included."
+        };
+        let permission = match self.access {
+            None if cfg!(windows) => "Windows Jcode does not support file access.",
+            None => self.pending_message(),
+            Some(Access::Read) if self.harness == "codex" => {
+                "Codex may inspect bounded committed files only for the owner's requests in a private DM or the bound Topic. It cannot edit them."
+            }
+            Some(Access::Read) => {
+                "The Agent may read files here only for the owner's requests in a private DM or the bound Topic. It cannot edit them."
+            }
+            Some(Access::Full) => {
+                "Jcode tools may read and write files only in this workspace and only for the owner's requests in a private DM or the bound Topic."
+            }
+        };
+        format!("{source} {permission}")
+    }
+
+    pub(super) fn preview(&self) -> Value {
+        let mut preview = json!({"preview":true,"workspace_access":self.access.map(Access::name)});
+        if self.access.is_none() && !cfg!(windows) {
+            preview["workspace_access_required"] = json!(true);
+        }
+        self.describe(&mut preview);
+        preview
     }
 
     pub(super) fn describe(&self, value: &mut Value) {
@@ -74,11 +226,6 @@ impl Plan {
             "project"
         } else {
             "standalone"
-        });
-        value["workspace_access"] = json!(if self.read {
-            "workspace-read"
-        } else {
-            "read-only"
         });
         if let Some(root) = &self.project {
             value["project_root"] = json!(root);
@@ -248,8 +395,7 @@ pub(super) fn standalone(
         ));
     }
     ipc::private_dir(&parent, true).map_err(|_| storage_error())?;
-    let key = ipc::digest(&format!("{base}\0{owner}\0{topic}\0{slug}"));
-    let repo = parent.join(&key[..32]);
+    let repo = parent.join(ipc::standalone_repo_key(base, owner, topic, slug));
     match repo.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let staging = tempfile::Builder::new()

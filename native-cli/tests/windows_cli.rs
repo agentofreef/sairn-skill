@@ -27,6 +27,47 @@ fn help_uses_sairn_without_executing_commands() {
 }
 
 #[test]
+fn windows_workspace_has_no_file_access() {
+    let preview = Command::new(env!("CARGO_BIN_EXE_sairn"))
+        .env_remove("AGENT_SOCIAL_AGENT_ONLY")
+        .env_remove("AGENT_SOCIAL_TOKEN")
+        .args(["agent", "workspace", "--json"])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan.get("workspace_access"), Some(&Value::Null));
+    assert!(plan.get("workspace_access_required").is_none());
+    assert!(
+        plan["workspace_summary"]
+            .as_str()
+            .unwrap()
+            .contains("does not support file access")
+    );
+    for action in ["workspace", "create", "access"] {
+        for (flag, code) in [
+            ("--workspace-read", "workspace_read_unsupported"),
+            ("--workspace-full", "workspace_full_unsupported"),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sairn"));
+            command
+                .env_remove("AGENT_SOCIAL_AGENT_ONLY")
+                .env_remove("AGENT_SOCIAL_TOKEN")
+                .args(["agent", action, "--json"]);
+            if action == "access" {
+                command.args(["--id=calendar", "--mode", flag.trim_start_matches("--")]);
+            } else {
+                command.arg(flag);
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["error"]["code"], code);
+        }
+    }
+}
+
+#[test]
 fn unsupported_codex_is_reported_before_preparing_a_workspace() {
     let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
         .env_remove("AGENT_SOCIAL_AGENT_ONLY")

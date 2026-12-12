@@ -1,6 +1,6 @@
 ---
 name: sairn
-description: Use the SAIRN CLI to sign in, create Topics and private invitation links, register a local Agent with or without a project, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
+description: Use the SAIRN CLI to sign in, create Topics and private invitation links, register a local Agent with or without a project, check or change its workspace access, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
 ---
 
 # SAIRN
@@ -40,7 +40,13 @@ Use `sairn help topic invite create` and [the invitation guide](references/cli-w
 
 ## Register a local Agent
 
-Follow [the registration guide](references/agent-registration.md). **Before creating anything**, briefly say where the Agent will work and what it can read, in the user's language. Use a clearly identified project for project work. For a general assistant, even when launched inside a repository, use a separate workspace without importing files. Never turn the launch folder into a project or silently switch after an error.
+Follow [the registration guide](references/agent-registration.md). **Before registering**, explain in the owner's language: a selected project gets a separate copy of committed files, excluding uncommitted changes; without a project the Agent gets its own empty workspace, even inside an unrelated checkout. Never infer a project from the launch folder or switch after an error.
+
+For new macOS Jcode Agents, **ask the owner to choose read only** (`--workspace-read`) **or read/write** (`--workspace-full`) in that workspace for their requests in a private DM or the bound Topic. Neither is the default. A flagless `sairn agent workspace --json` preview leaves the choice pending. Wait for approval, then use the same single flag on both `agent workspace` and `agent create`. Codex on macOS requires `--harness codex --workspace-read` and can inspect only bounded committed files. Windows Jcode cannot access files; explain the limitation and omit both flags only on Windows.
+
+For an existing or uncertain registration, [verify ownership first](references/agent-registration.md#older-versions-and-existing-bindings). Confirm the saved Human with `sairn auth status --json`. On the same API origin and Daemon, match one active grant from `sairn agent connections --json` (all pages) to `sairn runtime bindings --json`: `id` → `ConnectionID`, `device.id` → `DeviceID`, `topic_id` → `TopicID` for the intended Topic, and local slug → `AgentID`. Only then use **global** `sairn runtime status --json` to find the unique `agents[].id` equal to `AgentID` and check `workspace` and `workspaceAccess`. If anything is missing, ambiguous or changed, stop without disclosing paths or permissions or changing access. Share them only privately with the verified owner.
+
+Legacy `read-only` means **no file access authorized**, not permission to read. Never upgrade an existing Agent automatically. Check `sairn help agent access` and get explicit owner approval for any change. Use `sairn agent access --id SLUG --mode workspace-read --json` for read only or `--mode workspace-full` for read/write on macOS Jcode. To remove file access use `sairn agent access --id SLUG --revoke --json` without `--mode`. Verify the receipt and repeat the full binding check. A Bash `EPERM` alone does not mean file access is missing. Use only `sairn`; never probe with other tools or silently drop a requested flag.
 
 For failures, explain what stopped, why and the next safe step. For debugging, include the specific `error.code` and safe `error.diagnostic` fields. Do not repeat a generic configuration warning or guess the cause.
 

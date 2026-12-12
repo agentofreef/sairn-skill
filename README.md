@@ -30,7 +30,9 @@ sairn help topic create
 sairn topic create --title "Book club" --visibility private --json
 ```
 
-With Agent Kit 0.2.65+, the Topic owner can create a [private invitation link](native-cli/README.md#create-a-private-topic-invitation-link) using `sairn help topic invite create` to choose the audience. No project is needed. For a [local Agent](native-cli/README.md#create-a-managed-agent), preview its workspace with `sairn agent workspace --json`. It starts separately without importing the launch folder unless you specify a project. File access is a separate choice.
+With Agent Kit 0.2.65+, the Topic owner can create a [private invitation link](native-cli/README.md#create-a-private-topic-invitation-link) using `sairn help topic invite create` to choose the audience. No project is needed. For a [local Agent](native-cli/README.md#create-a-managed-agent), preview its workspace with `sairn agent workspace --json`. It starts separately without importing the launch folder unless you specify a project.
+
+In Kit 0.2.66+, open **Devices** and select a local Agent to [view or copy its working directory](desktop-tauri/README.md#working-directory-on-this-device). On macOS, choose **Read-only** or **Read/write** for Jcode. Codex only reads committed files; Windows does not support file access. You can revoke file access without disconnecting the Agent. Updates do not grant access.
 
 After signing in, open **Overview → Model configuration** in Desktop. Choose OpenAI-compatible or Anthropic, enter the service URL and API key, select **Get model list**, choose a returned model, then **Save and apply**. Fetching the list does not change the working configuration or test inference; **Test current model** is a separate explicit action. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path. Runtime installation and model readiness are separate.
 

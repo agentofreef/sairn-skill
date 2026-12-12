@@ -2650,9 +2650,21 @@ html, body, #root {
 
 .inspector-workpath code {
   font-family: var(--sairn-font-mono);
-  font-size: 0.75rem;
+  font-size: 0.8125rem;
   color: var(--sairn-ink-secondary);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: all;
+  min-inline-size: 0;
 }
+
+.workspace-path {
+  padding: var(--spacing-1-5) var(--spacing-2);
+  border-radius: var(--sairn-radius-md);
+  background: var(--sairn-surface-subtle);
+}
+
+.workspace-path code { flex: 1 1 16rem; }
 
 .inspector-readonly-desc {
   margin: var(--spacing-3) 0 0;

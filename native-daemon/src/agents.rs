@@ -38,6 +38,7 @@ use {
 };
 
 const PATH: &str = "/local/v1/agents";
+const INSPECTOR: &str = "/local/v1/agents/inspector";
 #[cfg(any(
     unix,
     all(windows, target_pointer_width = "64", feature = "native-worker")
@@ -266,7 +267,7 @@ impl Agents {
                 process.stdin.take();
             }
         }
-        let report = self.worker.inventory().await;
+        let report = self.worker.inventory(None).await;
         if let Ok(mut inventory) = report {
             processes.retain(|key, child| {
                 if normal_revoked(key)
@@ -377,8 +378,11 @@ impl Agents {
         {
             return Err(Failure::new(StatusCode::FORBIDDEN, "actor_mismatch"));
         }
-        if let Operation::List = operation {
-            return self.settings(projection, profile).await;
+        if let Operation::List { inspector } = operation {
+            if inspector && single_header(request.headers(), ipc::EXPECT_ACTOR) != Some("human") {
+                return Err(Failure::new(StatusCode::FORBIDDEN, "actor_mismatch"));
+            }
+            return self.settings(projection, profile, inspector).await;
         }
         #[cfg(all(
             windows,
@@ -466,7 +470,7 @@ impl Agents {
                         return Err(unconfirmed());
                     }
                 }
-                Operation::List => unreachable!(),
+                Operation::List { .. } => unreachable!(),
             }
             Ok(Removal {
                 base: profile.base.clone(),
@@ -508,7 +512,7 @@ impl Agents {
                 self.detach(projection, &mut processes, &removal).await?;
                 Ok(Value::Null)
             }
-            Operation::List => unreachable!(),
+            Operation::List { .. } => unreachable!(),
         }
     }
 
@@ -553,10 +557,22 @@ impl Agents {
         Ok(())
     }
 
-    async fn settings(&self, projection: &Projection, profile: &Profile) -> Result<Value, Failure> {
+    async fn settings(
+        &self,
+        projection: &Projection,
+        profile: &Profile,
+        inspector: bool,
+    ) -> Result<Value, Failure> {
+        let response = |settings: Map<String, Value>, workspaces: Map<String, Value>| {
+            if inspector {
+                serde_json::json!({"settings":settings, "workspaces":workspaces})
+            } else {
+                Value::Object(settings)
+            }
+        };
         let owner = cached_owner(projection, profile)?;
         if cached_grants(projection, profile, &owner)?.is_empty() {
-            return Ok(Value::Object(Map::new()));
+            return Ok(response(Map::new(), Map::new()));
         }
         let unavailable = || {
             Failure::new(
@@ -574,19 +590,33 @@ impl Agents {
             all(windows, target_pointer_width = "64", feature = "native-worker")
         ))]
         {
-            let inventory = self.worker.inventory().await.map_err(|_| unavailable())?;
+            let inventory = self
+                .worker
+                .inventory(inspector.then_some((&profile.base, &owner)))
+                .await
+                .map_err(|_| unavailable())?;
             if cached_owner(projection, profile)? != owner {
                 return Err(unauthorized());
             }
             let ids = cached_grants(projection, profile, &owner)?;
-            Ok(Value::Object(
-                inventory
-                    .entries
-                    .into_iter()
-                    .filter(|entry| entry.base == profile.base && ids.contains(&entry.id))
-                    .filter_map(|entry| Some((entry.id, entry.settings?)))
-                    .collect(),
-            ))
+            let mut settings = Map::new();
+            let mut workspaces = Map::new();
+            for entry in inventory.entries {
+                if entry.base != profile.base || !ids.contains(&entry.id) {
+                    continue;
+                }
+                if inspector
+                    && !self.enrollment_blocked(projection, &profile.base, &entry.id)?
+                    && let Some(grant) = cached_workspace_grant(projection, profile, &entry.id)?
+                    && let Some(workspace) = entry.inspector_workspace(&owner, &grant)
+                {
+                    workspaces.insert(entry.id.clone(), workspace);
+                }
+                if let Some(value) = entry.settings {
+                    settings.insert(entry.id, value);
+                }
+            }
+            Ok(response(settings, workspaces))
         }
     }
 
@@ -651,7 +681,7 @@ fn managed_action<'request>(
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Operation {
-    List,
+    List { inspector: bool },
     Set,
     Hide,
     Remove,
@@ -663,8 +693,10 @@ impl Operation {
         if request.uri().query().is_some() {
             return None;
         }
-        if request.method() == Method::GET && path == PATH {
-            return Some(Self::List);
+        if request.method() == Method::GET && matches!(path, PATH | INSPECTOR) {
+            return Some(Self::List {
+                inspector: path == INSPECTOR,
+            });
         }
         if request.headers().contains_key(ipc::SNAPSHOT) {
             return None;
@@ -1021,6 +1053,23 @@ fn cached_grants(
         .query_map(params![profile.key, profile.base, owner], |row| row.get(0))
         .and_then(Iterator::collect)
         .map_err(|_| cache_error())
+}
+
+#[cfg(any(
+    unix,
+    all(windows, target_pointer_width = "64", feature = "native-worker")
+))]
+fn cached_workspace_grant(
+    projection: &Projection,
+    profile: &Profile,
+    id: &str,
+) -> Result<Option<Grant>, Failure> {
+    use rusqlite::OptionalExtension;
+    db(projection)?.query_row(
+        "SELECT body FROM catalog WHERE profile=? AND kind='grants' AND id=? AND body IS NOT NULL",
+        params![profile.key, id],
+        |row| Ok(serde_json::from_slice(&row.get::<_,Vec<u8>>(0)?).ok()),
+    ).optional().map(Option::flatten).map_err(|_| cache_error())
 }
 
 #[cfg(any(

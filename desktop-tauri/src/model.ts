@@ -13,14 +13,20 @@ export type Room = {
 };
 export type Contact = { id: string; name: string; avatar?: string; detail: 'friends' | 'incoming' | 'outgoing' };
 export type Agent = {
-  id: string; name: string; description: string; presence: Presence; workPath?: string;
+  id: string; name: string; description: string; presence: Presence;
   device?: { id?: string; name: string; presence: Presence }; expires: number; revoked: boolean; hidden: boolean;
 };
 export type Settings = {
   name: string; introduction: string; newMessages: 'topic-policy' | 'direct-only';
   replyPolicy: 'automatic' | 'disabled'; lazyLoading: boolean; contextMessages: number;
 };
-export type SettingsRoster = { items: Record<string, Settings>; hidden: string[] };
+export type WorkspacePermission = 'workspace-read' | 'workspace-full';
+export type WorkspaceAccess = 'read-only' | WorkspacePermission;
+export type AgentWorkspace = {
+  alias: string; deviceId: string; path: string; mode: 'project' | 'standalone'; access: WorkspaceAccess;
+  harness: 'jcode' | 'codex'; revision: string; available: boolean; capability: 'full' | 'read' | 'none';
+};
+export type SettingsRoster = { items: Record<string, Settings>; hidden: string[]; workspaces?: Record<string, AgentWorkspace> };
 export type ProviderFormat = 'openai' | 'anthropic';
 export type ModelConnection = { format: ProviderFormat; base_url: string; key?: string };
 export type ModelOption = { id: string; name: string };
@@ -51,8 +57,12 @@ const malformed = { status: 0, code: 'invalid_response' };
 const forbiddenLabelCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 const forbiddenMultilineCharacters = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  return isRecord(value) ? value : {};
 }
 
 function providerInfo(value: unknown): ProviderInfo | null {
@@ -173,10 +183,11 @@ export function agent(value: unknown): Agent | undefined {
   const agentId = id(row.id, 'agtc');
   const name = label(row.name);
   const device = record(row.device);
-  if (!agentId || !name) return;
+  const deviceId = id(device.id, 'dev');
+  if (!agentId || !name || (row.revoked_at != null && typeof row.revoked_at !== 'string')) return;
   return { id: agentId, name, description: label(row.description), presence: status(record(row.runtime).status),
-    workPath: string(row.work_path), expires: time(row.expires_at), revoked: typeof row.revoked_at === 'string', hidden: row.hidden === true,
-    device: typeof device.name === 'string' ? { id: id(device.id, 'dev'), name: label(device.name), presence: status(device.status) } : undefined };
+    expires: time(row.expires_at), revoked: typeof row.revoked_at === 'string', hidden: row.hidden === true,
+    device: deviceId || typeof device.name === 'string' ? { id: deviceId, name: label(device.name) || deviceId || '', presence: status(device.status) } : undefined };
 }
 
 export function authorization(agent: Agent, now = Date.now()) {
@@ -201,12 +212,49 @@ export function validSettings(value: unknown): value is Settings {
     Number.isInteger(row.contextMessages) && row.contextMessages >= 0 && row.contextMessages <= 50;
 }
 
-export function settingsRoster(value: unknown): SettingsRoster {
-  const row = record(value);
-  const entries = record(row.settings ?? value);
+export function agentSettings(value: unknown): Settings | undefined {
+  if (!validSettings(value)) return;
+  const { name, introduction, newMessages, replyPolicy, lazyLoading, contextMessages } = value;
+  return { name, introduction, newMessages, replyPolicy, lazyLoading, contextMessages };
+}
+
+function agentWorkspace(value: unknown): AgentWorkspace | undefined {
+  const { alias, deviceId, path, mode, access, harness, revision, available, capability } = record(value);
+  const device = id(deviceId, 'dev');
+  if (!device || typeof alias !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/.test(alias) ||
+      typeof path !== 'string' || !/^(?:\/|[A-Za-z]:[\\/]|\\\\).+/.test(path) || /[\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(path) ||
+      typeof revision !== 'string' || !/^(?:0|[1-9]\d{0,19})$/.test(revision) || BigInt(revision) > 18446744073709551615n ||
+      (mode !== 'project' && mode !== 'standalone') || (harness !== 'jcode' && harness !== 'codex') ||
+      (access !== 'read-only' && access !== 'workspace-read' && access !== 'workspace-full') ||
+      (capability !== 'full' && capability !== 'read' && capability !== 'none') || typeof available !== 'boolean') return;
+  return { alias, deviceId: device, path, mode, access, harness, revision, available, capability };
+}
+
+export function workspaceModes(workspace: AgentWorkspace): WorkspacePermission[] {
+  if (!workspace.available || workspace.capability === 'none' || !workspace.path.startsWith('/')) return [];
+  return workspace.capability === 'full' && workspace.harness === 'jcode'
+    ? ['workspace-read', 'workspace-full'] : ['workspace-read'];
+}
+
+export function settingsRoster(row: unknown): SettingsRoster {
+  if (!isRecord(row)) throw malformed;
+  const entries = 'settings' in row ? row.settings : row;
+  if (!isRecord(entries)) throw malformed;
   const hidden = row.hidden ?? row.hidden_ids ?? row.hiddenIds;
-  return { items: Object.fromEntries(Object.entries(entries).filter((entry): entry is [string, Settings] => Boolean(id(entry[0], 'agtc')) && validSettings(entry[1]))),
-    hidden: Array.isArray(hidden) ? hidden.flatMap(value => id(value, 'agtc') ?? []) : [] };
+  const roster: SettingsRoster = { items: {}, hidden: Array.isArray(hidden) ? hidden.flatMap(value => id(value, 'agtc') ?? []) : [] };
+  for (const [connection, raw] of Object.entries(entries)) {
+    const settings = agentSettings(raw);
+    if (id(connection, 'agtc') && settings) roster.items[connection] = settings;
+  }
+  if ('workspaces' in row) {
+    if (!('settings' in row) || !isRecord(row.workspaces)) throw malformed;
+    roster.workspaces = {};
+    for (const [connection, raw] of Object.entries(row.workspaces)) {
+      const workspace = agentWorkspace(raw);
+      if (id(connection, 'agtc') && workspace) roster.workspaces[connection] = workspace;
+    }
+  }
+  return roster;
 }
 
 export function mention(value: unknown): Mention | undefined {

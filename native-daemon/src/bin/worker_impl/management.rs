@@ -1,10 +1,11 @@
-use super::{registry, state::State};
+use super::{registry, state::State, worker_worktree};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::{
     ffi::CString,
     io::ErrorKind,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -112,7 +113,7 @@ fn next_revision(config: &mut Value) -> Result<(), SetError> {
 }
 
 pub(crate) fn access(
-    state: &State,
+    directory: &Path,
     base: &str,
     owner: &str,
     target: &str,
@@ -133,10 +134,11 @@ pub(crate) fn access(
     {
         return Err(SetError::Invalid);
     }
+    let state = State::open(directory).map_err(|_| SetError::State)?;
     let _status = state
         .lock(c"status.lock", WRITER_WAIT)
         .map_err(|_| SetError::State)?;
-    let mut configs = load(state)?;
+    let mut configs = load(&state)?;
     let config = configs
         .iter_mut()
         .find(|config| {
@@ -172,6 +174,23 @@ pub(crate) fn access(
     let _reply = state.reply_lock(&target.id).map_err(|_| SetError::State)?;
     if publish_before <= Utc::now() {
         return Err(SetError::SessionExpired);
+    }
+    if (read && config["workspaceRead"] != true) || (full && config["workspaceFull"] != true) {
+        let repo = Path::new(config["repo"].as_str().ok_or(SetError::State)?);
+        let checkout = directory.join(format!("worktree-{}", target.id));
+        let unavailable =
+            SetError::Enrollment(agent_social_runtime::EnrollmentRejection::WorktreeUnavailable);
+        if worker_worktree::verify_checkout_links(repo, &checkout).is_err() {
+            return Err(unavailable);
+        }
+        worker_worktree::verify_enrollment_checkout(
+            repo,
+            config["baseline"].as_str().ok_or(SetError::State)?,
+            &checkout,
+            config["branch"].as_str().ok_or(SetError::State)?,
+            worker_worktree::EnrollmentState::Registered,
+        )
+        .map_err(|_| unavailable)?;
     }
     if read != (config["workspaceRead"] == true) || full != (config["workspaceFull"] == true) {
         next_revision(config)?;
@@ -387,9 +406,23 @@ mod tests {
         let directory = super::super::state::private_dir();
         let state = State::open(directory.path()).unwrap();
         let mut expected = worktree_binding(&state, "jcode");
+        let repo = super::super::state::private_dir();
+        super::super::enroll::tests::committed_repo(repo.path());
+        let checkout = directory.path().join("worktree-example");
+        worker_worktree::prepare(
+            repo.path(),
+            "main",
+            &checkout,
+            "agent-social/example-binding",
+        )
+        .unwrap();
+        expected["repo"] = json!(repo.path());
+        state
+            .write(c"managed-agents.json", &json!([expected]))
+            .unwrap();
+        fs::create_dir(directory.path().join("native-sessions-example")).unwrap();
         for filename in ["worktree-example/dirty", "native-sessions-example/keep"] {
             let file = directory.path().join(filename);
-            fs::create_dir(file.parent().unwrap()).unwrap();
             fs::write(file, b"leave unchanged").unwrap();
         }
         let change = |mode, revision| {
@@ -419,6 +452,9 @@ mod tests {
         assert!(change("workspace-full", 5).is_ok());
         assert_eq!(load(&state).unwrap(), [expected.clone()]);
 
+        let marker = checkout.join(".git");
+        let original = fs::read(&marker).unwrap();
+        fs::write(&marker, "gitdir: missing").unwrap();
         assert_eq!(
             change("workspace-read", 5).unwrap()["workspace_access"],
             "workspace-read"
@@ -427,12 +463,20 @@ mod tests {
         expected["revision"] = json!(6);
         assert_eq!(load(&state).unwrap(), [expected.clone()]);
         assert_eq!(
+            change("workspace-full", 6),
+            Err(SetError::Enrollment(
+                agent_social_runtime::EnrollmentRejection::WorktreeUnavailable
+            ))
+        );
+        assert_eq!(load(&state).unwrap(), [expected.clone()]);
+        assert_eq!(
             change("read-only", 6).unwrap()["workspace_access"],
             "read-only"
         );
         expected["workspaceRead"] = json!(false);
         expected["revision"] = json!(7);
         assert_eq!(load(&state).unwrap(), [expected]);
+        fs::write(&marker, original).unwrap();
         for filename in ["worktree-example/dirty", "native-sessions-example/keep"] {
             assert_eq!(
                 fs::read(directory.path().join(filename)).unwrap(),
@@ -449,7 +493,14 @@ mod tests {
         let args = access_target(4).to_string();
         let deadline = Utc::now() + chrono::TimeDelta::minutes(1);
         let change = |base, owner, target: &str| {
-            access(&state, base, owner, target, "workspace-full", deadline)
+            access(
+                directory.path(),
+                base,
+                owner,
+                target,
+                "workspace-full",
+                deadline,
+            )
         };
         let original = worktree_binding(&state, "codex");
         assert_eq!(change(BASE, OWNER, &args), Err(SetError::Invalid));
@@ -471,7 +522,14 @@ mod tests {
             Err(SetError::Missing)
         );
         assert_eq!(
-            access(&state, BASE, OWNER, &args, "workspace-full", Utc::now()),
+            access(
+                directory.path(),
+                BASE,
+                OWNER,
+                &args,
+                "workspace-full",
+                Utc::now()
+            ),
             Err(SetError::SessionExpired)
         );
         for name in [

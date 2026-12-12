@@ -244,6 +244,63 @@ fn jcode_registry_accepts_device_defaults_or_an_absolute_provider_file() {
 }
 
 #[test]
+fn inspector_metadata_uses_the_managed_checkout_and_exact_standalone_source() {
+    let fixture = Fixture::new();
+    let mut binding = fixture.agent("reader", '3');
+    let fields = binding.as_object_mut().unwrap();
+    fields.remove("claude");
+    fields.remove("claudeEnvFile");
+    fields.extend([
+        ("harness".into(), json!("jcode")),
+        ("jcode".into(), json!("/opt/jcode")),
+        ("baseline".into(), json!("main")),
+        ("branch".into(), json!("agent-social/reader-binding")),
+        ("deviceId".into(), json!(id("dev_", '4'))),
+        ("workspaceRead".into(), json!(true)),
+        ("workspaceFull".into(), json!(true)),
+        ("revision".into(), json!(7)),
+    ]);
+    let source = fixture.home.path().join("agent-repositories");
+    let key = ipc::standalone_repo_key(
+        "https://example.test",
+        &id("usr_", '2'),
+        &id("topic_", '1'),
+        "reader",
+    );
+    for (name, mode) in [("unrelated", "project"), (key.as_str(), "standalone")] {
+        binding["repo"] = json!(source.join(name));
+        fixture.record("managed-agents.json", json!([binding]));
+        assert!(
+            roster(&fixture.state).unwrap()["entries"][0]
+                .get("workspace")
+                .is_none()
+        );
+        let inventory = roster_for(
+            &fixture.state,
+            Some(("https://example.test", &id("usr_", '2'))),
+        )
+        .unwrap();
+        let workspace = &inventory["entries"][0]["workspace"];
+        assert_eq!(
+            workspace,
+            &json!({
+                "owner": id("usr_", '2'), "path":fixture.state.join("worktree-reader"), "available":false,
+                "mode":mode,"access":"workspace-full","revision":7,"harness":"jcode",
+            })
+        );
+        assert_eq!(
+            workspace["path"],
+            inventory["runtime"]["agents"][0]["workspace"]
+        );
+        assert!(
+            inventory["entries"][0]["binding"]
+                .get("workspace")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn printable_roster_text_accepts_unicode_marks_but_not_separators_or_controls() {
     assert!(safe_text("e\u{301} 你好 ✓", 80));
     for value in ["é\t", "é\u{202e}", "é\u{a0}", "é\u{2028}", "é\u{e000}"] {

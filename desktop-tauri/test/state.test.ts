@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { DesktopIPC, Request, SendRequest, TopicPublish } from '../src/ipc';
-import { activePreparations, type Settings } from '../src/model';
-import { Desktop, isOnline } from '../src/state';
+import { activePreparations, agent, settingsRoster, workspaceModes, type AgentWorkspace, type Settings } from '../src/model';
+import { Desktop, isOnline, localWorkspace } from '../src/state';
 import { topicPosts } from '../src/topic-model';
 
 const humanId = `usr_${'1'.repeat(32)}`;
@@ -26,6 +26,12 @@ const exactDM = { id: peerDM, other_user_id: ownerId, other_agent_id: agentId, o
 const otherDM = { id: humanDM, other_user_id: ownerId, other_display_name: 'Human peer', can_send: true };
 const topic = { id: topicId, conversation_id: topicConversation, title: 'Private topic', participant: true, state: 'open', visibility: 'private' };
 const device = { id: agentId, name: 'Agent peer', expires_at: '2100-12-05T12:00:00Z' };
+const localAgent = { ...device, device: { id: `dev_${'a'.repeat(32)}`, name: 'Laptop' }, work_path: '/cloud/untrusted' };
+const localSettings: Settings = { name: 'Local Agent', introduction: '', newMessages: 'topic-policy', replyPolicy: 'automatic', lazyLoading: true, contextMessages: 0 };
+const workspace: AgentWorkspace = { alias: 'local_agent', deviceId: localAgent.device.id, path: '/local/My Files/worktree-local_agent',
+  mode: 'project', access: 'read-only', harness: 'jcode', revision: '9007199254740992', available: true, capability: 'full' };
+const updatedWorkspace: AgentWorkspace = { ...workspace, access: 'workspace-full', revision: '9007199254740993' };
+const inspector = (local = workspace) => ({ settings: { [agentId]: localSettings }, workspaces: { [agentId]: local } });
 const prompt = (conversation: string) => ({ conversation_id: conversation, message_id: promptId, sequence: 1,
   actor_id: humanId, actor_name: 'A human', actor_type: 'human', payload: { text: 'Read this first.' } });
 const sent = (conversation: string, text: string) => ({ ...prompt(conversation), message_id: sentId, sequence: 2, payload: { text } });
@@ -74,8 +80,379 @@ function fixture(overrides: Partial<Record<Request['op'], (request: Request) => 
     }
   };
   const relaunch = () => new Desktop(ipc, storage);
-  return { desktop: relaunch(), calls, overrides, relaunch, storage };
+  return { desktop: relaunch(), calls, overrides, relaunch, storage, saved };
 }
+
+async function workspaceFixture(local = workspace) {
+  const client = fixture({ devices: () => page([localAgent]), settings: () => inspector(local) });
+  await client.desktop.refresh();
+  client.desktop.selectDevice(agentId);
+  const current = () => client.desktop.get().settings?.workspaces?.[agentId];
+  const expected = current();
+  assert.ok(expected);
+  return { ...client, current, expected };
+}
+
+test('only the local inspector supplies workspace data, independent of legacy settings and cloud work_path', () => {
+  assert.doesNotMatch(JSON.stringify(agent(localAgent)), /untrusted|workPath/);
+  assert.equal(agent({ ...localAgent, revoked_at: true }), undefined);
+  assert.equal(agent({ ...localAgent, device: { id: localAgent.device.id } })?.device?.id, localAgent.device.id);
+  assert.deepEqual(settingsRoster(inspector().settings), { items: inspector().settings, hidden: [] });
+  assert.deepEqual(settingsRoster({ [agentId]: { ...localSettings, path: '/private', workspace } }).items, inspector().settings);
+  const windows = { ...workspace, mode: 'standalone', path: 'C:\\Users\\Demo User\\副本', capability: 'none' } as const;
+  const decoded = settingsRoster({ ...inspector(), workspaces: { [agentId]: { ...windows, token: 'private' }, bad: workspace } });
+  assert.deepEqual(decoded.workspaces, { [agentId]: windows });
+  assert.deepEqual(decoded.items, inspector().settings);
+  assert.deepEqual(workspaceModes(windows), []);
+  assert.deepEqual(workspaceModes({ ...windows, capability: 'full' }), []);
+  assert.deepEqual(workspaceModes(workspace), ['workspace-read', 'workspace-full']);
+  assert.deepEqual(workspaceModes({ ...workspace, harness: 'codex' }), ['workspace-read']);
+  assert.deepEqual(workspaceModes({ ...workspace, capability: 'read' }), ['workspace-read']);
+  for (const invalid of [{ deviceId: 'bad' }, { alias: 'Bad.alias' }, { path: 'relative' }, { path: '/a\n/b' },
+    { path: '/a\u202e/b' }, { access: 'read-write' }, { harness: 'unknown' }, { mode: 'other' }, { available: 1 },
+    { capability: 'all' }, { revision: 4 }, { revision: '01' }, { revision: '-1' }, { revision: '18446744073709551616' }]) {
+    assert.deepEqual(settingsRoster({ ...inspector(), workspaces: { [agentId]: { ...workspace, ...invalid } } }).workspaces, {});
+  }
+  assert.throws(() => settingsRoster({ ...inspector(), workspaces: [] }));
+  assert.throws(() => settingsRoster({ ...inspector(), settings: null }));
+  assert.throws(() => settingsRoster({ workspaces: inspector().workspaces }));
+});
+
+test('workspace data requires a matching, active device and disappears on local read failure or removal', async () => {
+  const { desktop, current, overrides, saved } = await workspaceFixture();
+  assert.equal(localWorkspace(desktop.get(), desktop.get().devices[0]), current());
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /untrusted/);
+  assert.ok(Array.from(saved.values()).every(value => !value.includes(workspace.path)));
+  for (const fields of [{ device: undefined }, { device: { ...localAgent.device, id: `dev_${'b'.repeat(32)}` } },
+    { expires_at: grant }, { expires_at: 'unknown' }, { revoked_at: grant }]) {
+    overrides.devices = () => page([{ ...localAgent, ...fields }]);
+    await desktop.refresh();
+    assert.equal(current(), undefined);
+    assert.doesNotMatch(JSON.stringify(desktop.get()), /worktree-local_agent/);
+  }
+  overrides.devices = () => page([localAgent]);
+  overrides.settings = () => { throw offline; };
+  await desktop.refresh();
+  assert.equal(desktop.get().workspaceLoadFailed, true);
+  assert.equal(current(), undefined);
+  assert.deepEqual(desktop.get().settings?.items[agentId], localSettings);
+  overrides.settings = () => inspector();
+  await desktop.refresh(true);
+  assert.deepEqual(current(), workspace);
+  overrides.remove_agent = () => { throw offline; };
+  await desktop.deviceAction({ op: 'remove_agent', id: agentId });
+  await desktop.refresh();
+  assert.equal(current(), undefined);
+  overrides.devices = () => page([]);
+  overrides.settings = () => ({ settings: {}, workspaces: inspector().workspaces });
+  assert.equal(await desktop.checkDeviceRemoval(agentId), 'unconfirmed');
+  assert.equal(current(), undefined);
+  overrides.devices = () => page([localAgent]);
+  overrides.settings = () => inspector();
+  await desktop.checkDeviceRemoval(agentId);
+  assert.deepEqual(current(), workspace);
+  overrides.remove_agent = () => null;
+  await desktop.deviceAction({ op: 'remove_agent', id: agentId });
+  await desktop.refresh();
+  assert.equal(current(), undefined);
+});
+
+test('an unavailable path is still local-only and never falls back to another connection or the cloud', async () => {
+  const unavailable = { ...workspace, available: false };
+  const { desktop, current, overrides } = await workspaceFixture(unavailable);
+  assert.equal(localWorkspace(desktop.get(), desktop.get().devices[0])?.path, workspace.path);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /untrusted/);
+  const otherId = `agtc_${'b'.repeat(32)}`;
+  overrides.settings = () => ({ settings: inspector().settings, workspaces: {
+    [otherId]: { ...unavailable, path: '/wrong-connection' },
+    [agentId]: { ...unavailable, deviceId: `dev_${'c'.repeat(32)}`, path: '/wrong-device' },
+  } });
+  await desktop.refresh();
+  assert.equal(current(), undefined);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /untrusted|wrong-connection|wrong-device|worktree-local_agent/);
+});
+
+test('legacy read-only grants nothing until explicitly changed to workspace-read', async () => {
+  const local = { ...workspace, harness: 'codex', capability: 'read' } as const;
+  const { desktop, current, calls, overrides } = await workspaceFixture(local);
+  await desktop.refresh(true);
+  const expected = current()!;
+  assert.equal(expected.access, 'read-only');
+  assert.deepEqual(workspaceModes(expected), ['workspace-read']);
+  assert.ok(!calls.some(request => request.op === 'workspace_access'));
+  overrides.workspace_access = () => ({ id: local.alias, workspace_access: 'workspace-read' });
+  overrides.settings = () => inspector({ ...local, access: 'workspace-read', revision: updatedWorkspace.revision });
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), '');
+  assert.equal(current()?.access, 'workspace-read');
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-full'), 'workspaceChanged');
+  assert.deepEqual(calls.filter(request => request.op === 'workspace_access'), [
+    { op: 'workspace_access', revision, id: agentId, alias: local.alias, expected_revision: local.revision, mode: 'workspace-read' },
+  ]);
+});
+
+test('unavailable or unsupported workspaces offer no file permissions but still allow revocation', async () => {
+  for (const restriction of [{ available: false, access: 'workspace-read' }, { available: false, access: 'workspace-full' },
+    { capability: 'none', access: 'workspace-read' }] as const) {
+    const local = { ...workspace, ...restriction };
+    const { desktop, current, expected, calls, overrides } = await workspaceFixture(local);
+    assert.deepEqual(workspaceModes(expected), []);
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), 'workspaceChanged');
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full'), 'workspaceChanged');
+    overrides.workspace_access = () => ({ id: local.alias, workspace_access: 'read-only' });
+    overrides.settings = () => inspector({ ...local, access: 'read-only', revision: updatedWorkspace.revision });
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only'), '');
+    assert.equal(current()?.access, 'read-only');
+    assert.deepEqual(workspaceModes(current()!), []);
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-read'), 'workspaceChanged');
+    assert.deepEqual(calls.filter(request => request.op === 'workspace_access'), [
+      { op: 'workspace_access', revision, id: agentId, alias: local.alias, expected_revision: local.revision, mode: 'read-only' },
+    ]);
+  }
+});
+
+test('revocation requires an online, current binding and a confirmed local readback', async () => {
+  const { desktop, current, expected, calls, overrides } = await workspaceFixture(updatedWorkspace);
+  overrides.inbox = () => { throw offline; };
+  await desktop.refresh();
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'read-only'), 'workspaceOffline');
+  overrides.inbox = () => emptyInbox;
+  await desktop.refresh();
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only'), 'workspaceChanged');
+  overrides.workspace_access = () => ({ id: workspace.alias, workspace_access: 'read-only' });
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'read-only'), 'workspaceUnconfirmed');
+  assert.deepEqual(current(), updatedWorkspace);
+  assert.equal(calls.filter(request => request.op === 'workspace_access').length, 1);
+});
+
+test('permission changes send only the selected binding and decimal revision, then verify the local readback', async () => {
+  const { desktop, calls, current, expected, overrides } = await workspaceFixture();
+  const receipt = deferred();
+  overrides.workspace_access = () => receipt.promise;
+  const changing = desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full');
+  assert.equal(current()?.access, 'read-only');
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'));
+  assert.equal(await desktop.deviceAction({ op: 'remove_agent', id: agentId }), 'actionUnavailable');
+  overrides.settings = () => inspector(updatedWorkspace);
+  receipt.resolve({ id: workspace.alias, workspace_access: 'workspace-full' });
+  assert.equal(await changing, '');
+  assert.deepEqual(current(), updatedWorkspace);
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'));
+  assert.deepEqual(calls.filter(request => request.op === 'workspace_access'), [
+    { op: 'workspace_access', revision, id: agentId, alias: workspace.alias, expected_revision: workspace.revision, mode: 'workspace-full' },
+  ]);
+});
+
+test('workspace edits reject unsupported modes, missing copies, offline sessions and other selections without a write', async () => {
+  for (const changes of [{ available: false }, { capability: 'none' }, { harness: 'codex', capability: 'read' }] as const) {
+    const { desktop, expected, calls } = await workspaceFixture({ ...workspace, ...changes });
+    assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full'));
+    assert.ok(!calls.some(request => request.op === 'workspace_access'));
+  }
+  const { desktop, calls, current, expected, overrides } = await workspaceFixture();
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only'));
+  desktop.navigate('home');
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'));
+  desktop.selectDevice(agentId);
+  overrides.inbox = () => { throw offline; };
+  await desktop.refresh();
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-read'), 'workspaceOffline');
+  assert.ok(!calls.some(request => request.op === 'workspace_access'));
+});
+
+test('rejection, stale versions, missing receipts and mismatched readback reload without claiming success or replaying', async () => {
+  const receipt = { id: workspace.alias, workspace_access: 'workspace-full' };
+  for (const [apply, read, issue] of [
+    [() => { throw { status: 409, code: 'agent_worktree_unavailable' }; }, () => inspector({ ...workspace, available: false }), 'workspaceAccessUnavailable'],
+    [() => { throw { status: 409, code: 'agent_worktree_unavailable' }; }, () => inspector(), 'workspaceAccessUnavailable'],
+    [() => { throw { status: 409, code: 'settings_changed' }; }, () => inspector(updatedWorkspace), 'workspaceChanged'],
+    [() => { throw offline; }, () => inspector(updatedWorkspace), 'workspaceUnconfirmed'],
+    [() => ({ ...receipt, id: 'another' }), () => inspector(updatedWorkspace), 'workspaceUnconfirmed'],
+    [() => ({ ...receipt, workspace_access: 'read-only' }), () => inspector(updatedWorkspace), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, revision: workspace.revision }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, revision: '9007199254740994' }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, available: false }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, capability: 'read' }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, path: '/other' }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, harness: 'codex' }), 'workspaceUnconfirmed'],
+    [() => receipt, () => inspector({ ...updatedWorkspace, access: 'workspace-read' }), 'workspaceUnconfirmed'],
+    [() => receipt, () => { throw offline; }, 'workspaceUnconfirmed'],
+  ] as const) {
+    const { desktop, overrides, expected, calls } = await workspaceFixture();
+    overrides.workspace_access = apply;
+    overrides.settings = read;
+    const start = calls.length;
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full'), issue);
+    assert.equal(calls.slice(start).filter(request => request.op === 'settings').length, 1);
+    assert.equal(calls.slice(start).filter(request => request.op === 'workspace_access').length, 1);
+  }
+});
+
+test('a denied permission change hides the directory and requires live verification before trusting another snapshot', async () => {
+  const { desktop, current, expected, overrides, calls } = await workspaceFixture();
+  overrides.workspace_access = () => { throw { status: 403, code: 'agent_grant_revoked' }; };
+  const start = calls.length;
+  overrides.devices = () => { throw offline; };
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), 'workspaceRejected');
+  assert.equal(current(), undefined);
+  overrides.devices = () => page([{ ...localAgent, revoked_at: grant }]);
+  await desktop.refresh();
+  assert.deepEqual(calls.slice(start).filter(request => request.op === 'devices').map(request => request.snapshot), [false, false]);
+  assert.equal(desktop.get().devices[0].revoked, true);
+  assert.equal(current(), undefined);
+  overrides.devices = () => page([localAgent]);
+  overrides.settings = () => inspector({ ...workspace, available: false });
+  await desktop.refresh();
+  assert.equal(current(), undefined);
+  assert.ok(!desktop.get().workspaceBindings.has(agentId));
+  await desktop.refresh(true);
+  assert.equal(current()?.path, workspace.path);
+  assert.equal(desktop.get().workspaceBindings.get(agentId), localAgent.device.id);
+});
+
+test('offline snapshots cannot restore authorization or settings edits after a live revocation', async () => {
+  const { desktop, expected, current, overrides, calls } = await workspaceFixture();
+  overrides.workspace_access = () => { throw { status: 403, code: 'agent_grant_revoked' }; };
+  overrides.devices = request => 'snapshot' in request && request.snapshot ? page([localAgent]) : page([{ ...localAgent, revoked_at: grant }]);
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), 'workspaceRejected');
+  const revoked = desktop.get().devices[0];
+  assert.equal(revoked.revoked, true);
+
+  overrides.sync = overrides.inbox = () => { throw offline; };
+  const other = { ...device, id: `agtc_${'b'.repeat(32)}` };
+  for (const snapshot of [[localAgent, other], [other], [localAgent, other]]) {
+    overrides.devices = request => {
+      if ('snapshot' in request && request.snapshot) return page(snapshot);
+      throw offline;
+    };
+    await desktop.refresh();
+    assert.equal(isOnline(desktop.get()), false);
+    assert.deepEqual(desktop.get().devices.find(row => row.id === agentId), revoked);
+    assert.equal(desktop.get().devices.find(row => row.id === other.id)?.revoked, false);
+    assert.equal(current(), undefined);
+    assert.equal(await desktop.deviceAction({ op: 'save_settings', id: agentId, expected: localSettings,
+      settings: { ...localSettings, name: 'Edited' } }), 'actionUnavailable');
+  }
+  assert.ok(!calls.some(request => request.op === 'save_settings'));
+
+  overrides.sync = () => ({ synced_at: new Date().toISOString() });
+  await desktop.refresh();
+  assert.equal(desktop.get().devices[0].revoked, false);
+  assert.deepEqual(current(), workspace);
+});
+
+test('offline relaunch never exposes a revoked workspace from a stale projection, even without storage', async () => {
+  for (const storageDisabled of [false, true]) {
+    const { desktop, expected, overrides, relaunch, storage, saved } = await workspaceFixture();
+    if (storageDisabled) {
+      const unavailable = () => { throw new Error('Storage disabled'); };
+      storage.getItem = storage.setItem = storage.removeItem = unavailable;
+    }
+    overrides.workspace_access = () => { throw { status: 403, code: 'agent_grant_revoked' }; };
+    overrides.devices = request => 'snapshot' in request && request.snapshot ? page([localAgent]) : page([{ ...localAgent, revoked_at: grant }]);
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), 'workspaceRejected');
+    assert.equal(desktop.get().devices[0].revoked, true);
+    assert.equal(desktop.get().settings?.workspaces?.[agentId], undefined);
+
+    overrides.sync = overrides.inbox = () => { throw offline; };
+    overrides.devices = request => {
+      if ('snapshot' in request && request.snapshot) return page([localAgent]);
+      throw offline;
+    };
+    const local = { ...workspace, available: false };
+    overrides.settings = () => inspector(local);
+    const restarted = relaunch();
+    const exposed: string[] = [];
+    const unsubscribe = restarted.subscribe(() => {
+      const snapshot = JSON.stringify(restarted.get());
+      if (snapshot.includes(workspace.path) || snapshot.includes(localAgent.work_path)) exposed.push(snapshot);
+    });
+    await restarted.refresh();
+    restarted.selectDevice(agentId);
+    assert.equal(restarted.get().devices[0].revoked, false);
+    assert.deepEqual(restarted.get().settings?.items[agentId], localSettings);
+    await restarted.refresh(true);
+    overrides.inbox = () => emptyInbox;
+    await restarted.refresh();
+    assert.equal(isOnline(restarted.get()), true);
+    assert.equal(restarted.get().workspaceBindings.has(agentId), false);
+    unsubscribe();
+    assert.deepEqual(exposed, []);
+
+    if (storageDisabled) overrides.sync = () => ({ synced_at: new Date().toISOString() });
+    else overrides.devices = () => page([localAgent]);
+    await restarted.refresh(true);
+    assert.deepEqual(localWorkspace(restarted.get(), restarted.get().devices[0]), local);
+    assert.deepEqual([...saved], [[`sairn.denied-rooms.${revision}`, '[]']]);
+  }
+});
+
+test('a sync started before a permission denial cannot restore a revoked directory', async () => {
+  const { desktop, expected, current, overrides } = await workspaceFixture();
+  const started = deferred<void>();
+  const sync = deferred();
+  overrides.sync = () => { started.resolve(); return sync.promise; };
+  const refresh = desktop.refresh();
+  await started.promise;
+  overrides.workspace_access = () => { throw { status: 403, code: 'agent_grant_revoked' }; };
+  overrides.devices = request => 'snapshot' in request && request.snapshot ? page([localAgent]) : page([{ ...localAgent, revoked_at: grant }]);
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'), 'workspaceRejected');
+  assert.equal(current(), undefined);
+  sync.resolve({ synced_at: new Date().toISOString() });
+  await refresh;
+  assert.equal(current(), undefined);
+  assert.equal(desktop.get().devices[0].revoked, true);
+});
+
+test('a permission readback cannot be replaced by a concurrent background roster load', async () => {
+  const { desktop, calls, expected, overrides, current } = await workspaceFixture();
+  const started = deferred<void>();
+  const readback = deferred();
+  overrides.workspace_access = () => ({ id: workspace.alias, workspace_access: updatedWorkspace.access });
+  overrides.settings = () => { started.resolve(); return readback.promise; };
+  const change = desktop.changeWorkspaceAccess(agentId, expected, updatedWorkspace.access);
+  await started.promise;
+  const start = calls.length;
+  overrides.settings = () => inspector();
+  await desktop.refresh();
+  assert.ok(!calls.slice(start).some(request => request.op === 'settings'));
+  readback.resolve(inspector(updatedWorkspace));
+  assert.equal(await change, '');
+  assert.deepEqual(current(), updatedWorkspace);
+});
+
+test('a new session fences old workspace confirmations, outstanding writes and reads, even with identical bindings', async () => {
+  const { desktop, calls, current, expected, overrides } = await workspaceFixture();
+  const pending = deferred();
+  overrides.workspace_access = () => pending.promise;
+  const change = desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full');
+  overrides.session = () => ({ revision: 'next-session', version: 'test' });
+  await desktop.refresh();
+  desktop.selectDevice(agentId);
+  pending.resolve({ id: expected.alias, workspace_access: 'workspace-full' });
+  assert.equal(await change, 'workspaceUnconfirmed');
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full'));
+  assert.equal(calls.filter(request => request.op === 'workspace_access').length, 1);
+  assert.deepEqual(current(), workspace);
+  const read = deferred();
+  const started = deferred<void>();
+  overrides.settings = () => { started.resolve(); return read.promise; };
+  const refresh = desktop.refresh();
+  await started.promise;
+  await desktop.logout();
+  read.resolve(inspector(updatedWorkspace));
+  await refresh;
+  assert.equal(desktop.get().settings, undefined);
+});
+
+test('ordinary settings writes reload the shared local revision without adding permission fields to the draft', async () => {
+  const { desktop, current, overrides } = await workspaceFixture();
+  const settings = { ...localSettings, name: 'Edited' };
+  overrides.save_settings = () => settings;
+  overrides.settings = () => ({ ...inspector({ ...workspace, revision: '9007199254740994' }), settings: { [agentId]: settings } });
+  assert.equal(await desktop.deviceAction({ op: 'save_settings', id: agentId, settings, expected: localSettings }), '');
+  assert.equal(current()?.revision, '9007199254740994');
+  assert.deepEqual(desktop.get().settings?.items[agentId], settings);
+});
 
 test('local model settings keep credentials out of view state and discard a probe from a replaced session', async () => {
   const provider = { source: 'desktop', format: 'openai', base_url: 'https://provider.invalid/v1', model: 'fixture-model' };

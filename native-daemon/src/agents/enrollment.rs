@@ -23,6 +23,7 @@ pub(super) fn rejection(reason: EnrollmentRejection) -> Failure {
         RuntimeLocationUnsafe => (StatusCode::CONFLICT, "agent_runtime_location_unsafe"),
         WorktreeUnavailable => (StatusCode::CONFLICT, "agent_worktree_unavailable"),
         WorkspaceReadUnsupported => (StatusCode::BAD_REQUEST, "workspace_read_unsupported"),
+        WorkspaceFullUnsupported => (StatusCode::BAD_REQUEST, "workspace_full_unsupported"),
         RepoNotPrimary => (StatusCode::BAD_REQUEST, "agent_repo_not_primary"),
         RepoUnsupported => (StatusCode::BAD_REQUEST, "agent_repo_unsupported"),
         BaselineInvalid => (StatusCode::BAD_REQUEST, "agent_baseline_invalid"),
@@ -72,9 +73,16 @@ struct AccessRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccessTarget {
-    id: String,
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum AccessTarget {
+    Current {
+        id: String,
+    },
+    Expected {
+        id: String,
+        connection_id: String,
+        expected_revision: u64,
+    },
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -100,6 +108,11 @@ struct EnrollmentOptions {
     jcode: String,
     context_file: String,
     workspace_read: bool,
+    #[serde(
+        deserialize_with = "agent_social_runtime::explicit_workspace_full",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    workspace_full: bool,
 }
 
 #[derive(Deserialize)]
@@ -250,15 +263,6 @@ impl Agents {
         let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
         if action == "access" {
             let body = read_agent_json::<AccessRequest>(request).await?;
-            if !valid_alias(&body.options.id)
-                || !matches!(
-                    body.mode.as_str(),
-                    "read-only" | "workspace-read" | "workspace-full"
-                )
-                || (cfg!(windows) && body.mode != "read-only")
-            {
-                return Err(invalid());
-            }
             return self
                 .change_access(projection, remote, profile, body, cli_config)
                 .await
@@ -290,7 +294,9 @@ impl Agents {
                 }
             });
         }
-        if options.connection_id.is_empty() && !options.device_id.is_empty() {
+        if options.workspace_full
+            || (options.connection_id.is_empty() && !options.device_id.is_empty())
+        {
             return Err(invalid());
         }
         let _worker_lifecycle = if action == "resume" {
@@ -354,6 +360,29 @@ impl Agents {
         request: AccessRequest,
         cli_config: Option<&Path>,
     ) -> Result<Value, Failure> {
+        let (alias, expected) = match request.options {
+            AccessTarget::Current { id } => (id, None),
+            AccessTarget::Expected {
+                id,
+                connection_id,
+                expected_revision,
+            } => (id, Some((connection_id, expected_revision))),
+        };
+        if !valid_alias(&alias)
+            || expected
+                .as_ref()
+                .is_some_and(|(connection, _)| !valid_id(connection, "agtc_"))
+            || !matches!(
+                request.mode.as_str(),
+                "read-only" | "workspace-read" | "workspace-full"
+            )
+            || (cfg!(windows) && request.mode != "read-only")
+        {
+            return Err(Failure::new(
+                StatusCode::BAD_REQUEST,
+                "agent_management_rejected",
+            ));
+        }
         let session = EnrollmentSession::capture(cli_config.ok_or_else(session_changed)?, profile)?;
         let _lifecycle = timeout(UPSTREAM_TIMEOUT, self.processes.lock())
             .await
@@ -363,11 +392,18 @@ impl Agents {
             .try_hold(&profile.base)
             .map_err(|_| session_changed())?;
         session.check()?;
-        let alias = request.options.id;
-        let (owner, binding, expires_at) = timeout(UPSTREAM_TIMEOUT, async {
+        let changed = || Failure::new(StatusCode::CONFLICT, "settings_changed");
+        let (owner, binding, publish_before) = timeout(UPSTREAM_TIMEOUT, async {
             let owner = live_owner(remote, profile).await?;
-            let binding = managed_binding(projection, &profile.base, &owner, &alias)?
-                .ok_or_else(connection_missing)?;
+            let binding = managed_binding(projection, &profile.base, &owner, &alias)?;
+            let binding = match &expected {
+                Some((connection, revision)) => binding
+                    .filter(|current| {
+                        current.connection_id == *connection && current.revision == *revision
+                    })
+                    .ok_or_else(changed)?,
+                None => binding.ok_or_else(connection_missing)?,
+            };
             let grant = lookup_grant(remote, profile, &binding.connection_id)
                 .await?
                 .ok_or_else(connection_missing)?;
@@ -376,10 +412,7 @@ impl Agents {
             {
                 return Err(grant_revoked());
             }
-            let expires_at = grant.expires_at.ok_or_else(unconfirmed)?;
-            if expires_at <= Utc::now() {
-                return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
-            }
+            let publish_before = grant.publish_before(session.check()?, Utc::now())?;
             if !valid_id(&binding.device_id, "dev_")
                 || !valid_id(&binding.topic_id, "topic_")
                 || grant.topic_id != binding.topic_id
@@ -389,11 +422,10 @@ impl Agents {
             {
                 return Err(grant_mismatch());
             }
-            Ok((owner, binding, expires_at))
+            Ok((owner, binding, publish_before))
         })
         .await
         .map_err(|_| unconfirmed())??;
-        let publish_before = session.check()?.min(expires_at);
         let payload = json!({"action":"access", "mode":request.mode, "publishBefore":publish_before,
             "options":{"id":alias,"connectionId":binding.connection_id,"expectedRevision":binding.revision}});
         let result = self
@@ -403,7 +435,11 @@ impl Agents {
                 &owner,
                 serde_json::to_vec(&payload).map_err(|_| unconfirmed())?,
             )
-            .await?;
+            .await
+            .map_err(|failure| match failure.status {
+                StatusCode::NOT_FOUND if expected.is_some() => changed(),
+                _ => failure,
+            })?;
         let receipt = json!({"id":alias, "workspace_access":request.mode});
         if result != receipt {
             return Err(unconfirmed());
@@ -454,7 +490,12 @@ impl Agents {
         if options.harness.is_empty() {
             options.harness = "jcode".into();
         }
-        check_enrollment_support(&options.harness, options.workspace_read).map_err(rejection)?;
+        let access = check_enrollment_support(
+            &options.harness,
+            options.workspace_read,
+            options.workspace_full,
+        )
+        .map_err(rejection)?;
         let (specified_id, specified_file) = (
             std::mem::take(&mut options.connection_id),
             std::mem::take(&mut options.credential_file),
@@ -642,7 +683,8 @@ impl Agents {
             .await?;
         let inbox = current.subscription.ok_or_else(subscription_conflict)?;
 
-        let publish_before = session.check()?;
+        let session_expiry = session.check()?;
+        let publish_before = current.grant.publish_before(session_expiry, Utc::now())?;
         let result = self
             .worker
             .manage(
@@ -652,11 +694,6 @@ impl Agents {
             )
             .await?;
         let options = &request.options;
-        let access = if options.workspace_read {
-            "workspace-read"
-        } else {
-            "read-only"
-        };
         let workspace = prepared.state_dir.join(format!("worktree-{}", options.id));
         if result["id"] != options.id
             || result["baseline"] != options.baseline
@@ -671,6 +708,7 @@ impl Agents {
         if self.enrollment_blocked(projection, &profile.base, &options.connection_id)? {
             return Err(grant_mismatch());
         }
+        current.grant.publish_before(session_expiry, Utc::now())?;
         Ok(
             json!({"id":options.id,"connection_id":options.connection_id,"device_id":options.device_id,
             "topic_id":options.topic_id,"harness":options.harness,"baseline":options.baseline,
@@ -733,7 +771,7 @@ impl Agents {
             .ok_or_else(runtime_unavailable)
     }
 
-    fn enrollment_blocked(
+    pub(super) fn enrollment_blocked(
         &self,
         projection: &Projection,
         base: &str,
@@ -758,7 +796,7 @@ impl Agents {
     }
 }
 
-fn valid_alias(alias: &str) -> bool {
+pub(super) fn valid_alias(alias: &str) -> bool {
     alias.len() <= 40
         && alias.starts_with(|letter: char| letter.is_ascii_lowercase())
         && alias
@@ -1198,13 +1236,30 @@ impl Grant {
                 .all(|scope| self.scopes.iter().any(|owned| owned == scope))
     }
 
+    fn checked_expiry(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, Failure> {
+        let expires_at = self.expires_at.ok_or_else(unconfirmed)?;
+        if expires_at <= now {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
+        }
+        Ok(expires_at)
+    }
+
+    fn publish_before(
+        &self,
+        session_expiry: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, Failure> {
+        if session_expiry <= now {
+            return Err(session_changed());
+        }
+        Ok(session_expiry.min(self.checked_expiry(now)?))
+    }
+
     fn check_active(&self) -> Result<(), Failure> {
         if self.revoked_at.is_some() {
             return Err(grant_revoked());
         }
-        if self.expires_at.ok_or_else(unconfirmed)? <= Utc::now() {
-            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
-        }
+        self.checked_expiry(Utc::now())?;
         Ok(())
     }
 
@@ -1234,6 +1289,76 @@ impl EnrollmentGrant {
     }
 }
 
+#[test]
+fn enrollment_add_and_receipt_require_both_session_and_grant_to_be_live() {
+    let request: EnrollmentRequest =
+        serde_json::from_value(json!({"options":{"id":"calendar"}})).unwrap();
+    let grant = |expires_at: Option<DateTime<Utc>>| {
+        serde_json::from_value::<Grant>(json!({
+            "id":"agtc_02020202020202020202020202020202","expires_at":expires_at
+        }))
+        .unwrap()
+    };
+    let early = DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::seconds(1);
+    let late = early + chrono::TimeDelta::minutes(1);
+    let tick = chrono::TimeDelta::nanoseconds(1);
+    for (session_expiry, grant_expiry, status, code) in [
+        (late, early, StatusCode::FORBIDDEN, "agent_grant_expired"),
+        (early, late, StatusCode::CONFLICT, "session_changed"),
+        (early, early, StatusCode::CONFLICT, "session_changed"),
+    ] {
+        let current = grant(Some(grant_expiry));
+        let deadline = current
+            .publish_before(session_expiry, early - tick)
+            .unwrap();
+        let add: Value =
+            serde_json::from_slice(&worker_request(&request, "add", Some(deadline)).unwrap())
+                .unwrap();
+        assert_eq!(add["publishBefore"], json!(early));
+        for received_at in [early, early + tick] {
+            let failure = current
+                .publish_before(session_expiry, received_at)
+                .unwrap_err();
+            assert_eq!((failure.status, failure.code), (status, code));
+        }
+    }
+    let missing = grant(None).publish_before(late, early).unwrap_err();
+    assert_eq!(missing.code, "agent_management_unconfirmed");
+}
+
+#[test]
+fn enrollment_forwards_full_only_when_explicit_and_keeps_legacy_lifecycle_options() {
+    let mut body = json!({"options":{"id":"calendar"}});
+    for action in ["pause", "resume", "prepare", "add"] {
+        let request: EnrollmentRequest = serde_json::from_value(body.clone()).unwrap();
+        let deadline = (action == "add").then(Utc::now);
+        let payload: Value =
+            serde_json::from_slice(&worker_request(&request, action, deadline).unwrap()).unwrap();
+        assert!(payload["options"].get("workspaceFull").is_none());
+        assert_eq!(payload["options"]["workspaceRead"], false);
+    }
+    body["options"]["workspaceRead"] = json!(true);
+    let read: EnrollmentRequest = serde_json::from_value(body.clone()).unwrap();
+    assert!(
+        serde_json::to_value(read).unwrap()["options"]
+            .get("workspaceFull")
+            .is_none()
+    );
+    for invalid in [json!(false), json!(null), json!("true")] {
+        body["options"]["workspaceFull"] = invalid;
+        assert!(serde_json::from_value::<EnrollmentRequest>(body.clone()).is_err());
+    }
+    body["options"]["workspaceFull"] = json!(true);
+    let full: EnrollmentRequest = serde_json::from_value(body).unwrap();
+    for action in ["prepare", "add"] {
+        let deadline = (action == "add").then(Utc::now);
+        let payload: Value =
+            serde_json::from_slice(&worker_request(&full, action, deadline).unwrap()).unwrap();
+        assert_eq!(payload["options"]["workspaceRead"], true);
+        assert_eq!(payload["options"]["workspaceFull"], true);
+    }
+}
+
 #[cfg(all(test, unix, feature = "worker-candidate"))]
 mod access_tests {
     use super::*;
@@ -1242,6 +1367,29 @@ mod access_tests {
         os::unix::fs::{OpenOptionsExt, PermissionsExt},
         sync::Arc,
     };
+
+    #[test]
+    fn access_target_requires_both_cas_fields_or_neither() {
+        let connection = "agtc_02020202020202020202020202020202";
+        for invalid in [
+            json!({"id":"calendar","connectionId":connection}),
+            json!({"id":"calendar","expectedRevision":0}),
+            json!({"id":"calendar","connectionId":null,"expectedRevision":null}),
+            json!({"id":"calendar","connectionId":connection,"expectedRevision":-1}),
+            json!({"id":"calendar","connectionId":connection,"expectedRevision":"17"}),
+            json!({"id":"calendar","connectionId":connection,"expectedRevision":0,"workspaceFull":true}),
+        ] {
+            assert!(serde_json::from_value::<AccessTarget>(invalid).is_err());
+        }
+        for revision in [0, u64::MAX] {
+            let target =
+                json!({"id":"calendar","connectionId":connection,"expectedRevision":revision});
+            assert!(matches!(
+                serde_json::from_value::<AccessTarget>(target),
+                Ok(AccessTarget::Expected { expected_revision, .. }) if expected_revision == revision
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn access_checks_the_live_owner_and_binding_without_upstream_mutations() {
@@ -1306,6 +1454,7 @@ mod access_tests {
             concat!(
                 "#!/bin/sh\n",
                 "test \"$2\" = manage || exit 2\n",
+                "test ! -e \"$1/retired\" || exit 3\n",
                 "printf '%s %s' \"$3\" \"$4\" > \"$1/access-actor\"\n",
                 "/bin/cat > \"$1/access-request\" || exit 1\n",
                 "printf '%s' '{\"id\":\"tracedown\",\"workspace_access\":\"workspace-full\"}'\n"
@@ -1321,13 +1470,37 @@ mod access_tests {
         )
         .unwrap();
         let sessions = ipc::Sessions::at(config.path().to_owned());
-        for (token, expected_error) in [
-            ("as_h_foreign", Some("connection_not_found")),
-            ("as_h_expired", Some("agent_grant_expired")),
-            ("as_h_revoked", Some("agent_grant_revoked")),
-            ("as_h_unbound", Some("agent_grant_mismatch")),
-            ("as_h_owner", None),
+        let legacy = json!({"id":ALIAS});
+        let target = |connection: &str, revision: u64| {
+            json!({
+                "id":ALIAS,"connectionId":connection,"expectedRevision":revision
+            })
+        };
+        let current = target(CONNECTION, 17);
+        let other = "agtc_05050505050505050505050505050505";
+        let stale = target(CONNECTION, 16);
+        for (token, options, expected_error) in [
+            (
+                "as_h_owner",
+                target("invalid", 17),
+                Some("agent_management_rejected"),
+            ),
+            ("as_h_foreign", legacy.clone(), Some("connection_not_found")),
+            ("as_h_foreign", current.clone(), Some("settings_changed")),
+            ("as_h_owner", target(other, 17), Some("settings_changed")),
+            ("as_h_owner", stale, Some("settings_changed")),
+            ("as_h_expired", legacy.clone(), Some("agent_grant_expired")),
+            ("as_h_revoked", legacy.clone(), Some("agent_grant_revoked")),
+            ("as_h_unbound", legacy.clone(), Some("agent_grant_mismatch")),
+            ("as_h_revoked", current.clone(), Some("agent_grant_revoked")),
+            ("as_h_owner", legacy.clone(), None),
+            ("as_h_owner", current.clone(), None),
+            ("as_h_retired", legacy, Some("connection_not_found")),
+            ("as_h_retired", current, Some("settings_changed")),
         ] {
+            if token == "as_h_retired" {
+                fs::write(runtime.path().join("retired"), []).unwrap();
+            }
             sessions
                 .write(
                     &base,
@@ -1342,7 +1515,7 @@ mod access_tests {
                 .header(ipc::EXPECT_ACTOR, "human")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"options":{"id":ALIAS},"mode":"workspace-full"}).to_string(),
+                    json!({"options":options,"mode":"workspace-full"}).to_string(),
                 ))
                 .unwrap();
             let result = agents
@@ -1355,28 +1528,34 @@ mod access_tests {
                 )
                 .await;
             if let Some(expected) = expected_error {
-                assert_eq!(result.unwrap_err().code, expected);
+                let failure = result.unwrap_err();
+                assert_eq!(failure.code, expected);
+                if expected == "settings_changed" {
+                    assert_eq!(failure.status, StatusCode::CONFLICT);
+                }
                 assert!(!runtime.path().join("access-request").exists());
             } else {
                 assert_eq!(
                     result.unwrap(),
                     json!({"id":ALIAS,"workspace_access":"workspace-full"})
                 );
+                let payload: Value = serde_json::from_slice(
+                    &fs::read(runtime.path().join("access-request")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    payload,
+                    json!({"action":"access","mode":"workspace-full","publishBefore":GRANT_EXPIRY,
+                    "options":target(CONNECTION, 17)})
+                );
+                fs::remove_file(runtime.path().join("access-request")).unwrap();
             }
         }
         assert_eq!(
             fs::read_to_string(runtime.path().join("access-actor")).unwrap(),
             format!("{base} {OWNER}")
         );
-        let payload: Value =
-            serde_json::from_slice(&fs::read(runtime.path().join("access-request")).unwrap())
-                .unwrap();
-        assert_eq!(
-            payload,
-            json!({"action":"access","mode":"workspace-full","publishBefore":GRANT_EXPIRY,
-            "options":{"id":ALIAS,"connectionId":CONNECTION,"expectedRevision":17}})
-        );
-        assert_eq!(*requests.lock().unwrap(), vec![Method::GET; 9]);
+        assert_eq!(*requests.lock().unwrap(), vec![Method::GET; 20]);
         server.abort();
     }
 }

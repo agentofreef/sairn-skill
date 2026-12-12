@@ -1301,6 +1301,121 @@ async fn settings_require_exact_json_and_only_return_cached_owned_fields() {
 }
 
 #[tokio::test]
+async fn inspector_confines_workspace_details_to_an_active_matching_local_binding() {
+    let directory = private_fixture_directory();
+    let agents = agents_with_fixture(directory.path());
+    let profile = Profile::new("https://example.com", "as_h_owner").unwrap();
+    let remote = reqwest::Client::new();
+    let projection =
+        Projection::open(Connection::open_in_memory().unwrap(), remote.clone()).unwrap();
+    let identity = json!({"actor":{"type":"human","id":OWNER}});
+    db(&projection)
+        .unwrap()
+        .execute(
+            "INSERT INTO profiles(key,credential_grant,identity) VALUES(?,?,?)",
+            params![
+                profile.key,
+                serde_json::to_vec(&identity["actor"]).unwrap(),
+                serde_json::to_vec(&identity).unwrap()
+            ],
+        )
+        .unwrap();
+    let grant = json!({"id":TARGET,"topic_id":TOPIC,"device":{"id":DEVICE},
+        "expires_at":"2099-01-01T00:00:00Z", "work_path":"/not/the/worktree"});
+    let cache = |value: &Value| {
+        db(&projection).unwrap().execute(
+            "INSERT OR REPLACE INTO catalog(profile,kind,id,rank,body) VALUES(?,'grants',?,0,?)",
+            params![profile.key, TARGET, serde_json::to_vec(value).unwrap()],
+        ).unwrap();
+    };
+    cache(&grant);
+    let path = directory.path().join("worktree-helper");
+    let settings = json!({"name":"helper"});
+    let mut entry = json!({"base":profile.base, "id":TARGET, "alias":"helper", "settings":settings,
+        "token":"as_a_not_for_desktop",
+        "binding":{"AgentID":"helper", "ConnectionID":TARGET,"DeviceID":DEVICE,"TopicID":TOPIC},
+        "workspace":{"owner":OWNER,"path":path,"available":false,"mode":"standalone","access":"read-only",
+            "harness":"jcode","revision":u64::MAX}});
+    let roster = |value: &Value| {
+        fs::write(
+            directory.path().join("roster"),
+            json!({"entries":[value]}).to_string(),
+        )
+        .unwrap();
+    };
+    roster(&entry);
+    let inspect = || {
+        agents.serve(
+            &projection,
+            &remote,
+            &profile,
+            Request::get(INSPECTOR)
+                .header(ipc::EXPECT_ACTOR, "human")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap(),
+        json!({(TARGET):settings})
+    );
+    assert_eq!(
+        agents
+            .serve(
+                &projection,
+                &remote,
+                &profile,
+                request(Method::GET, INSPECTOR)
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "actor_mismatch"
+    );
+    assert_eq!(
+        inspect().await.unwrap()["workspaces"][TARGET]["available"],
+        false
+    );
+    assert!(!path.exists());
+    entry["workspace"]["available"] = json!(true);
+    roster(&entry);
+    assert_eq!(
+        inspect().await.unwrap(),
+        json!({"settings":{(TARGET):settings},"workspaces":{(TARGET):{
+            "alias":"helper", "deviceId":DEVICE, "path":path,"mode":"standalone", "access":"read-only",
+            "harness":"jcode", "revision":u64::MAX.to_string(), "available":true,
+            "capability":if cfg!(target_os="macos") {"full"} else {"none"},
+        }}})
+    );
+    for (field, value) in [
+        ("device", json!({"id":OTHER_DEVICE})),
+        ("topic_id", json!(null)),
+        ("expires_at", json!("2001-01-01T00:00:00Z")),
+        ("revoked_at", json!(REVOKED_AT)),
+    ] {
+        let mut invalid = grant.clone();
+        invalid[field] = value;
+        cache(&invalid);
+        assert_eq!(inspect().await.unwrap()["workspaces"], json!({}), "{field}");
+    }
+    cache(&grant);
+    let mut foreign = entry.clone();
+    foreign["workspace"]["owner"] = json!(OTHER);
+    roster(&foreign);
+    assert_eq!(inspect().await.unwrap()["workspaces"], json!({}));
+    roster(&entry);
+    agents
+        .record_proxy_revocation(&projection, &profile, TARGET)
+        .unwrap();
+    assert_eq!(inspect().await.unwrap()["workspaces"], json!({}));
+    projection.invalidate(&profile, None).unwrap();
+    assert_eq!(inspect().await.unwrap_err().code, "unauthorized");
+}
+
+#[tokio::test]
 async fn settings_write_preserves_legacy_payloads_and_checks_live_grants() {
     let directory = private_fixture_directory();
     let state = Arc::new(Upstream::default());

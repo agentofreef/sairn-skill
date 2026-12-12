@@ -5,9 +5,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Conversations, lastVisibleSequence } from '../src/conversation';
 import { Contacts, Devices } from '../src/directory';
 import { LocalModel } from '../src/local-model';
-import { translator } from '../src/locale';
-import { message, room as decodeRoom, type Agent, type LocalModelReport, type Message, type Room, type Settings } from '../src/model';
-import { Desktop } from '../src/state';
+import { translator, type Locale } from '../src/locale';
+import { message, room as decodeRoom, type Agent, type AgentWorkspace, type LocalModelReport, type Message, type Room, type Settings } from '../src/model';
+import { Desktop, type View } from '../src/state';
 import { OverviewWorkspace } from '../src/overview';
 import { lastVisibleInViewport, TopicsWorkspace } from '../src/topic';
 import { Topics } from '../src/topics';
@@ -398,22 +398,31 @@ test('OverviewWorkspace shows honest dashes before directories finish loading', 
   assert.match(rendered, /aria-busy="true"/);
 });
 
-function renderDeviceInspector(overrides: Partial<Settings> = {}) {
+const inspectorId = `agtc_${'d'.repeat(32)}`;
+const inspectorDevice = `dev_${'c'.repeat(32)}`;
+
+function renderDeviceInspector(overrides: Partial<Settings> = {}, options: {
+  agent?: Partial<Agent>; view?: Partial<View>; workspace?: Partial<AgentWorkspace> | null; locale?: Locale;
+} = {}) {
   const agent: Agent = {
-    id: 'agtc_cfg', name: 'Incident Research Agent', description: '',
-    device: { name: 'MacBook-Pro.local', presence: 'online' },
+    id: inspectorId, name: 'Incident Research Agent', description: '',
+    device: { id: inspectorDevice, name: 'MacBook-Pro.local', presence: 'online' },
     presence: 'online', expires: Date.now() + 86_400_000, revoked: false, hidden: false,
-    workPath: '/Users/example/workspace',
+    ...options.agent,
   };
+  const workspace: AgentWorkspace = { alias: 'example', deviceId: inspectorDevice, path: '/Users/example/workspace', mode: 'project',
+    access: 'read-only', harness: 'jcode', revision: '42', available: true, capability: 'full', ...options.workspace };
   return renderToStaticMarkup(createElement(Devices, {
-    desktop, t, locale,
+    desktop, t: translator(options.locale ?? locale), locale: options.locale ?? locale,
     view: {
-      ...desktop.get(),
+      ...desktop.get(), page: 'devices', phase: 'workspace', synced: true, account: { id: 'usr_owner', name: 'Owner' },
+      workspaceBindings: new Map([[inspectorId, inspectorDevice]]),
       loaded: { devices: true },
       devices: [agent],
       selected: { device: agent.id },
       settings: {
         hidden: [],
+        workspaces: options.workspace === null ? undefined : { [agent.id]: workspace },
         items: {
           [agent.id]: {
             name: 'Incident Research Agent',
@@ -426,9 +435,108 @@ function renderDeviceInspector(overrides: Partial<Settings> = {}) {
           },
         },
       },
+      ...options.view,
     },
   }));
 }
+
+test('only an active Agent on the matching local device shows the path, copying and a separate access action', () => {
+  const rendered = renderDeviceInspector();
+  assert.match(rendered, /Working directory on this device/);
+  assert.match(rendered, /Project copy · Jcode/);
+  assert.match(rendered, /Copy path/);
+  assert.match(rendered, /File access: Not granted/);
+  assert.doesNotMatch(rendered, /Revoke file access|Conversations only|File access: Read-only/);
+  assert.match(rendered, /as the owner in a direct message to this Agent or in its linked Topic/);
+  assert.match(rendered, /Others in that Topic may see replies, including file contents/);
+  assert.ok(rendered.indexOf('Change access') > 0 && rendered.indexOf('Change access') < rendered.indexOf('<form'));
+  for (const options of [
+    { agent: { revoked: true } }, { agent: { expires: 0 } }, { agent: { expires: NaN } }, { agent: { device: undefined } },
+    { workspace: { deviceId: `dev_${'8'.repeat(32)}` } }, { view: { account: undefined } }, { view: { workspaceLoadFailed: true } },
+    { view: { unconfirmedRemovals: new Set([inspectorId]) } }, { workspace: null },
+  ]) {
+    const protectedView = renderDeviceInspector({}, options);
+    assert.doesNotMatch(protectedView, /\/Users\/example|Copy path|Change access|Revoke file access/);
+  }
+  assert.match(renderDeviceInspector({}, { workspace: null }), /Update the local SAIRN Runtime/);
+  assert.match(renderDeviceInspector({}, { agent: { device: undefined } }), /no verified device binding/);
+  assert.match(renderDeviceInspector({}, { workspace: { deviceId: 'other' } }), /No matching workspace/);
+});
+
+test('the inspector distinguishes unsupported file access, offline status and Codex committed files', () => {
+  const offline = renderDeviceInspector({}, { view: { synced: false } });
+  assert.match(offline, /Offline. Showing the local configuration/);
+  assert.match(offline, /Copy path/);
+  assert.doesNotMatch(offline, /Change access/);
+  const textOnly = renderDeviceInspector({}, { workspace: { capability: 'none', mode: 'standalone' } });
+  assert.match(textOnly, /Separate workspace · Jcode/);
+  assert.match(textOnly, /Windows is not supported/);
+  assert.doesNotMatch(textOnly, /Change access|Revoke file access/);
+  const readOnly = renderDeviceInspector({}, { workspace: { harness: 'codex', capability: 'read' } });
+  assert.match(readOnly, /Codex can only read committed files in this copy, not uncommitted changes/);
+  assert.match(readOnly, /Change access/);
+  const granted = renderDeviceInspector({}, { workspace: { harness: 'codex', access: 'workspace-read' } });
+  assert.match(granted, /Configured file access: Read-only/);
+  assert.match(granted, /Revoke file access/);
+  assert.doesNotMatch(granted, /Change access|Read\/write/);
+  const codex = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { harness: 'codex', capability: 'read' } });
+  assert.match(codex, /Codex 只能读取此副本中已提交的文件，不含未提交的更改/);
+  assert.doesNotMatch(codex, /允许读写|撤销文件访问/);
+});
+
+test('only read-only and read/write are file permission levels; revocation has its own action', () => {
+  const ungranted = renderDeviceInspector({}, { locale: 'zh-CN' });
+  assert.match(ungranted, /文件权限: 未授权/);
+  assert.doesNotMatch(ungranted, /仅对话|撤销文件访问|文件权限: 只读/);
+  const read = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { access: 'workspace-read' } });
+  assert.match(read, /文件权限: 只读/);
+  assert.match(read, /更改权限/);
+  assert.match(read, /撤销文件访问/);
+  const localized = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { access: 'workspace-full' } });
+  assert.match(localized, /复制路径/);
+  assert.match(localized, /文件权限: 读写/);
+  assert.match(localized, /撤销文件访问/);
+  assert.match(localized, /私聊或其绑定话题/);
+  assert.match(localized, /话题中的其他人也可能看到回复/);
+  assert.match(localized, /Jcode 可在此副本中读取、新建、修改或删除文件。/);
+  assert.match(localized, /权限仅限此副本，不包括原项目或其他目录/);
+  assert.doesNotMatch(localized, /本机工具|执行命令/);
+  assert.match(localized, /更改权限/);
+  const fullAccess = renderDeviceInspector({}, { workspace: { access: 'workspace-full' } });
+  assert.match(fullAccess, /File access: Read\/write/);
+  assert.match(fullAccess, /Revoke file access/);
+  assert.match(fullAccess, /Jcode can read, create, modify or delete files in this copy\./);
+  assert.match(fullAccess, /does not include the original project or other directories/);
+  assert.doesNotMatch(fullAccess, /local tools|run commands/i);
+});
+
+test('a verified unavailable directory remains copyable but never offers more access', () => {
+  const workspace = { available: false };
+  const unavailable = renderDeviceInspector({}, { workspace });
+  assert.match(unavailable, /configured directory is unavailable/);
+  assert.match(unavailable, /cannot grant or increase file access/);
+  assert.match(unavailable, /\/Users\/example\/workspace/);
+  assert.match(unavailable, /Copy path/);
+  assert.doesNotMatch(unavailable, /Change access|Revoke file access/);
+  for (const restriction of [workspace, { capability: 'none' }] as const) {
+    const restricted = { ...restriction, access: 'workspace-read' } as const;
+    const rendered = renderDeviceInspector({}, { workspace: restricted });
+    assert.match(rendered, /Configured file access: Read-only/);
+    assert.match(rendered, /Revoke file access/);
+    assert.doesNotMatch(rendered, /Change access/);
+    const offline = renderDeviceInspector({}, { workspace: restricted, view: { synced: false } });
+    assert.doesNotMatch(offline, /Change access|Revoke file access/);
+  }
+  for (const options of [
+    { workspace, agent: { revoked: true } }, { workspace, view: { account: undefined } },
+    { workspace, view: { workspaceBindings: new Map() } },
+    { workspace: { ...workspace, deviceId: 'other' } }, { workspace, agent: { device: undefined } },
+    { workspace, view: { unconfirmedRemovals: new Set([inspectorId]) } },
+  ]) assert.doesNotMatch(renderDeviceInspector({}, options), /\/Users\/example|Copy path|Revoke file access/);
+  const cold = renderDeviceInspector({}, { workspace, view: { synced: false, workspaceBindings: new Map() } });
+  assert.match(cold, /Connect and refresh device status/);
+  assert.doesNotMatch(cold, /\/Users\/example|Copy path|Change access|Revoke file access/);
+});
 
 test('Devices inspector renders multiline introduction textarea, switch control, compact context input, and Graphite footer', () => {
   const rendered = renderDeviceInspector();

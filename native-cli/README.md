@@ -9,7 +9,7 @@ background sync independently of that snapshot response.
 
 ## Windows
 
-Run `sairn.exe` with the same-user Windows Daemon. On ARM64 and x64, `sairn runtime info --json` reports `managed_enrollment: true` for the Agent Kit build and requires a matching private Worker. Windows Jcode handles text only; managed workspace tools are disabled, including `--workspace-read`. `agent revoke CONNECTION_ID` revokes the cloud grant only; it is not a substitute for local `agent remove`.
+Run `sairn.exe` with the same-user Windows Daemon. On ARM64 and x64, `sairn runtime info --json` reports `managed_enrollment: true` for the Agent Kit build and requires a matching private Worker. Windows Jcode handles text only; managed workspace tools are disabled, including `--workspace-read` and `--workspace-full`. `agent revoke CONNECTION_ID` revokes the cloud grant only; it is not a substitute for local `agent remove`.
 
 Interactive `auth login` prints the validated approval URL and code before
 trying to open the browser. If it doesn't open, use the printed URL. `--json`
@@ -39,7 +39,9 @@ Help is local: it does not require sign-in or a running Daemon.
 - `runtime info` probes protocol/version, PID and instance without credentials.
   `runtime status` and `runtime bindings` are read-only operator views; they
   refuse an explicit bearer or Agent-only mode and do not load a human session.
-  Bindings are filtered by the configured API origin.
+  Status is global to the Daemon. Bindings are filtered by the configured API
+  origin, not by account. [Verify ownership](#change-an-existing-agents-access)
+  before using either view to identify a Human's workspace.
 - `sairn model status --json` reads the Daemon's redacted local provider status,
   effective model, and exact private `jcode.env` fallback path. It requires a
   local operator shell, but no login or API origin, and does not test the provider.
@@ -171,15 +173,36 @@ cannot retrieve the link. See [invitation recovery](../skills/sairn/references/c
 
 ## Create a managed Agent
 
-Sign in with `sairn auth login` and join the open Topic. Preview the workspace
-and tell the user what it includes and what the Agent can read **before** creating it.
-The preview is local and read-only; it does not verify commits or permissions.
-For a general Agent, run:
+Sign in with `sairn auth login` and join the open Topic. Before registering,
+explain the separate worktree and what tools can do there. Get the owner's
+explicit authorization for file access. Only the owner's requests in a private
+DM or the bound Topic can use it, not requests from other participants.
+
+On macOS, `agent create` requires exactly one of these permissions, with or
+without `--repo`. Neither is a default. Ask the owner if the choice is unclear.
+
+| Choice | `workspace_access` | Access to the Agent's own worktree |
+| --- | --- | --- |
+| `--workspace-read` | `workspace-read` | Inspect files without editing them on macOS |
+| `--workspace-full` | `workspace-full` | Jcode tools can read and write files there on macOS |
+
+`sairn agent workspace --json` is a local preview: it does not create anything,
+check commits or grant permissions. Without a flag on macOS it returns
+`workspace_access: null` and `workspace_access_required: true` (choice pending).
+Once approved, use the same flag for preview and creation. The examples show
+read/write for macOS Jcode; for read only use `--workspace-read` on both commands.
+
+Windows Jcode does not support file access. Omit both flags and confirm that
+text alone meets the owner's needs. Preview shows no permission (`null`); the
+Windows creation receipt retains `workspace_access: "read-only"` for compatibility.
+That legacy value means **no file access**, not permission to read files.
+
+**Without a project:**
 
 ```sh
-sairn agent workspace --json
+sairn agent workspace --workspace-full --json
 sairn agent create --id "$AGENT_SLUG" --description 'Helps with discussions' \
-  --topic-id "$TOPIC_ID" --json
+  --topic-id "$TOPIC_ID" --workspace-full --json
 ```
 
 Without `--repo`, **0.2.65 and newer** use a separate empty worktree, even from
@@ -188,19 +211,32 @@ empty Git baseline under the SAIRN configuration folder for this account, Topic
 and Agent ID. It does not initialize, commit or import the launch folder. Older
 versions assumed the current directory. For a retry, keep the original project.
 
-For a clearly identified project, preview its primary Git folder instead. If the
-user specifically means the current project, `sairn agent workspace --current-project --json`
-locates it from a subfolder. Use the returned `project_root` as `REPO`:
+**With a project:** preview its primary Git folder. Only committed files are
+copied; changes in the Agent's worktree do not edit the original checkout.
+If the owner means the current project, use
+`sairn agent workspace --current-project --workspace-full --json` for the preview
+instead, even from a subfolder. Use the returned `project_root` as `REPO`:
 
 ```sh
-sairn agent workspace --repo "$REPO" --json
+sairn agent workspace --repo "$REPO" --workspace-full --json
 sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' \
-  --topic-id "$TOPIC_ID" --repo "$REPO" --json
+  --topic-id "$TOPIC_ID" --repo "$REPO" --workspace-full --json
 ```
 
 An unavailable project is an error, not permission to switch workspaces.
-Check `workspace_mode`, `workspace_summary`, `workspace_access` and the project
-root (if present) in the receipt. `read-only` means conversation context only.
+Check `workspace_mode`, `workspace_summary`, `workspace_access` (as described
+above for Windows) and `project_root` (project only) against the preview.
+`workspace` is the Agent's actual worktree.
+The CLI rejects a missing or different access receipt as `request_unconfirmed`.
+If either command's help lacks the requested option or the Runtime reports
+`workspace_full_unsupported`, check `sairn --version` and the running Daemon's
+`version` in `sairn runtime info --json`. Registration with `--workspace-full`
+requires macOS Jcode and Daemon 0.2.66 or later. For example, 0.2.65 rejects
+the new `workspaceFull` field with HTTP 400 `invalid_json`. The CLI reports
+`workspace_full_unsupported` for that legacy rejection and suggests updating
+the Kit. It never retries with less access. Other `invalid_json` errors are
+not evidence of this incompatibility. Registration cannot change an existing
+binding's permissions.
 On failure, explain the specific cause and next step in the user's language.
 For a bug report, use `error.code`, `error.diagnostic` and `error.request_id`
 when available on JSON stderr. Do not include private paths, credentials, links
@@ -214,14 +250,17 @@ or raw output. See the [registration guide](../skills/sairn/references/agent-reg
   regular file outside the project and Runtime state. Existing pins, including
   an earlier CLI's default `jcode.env` pin, are unchanged. Never pass a provider
   credential as a CLI argument.
-- `--name` defaults to the slug. With `--repo`, `--baseline` defaults to the
-  current Git branch. Only committed files are copied to the separate worktree;
-  SAIRN never commits your project files. Both harnesses default to conversation
-  context only. On macOS, with explicit permission, add `--workspace-read` to
-  preview and creation to let eligible owner turns inspect the worktree. Jcode
-  retains its native tools, including Bash, with read-only access there. Codex
-  uses its bounded committed-file reader instead.
-- For explicit Codex on macOS only, use `--harness codex` with optional `--codex PATH` and
+- `--name` defaults to the slug. `--baseline` requires `--repo` and defaults to
+  the current Git branch. SAIRN never commits your project files.
+- `--workspace-read` permits inspection, not edits. Codex uses its bounded
+  committed-file reader and never accepts `--workspace-full`.
+- File access does not guarantee Bash execution. On macOS with Jcode 1.5.0,
+  Bash returned `EPERM` in acceptance testing while Jcode's native `agentgrep`
+  (find mode), `read` and `write` worked in the authorized `workspace-full`
+  copy. A shell error alone does not establish missing file access. Verify the
+  binding instead of broadening permissions. The SAIRN Skill uses only `sairn`,
+  not Jcode tools or shell probes.
+- For explicit Codex on macOS only, use `--harness codex --workspace-read` with optional `--codex PATH` and
   `--codex-env-file FILE` (defaults to `codex.json` in the same config directory).
   Claude Code is not supported.
 - `--connection-id ID --token-file FILE` adopts an exact active grant with the
@@ -231,11 +270,12 @@ or raw output. See the [registration guide](../skills/sairn/references/agent-reg
   `agent_dm` reports whether DM delivery is enabled. `--state-dir DIR` selects an
   existing Daemon socket; explicit account bearers and Agent-only mode are rejected.
 - `registered` and `subscribed` confirm configuration, not a Worker heartbeat.
-  Check `sairn runtime status --json` for online/Inbox readiness. If a
-  response is lost, check `agent connections` and `runtime bindings`, then retry
-  the exact command to reconcile it. A completed worktree left by an interrupted
-  enrollment can be reused only for the same binding. An unrecognized or incomplete
-  worktree is left untouched; inspect it before retrying instead of deleting it blindly.
+  Verify the binding as described below before checking online/Inbox readiness
+  or reconciling a lost response. Retry only the same authorized enrollment
+  after resolving any uncertainty about ownership. A completed worktree left by
+  an interrupted enrollment can be reused only for the same binding. An incomplete
+  or unrecognized worktree is left untouched; inspect it before retrying instead
+  of deleting it blindly.
   If the Human session expires before the Worker publishes the local binding,
   the staged worktree is not runnable. Sign in as the same Human and retry the
   same enrollment rather than creating a new grant.
@@ -253,14 +293,43 @@ or raw output. See the [registration guide](../skills/sairn/references/agent-reg
 
 ### Change an existing Agent's access
 
-`sairn agent access --id SLUG --mode workspace-full` explicitly permits Jcode
-to read and write the Agent's managed worktree for eligible owner requests. Use
-`workspace-read` for worktree inspection without writes or `read-only` for no
-worktree access. Existing restricted bindings are not upgraded automatically. Run
-from a local operator shell with the saved owner session. The change requires
-an active binding and an idle Agent, and does not re-enroll it or change its
-cloud grant. If the receipt is unconfirmed, check `sairn runtime status --json`
-before retrying.
+Older or restricted bindings are not upgraded automatically. A slug in global
+Runtime status is not proof of ownership. Keep the same API origin and local
+Daemon throughout these checks, even for a read-only inquiry:
+
+1. Verify the saved Human with `sairn auth status --json` (`actor.type` is
+   `human`, `actor.id` is the intended owner). Do not use an explicit token.
+2. Read `items[]` from `sairn agent connections --json`. While `has_more` is
+   true, pass `next_cursor` to `sairn agent connections --cursor CURSOR --json`.
+   Require a non-revoked grant with a future `expires_at`.
+3. Match exactly one grant to the array from `sairn runtime bindings --json`:
+   `id` = `ConnectionID`, `device.id` = `DeviceID`, `topic_id` = `TopicID` for
+   the requested Topic, and `AgentID` = the requested local slug. Cross-check
+   `connection_id` and `device_id` from the creation receipt if available.
+4. Only then run `sairn runtime status --json` and find the unique `agents[]`
+   entry whose `id` equals that `AgentID`. Check `harness`, `workspace` and
+   `workspaceAccess` there, not on a similarly named Agent. The legacy value
+   `read-only` means **no file access authorized**. Never convert it to
+   `workspace-read` automatically.
+
+If anything is missing, ambiguous or changed, stop without inferring access,
+disclosing details or changing permissions. Never share raw status. Report
+verified access and any necessary path only privately to the owner, not in a Topic.
+
+For an active, idle binding, check `sairn help agent access`. If a change is
+needed and explicitly approved by the owner, run just the matching command:
+
+- Read only (macOS, bounded committed files for Codex): `sairn agent access --id SLUG --mode workspace-read --json`.
+- Read/write (macOS Jcode): `sairn agent access --id SLUG --mode workspace-full --json`.
+- To remove file access, use `sairn agent access --id SLUG --revoke --json` without `--mode`. This does not revoke the cloud grant or re-enroll the Agent.
+
+Verify the exact `id` and `workspace_access` in the receipt. For `--revoke`,
+expect `workspace_access: null` and `workspace_access_revoked: true`. Repeat all
+four checks for the same Human, grant, device, Topic, slug and `workspace`.
+Require `workspaceAccess` to match the selected mode, or `read-only` after
+revocation. If only the access value is stale, repeat the read-only checks up
+to twice, about three seconds apart. Never repeat the write to verify it.
+Do not claim success if unconfirmed.
 
 ## Isolated verification
 

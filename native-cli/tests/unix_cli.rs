@@ -28,6 +28,7 @@ const VERIFICATION: &str = "https://example.test/activate";
 const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
 const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
 const MANAGED_SLUG: &str = "calendar-1_dev";
+const MANAGED_TOPIC: &str = "topic_0123456789abcdef0123456789abcdef";
 const CREATE_TOPIC: &[&str] = &["topic", "create", "--title=Garden", "--visibility=private"];
 const FUTURE: &str = "2099-01-01T00:00:00Z";
 const PAST: &str = "2000-01-01T00:00:00Z";
@@ -85,6 +86,12 @@ impl Fixture {
     fn agent(&self, arguments: &[&str]) -> Command {
         let mut command = self.command(arguments);
         command.env("AGENT_SOCIAL_TOKEN", AGENT);
+        command
+    }
+
+    fn create_read_agent(&self) -> Command {
+        let mut command = self.command(CREATE_AGENT);
+        command.arg("--workspace-read");
         command
     }
 
@@ -508,7 +515,10 @@ fn help_alias_matches_both_flags_without_executing_commands() {
         &[][..],
         &["version"],
         &["auth", "logout"],
+        &["runtime", "bindings"],
+        &["runtime", "status"],
         &["agent", "runtime", "pause"],
+        &["agent", "access"],
         &["agent", "workspace"],
         &["agent", "create"],
         &["topic"],
@@ -524,6 +534,34 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             let output = fixture.command(path).arg(flag).output().unwrap();
             assert!(output.status.success(), "{path:?} {flag}: {output:?}");
             assert_eq!(output.stdout, help.as_bytes(), "{path:?} {flag}");
+        }
+        if path == ["agent", "access"]
+            || path == ["runtime", "status"]
+            || path == ["runtime", "bindings"]
+        {
+            for expected in [
+                "sairn auth status --json",
+                "sairn agent connections --json",
+                "sairn runtime bindings --json",
+                "id = ConnectionID",
+                "device.id = DeviceID",
+                "topic_id = TopicID",
+                "agents[].id = AgentID",
+            ] {
+                assert!(help.contains(expected), "{help}");
+            }
+        }
+        if path == ["agent", "workspace"] || path == ["agent", "create"] {
+            for expected in [
+                "--workspace-read",
+                "--workspace-full",
+                "agent create requires exactly one",
+                "choice pending",
+                "Jcode on macOS",
+                "Windows Jcode has no file access",
+            ] {
+                assert!(help.contains(expected), "{help}");
+            }
         }
         if path == ["topic", "create"] {
             for option in [
@@ -593,12 +631,22 @@ fn runtime_status_requires_a_local_operator_and_uses_the_state_override() {
     peer.info();
     peer.request("GET", "/local/v1/runtime")
         .scope(Some(BASE), None);
-    peer.json("200 OK", None, json!({"status": "running"}));
+    let status =
+        json!({"status":"running","agents":[{"id":MANAGED_SLUG,"workspaceAccess":"read-only"}]});
+    peer.json("200 OK", None, status.clone());
     peer.done();
-    assert_eq!(
-        stdout_json(child.wait_with_output().unwrap())["status"],
-        "running"
-    );
+    assert_eq!(stdout_json(child.wait_with_output().unwrap()), status);
+
+    let (child, mut peer) = fixture.connect(&mut fixture.command(&["runtime", "status"]));
+    peer.info();
+    peer.request("GET", "/local/v1/runtime");
+    peer.json("200 OK", None, status);
+    peer.done();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("No file access authorized"));
+    assert!(!text.contains("read-only"));
 }
 
 #[test]
@@ -918,7 +966,9 @@ fn managed_agent_help_and_invalid_arguments_never_contact_daemon() {
             assert!(help.contains(expected), "{help}");
         }
         if command == ["agent", "access"] {
-            assert!(help.contains("--mode=read-only|workspace-read|workspace-full (required)"));
+            assert!(help.contains("--mode=workspace-read|workspace-full\n"));
+            assert!(help.contains("--revoke"));
+            assert!(!help.contains("--mode=read-only"));
         }
         assert!(!help.contains("--prompt"));
     }
@@ -938,7 +988,16 @@ fn managed_agent_help_and_invalid_arguments_never_contact_daemon() {
         &["agent", "pause", "--id=calendar", "--api", OTHER_BASE],
         &["agent", "access", "--id=calendar"],
         &["agent", "access", "--id=calendar", "--mode=read-write"],
-        &["agent", "create", "--workspace-full"],
+        &["agent", "access", "--id=calendar", "--mode=read-only"],
+        &["agent", "access", "--id=calendar", "--revoke=true"],
+        &[
+            "agent",
+            "access",
+            "--id=calendar",
+            "--mode=workspace-read",
+            "--revoke",
+        ],
+        &["agent", "create", "--workspace-full=true"],
     ] {
         error_json(
             fixture.command(args).arg("--json").output().unwrap(),
@@ -994,7 +1053,8 @@ fn workspace_preview_only_discovers_the_current_project_on_request() {
         let plan = stdout_json(preview(directory, &[]));
         assert_eq!(plan["preview"], true);
         assert_eq!(plan["workspace_mode"], "standalone");
-        assert_eq!(plan["workspace_access"], "read-only");
+        assert_eq!(plan.get("workspace_access"), Some(&Value::Null));
+        assert_eq!(plan["workspace_access_required"], true);
         assert!(plan.get("project_root").is_none());
         assert!(
             plan["workspace_summary"]
@@ -1010,7 +1070,7 @@ fn workspace_preview_only_discovers_the_current_project_on_request() {
         plan["workspace_summary"]
             .as_str()
             .unwrap()
-            .contains("cannot read")
+            .contains("pending")
     );
     assert_eq!(
         stdout_json(preview(&nested, &["--current-project", "--workspace-read"]))["workspace_access"],
@@ -1023,7 +1083,10 @@ fn workspace_preview_only_discovers_the_current_project_on_request() {
         2,
         "project_too_broad",
     );
-    error_json(preview(&nested, &["--workspace-read"]), 2, "invalid_usage");
+    let standalone = stdout_json(preview(&nested, &["--workspace-read"]));
+    assert_eq!(standalone["workspace_mode"], "standalone");
+    assert_eq!(standalone["workspace_access"], "workspace-read");
+    assert!(standalone.get("project_root").is_none());
     fs::write(nested.join(".git"), "gitdir: unrelated").unwrap();
     error_json(
         preview(&nested, &["--current-project"]),
@@ -1042,11 +1105,287 @@ const CREATE_AGENT: &[&str] = &[
     "--description",
     "Answer questions",
     "--topic-id",
-    "topic_0123456789abcdef0123456789abcdef",
+    MANAGED_TOPIC,
     "--jcode",
     "/bin/sh",
     "--json",
 ];
+
+fn jcode_receipt(fixture: &Fixture, access: &str) -> Value {
+    json!({"id":MANAGED_SLUG,"connection_id":CONNECTION,
+        "device_id":"dev_0123456789abcdef0123456789abcdef",
+        "topic_id":MANAGED_TOPIC,"baseline":"main",
+        "workspace":fixture.root.path().join("runtime/worktree-fixture"),"harness":"jcode",
+        "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":false})
+}
+
+#[test]
+fn enrollment_requires_explicit_access_before_any_write() {
+    let fixture = Fixture::new();
+    let project = fixture_project(&fixture);
+    fixture.session(BASE, HUMAN, FUTURE);
+    for flags in [
+        &[][..],
+        &["--repo", project.to_str().unwrap()],
+        &["--harness=codex"],
+    ] {
+        let failure = error_json(
+            fixture.command(CREATE_AGENT).args(flags).output().unwrap(),
+            2,
+            "invalid_usage",
+        );
+        let error = &failure["error"];
+        assert_eq!(error["diagnostic"]["stage"], "workspace_selection");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("--workspace-read"));
+        assert!(!message.contains("read-only"));
+        if flags.contains(&"--harness=codex") {
+            assert!(message.contains("bounded committed files"));
+            assert!(!message.contains("--workspace-full"));
+        } else if cfg!(target_os = "macos") {
+            assert!(message.contains("--workspace-full"));
+        }
+    }
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("config/agent-repositories")
+            .exists()
+    );
+    fixture.no_connection();
+}
+
+#[test]
+fn preview_and_create_reject_conflicting_or_unsupported_access_before_enrollment() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for command in [&["agent", "workspace", "--json"][..], CREATE_AGENT] {
+        for (other, code) in [
+            ("--workspace-read", "invalid_usage"),
+            ("--harness=codex", "workspace_full_unsupported"),
+        ] {
+            let failure = error_json(
+                fixture
+                    .command(command)
+                    .args([other, "--workspace-full"])
+                    .output()
+                    .unwrap(),
+                2,
+                code,
+            );
+            assert!(
+                failure["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--workspace-full")
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        error_json(
+            fixture
+                .command(command)
+                .arg("--workspace-full")
+                .output()
+                .unwrap(),
+            2,
+            "workspace_full_unsupported",
+        );
+    }
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
+}
+
+#[test]
+fn workspace_preview_and_enrollment_agree_on_access_with_and_without_a_project() {
+    for (flags, access, summary) in [
+        (&["--workspace-read"][..], "workspace-read", "cannot edit"),
+        #[cfg(target_os = "macos")]
+        (&["--workspace-full"], "workspace-full", "read and write"),
+    ] {
+        for mode in ["standalone", "project"] {
+            let with_project = mode == "project";
+            let fixture = Fixture::new();
+            let project = fixture_project(&fixture);
+            let mut preview = fixture.command(&["agent", "workspace", "--json"]);
+            let mut create = fixture.command(CREATE_AGENT);
+            preview.current_dir(&project).args(flags);
+            create.current_dir(&project).args(flags);
+            if with_project {
+                preview.arg("--current-project");
+                create.arg("--repo").arg(&project).arg("--baseline=main");
+            }
+            let plan = stdout_json(preview.output().unwrap());
+            assert_eq!(plan["workspace_access"], access);
+            assert!(plan.get("workspace_access_required").is_none());
+            let description = plan["workspace_summary"].as_str().unwrap();
+            assert!(description.contains(summary));
+            assert_eq!(plan["workspace_mode"], mode);
+            assert_eq!(plan.get("project_root").is_some(), with_project);
+            fixture.no_connection();
+
+            fixture.session(BASE, HUMAN, FUTURE);
+            let (child, mut peer) = fixture.connect(&mut create);
+            peer.managed_info();
+            if !with_project {
+                peer.managed_owner(HUMAN);
+            }
+            let request = peer.request("POST", "/local/v1/managed-agents/create");
+            request.scope(Some(BASE), Some(("human", HUMAN)));
+            let submitted: Value = serde_json::from_slice(&request.body).unwrap();
+            let fields = &submitted["options"];
+            assert_eq!(fields["harness"], "jcode");
+            assert_eq!(fields["baseline"], "main");
+            assert_eq!(fields["workspaceRead"], true);
+            if access == "workspace-full" {
+                assert_eq!(fields["workspaceFull"], true);
+            } else {
+                assert!(fields.get("workspaceFull").is_none());
+            }
+            if with_project {
+                assert_eq!(fields["repo"], json!(project));
+            } else {
+                let key = ipc::standalone_repo_key(BASE, OWNER, MANAGED_TOPIC, MANAGED_SLUG);
+                let home = fixture.root.path().canonicalize().unwrap();
+                assert_eq!(
+                    fields["repo"],
+                    json!(home.join("config/agent-repositories").join(key))
+                );
+            }
+            peer.json("200 OK", Some("human"), jcode_receipt(&fixture, access));
+            peer.done();
+            let receipt = stdout_json(child.wait_with_output().unwrap());
+            for field in [
+                "workspace_mode",
+                "workspace_access",
+                "workspace_summary",
+                "project_root",
+            ] {
+                assert_eq!(receipt.get(field), plan.get(field));
+            }
+            fixture.no_connection();
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn enrollment_reports_unsupported_full_access_without_downgrading() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let mut command = fixture.command(CREATE_AGENT);
+    command.arg("--workspace-full");
+    let (child, mut peer) = fixture.connect(&mut command);
+    peer.managed_info();
+    peer.managed_owner(HUMAN);
+    peer.request("POST", "/local/v1/managed-agents/create");
+    let message = "This Runtime does not support --workspace-full.";
+    peer.json(
+        "400 Bad Request",
+        None,
+        json!({"error":{"code":"workspace_full_unsupported","message":message}}),
+    );
+    peer.done();
+    let failure = error_json(
+        child.wait_with_output().unwrap(),
+        2,
+        "workspace_full_unsupported",
+    );
+    let error = &failure["error"];
+    assert_eq!(error["message"], message);
+    assert_eq!(error["diagnostic"]["stage"], "workspace_selection");
+    assert_eq!(error["diagnostic"]["workspace_mode"], "standalone");
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn enrollment_diagnoses_only_legacy_workspace_full_json_rejections() {
+    let fixture = Fixture::new();
+    let project = fixture_project(&fixture);
+    fixture.session(BASE, HUMAN, FUTURE);
+    let full = "--workspace-full";
+    let read = "--workspace-read";
+    let bad_request = "400 Bad Request";
+    let invalid = "invalid_json";
+    let baseline = "agent_baseline_invalid";
+    let unsupported = "workspace_full_unsupported";
+    for (version, flag, status, code, expected) in [
+        ("0.2.65", full, bad_request, invalid, unsupported),
+        ("0.2.66", full, bad_request, invalid, invalid),
+        ("0.2.100", full, bad_request, invalid, invalid),
+        ("0.2.65", read, bad_request, invalid, invalid),
+        ("0.2.65", full, "422 Unprocessable Entity", invalid, invalid),
+        ("0.2.65", full, bad_request, baseline, baseline),
+    ] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command.arg("--repo").arg(&project).arg(flag);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.info_request();
+        let mut capabilities = info();
+        capabilities["version"] = json!(version);
+        capabilities["managed_enrollment"] = json!(true);
+        peer.json("200 OK", None, capabilities);
+        let request = peer.request("POST", "/local/v1/managed-agents/create");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["options"]["workspaceFull"] == true, flag == full);
+        let message = "The local Daemon could not complete this request.";
+        peer.json(
+            status,
+            None,
+            json!({"error":{"code":code,"message":message,"request_id":"fixture-trace"}}),
+        );
+        peer.done();
+        let failure = error_json(child.wait_with_output().unwrap(), 2, expected);
+        let error = &failure["error"];
+        assert_eq!(error["request_id"], "fixture-trace");
+        assert_eq!(error["diagnostic"]["daemon_version"], version);
+        if expected == unsupported {
+            assert_eq!(error["diagnostic"]["status"], 400);
+            assert_eq!(error["diagnostic"]["stage"], "workspace_selection");
+            let hint = error["message"].as_str().unwrap();
+            for detail in [
+                "--workspace-full",
+                invalid,
+                version,
+                "Update",
+                "sairn runtime info --json",
+            ] {
+                assert!(hint.contains(detail), "{hint}");
+            }
+        } else {
+            assert_eq!(error["message"], message);
+        }
+        fixture.no_connection();
+    }
+}
+
+#[test]
+fn create_rejects_unconfirmed_workspace_access_in_either_direction() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let project = fixture_project(&fixture);
+    for (flags, returned) in [
+        (&["--workspace-read"][..], "read-only"),
+        (&["--workspace-read"], "workspace-full"),
+        #[cfg(target_os = "macos")]
+        (&["--workspace-full"], "workspace-read"),
+        #[cfg(target_os = "macos")]
+        (&["--workspace-full"], "read-only"),
+    ] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command.arg("--repo").arg(&project).args(flags);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.request("POST", "/local/v1/managed-agents/create");
+        peer.json("200 OK", Some("human"), jcode_receipt(&fixture, returned));
+        peer.done();
+        let error = error_json(child.wait_with_output().unwrap(), 7, "request_unconfirmed");
+        assert_eq!(error["error"]["diagnostic"]["stage"], "verify_receipt");
+    }
+    fixture.no_connection();
+}
 
 #[test]
 fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry() {
@@ -1058,7 +1397,7 @@ fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry
     fs::write(&document, "do not copy this").unwrap();
     let mut first = None;
     for directory in [std::path::Path::new("/"), home, &project] {
-        let mut command = fixture.command(CREATE_AGENT);
+        let mut command = fixture.create_read_agent();
         command
             .current_dir(directory)
             .env("GIT_DIR", project.join(".git"))
@@ -1080,7 +1419,7 @@ fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry
         );
         ipc::private_dir(&repo, false).unwrap();
         assert_eq!(fields["baseline"], "main");
-        assert_eq!(fields["workspaceRead"], false);
+        assert_eq!(fields["workspaceRead"], true);
         assert!(submitted.get("initializeRepo").is_none());
         let tree = Command::new("/usr/bin/git")
             .env_clear()
@@ -1097,10 +1436,11 @@ fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry
             *first.get_or_insert_with(|| fingerprint.clone()),
             fingerprint
         );
-        peer.json("200 OK", Some("human"), json!({"id":MANAGED_SLUG,"connection_id":CONNECTION,
-            "device_id":"dev_0123456789abcdef0123456789abcdef","topic_id":fields["topicId"],"baseline":"main",
-            "workspace":home.join("runtime/worktree-fixture"),"harness":"jcode",
-            "workspace_access":"read-only","registered":true,"subscribed":true,"agent_dm":false}));
+        peer.json(
+            "200 OK",
+            Some("human"),
+            jcode_receipt(&fixture, "workspace-read"),
+        );
         peer.done();
         let result = stdout_json(child.wait_with_output().unwrap());
         assert_eq!(result["workspace_mode"], "standalone");
@@ -1111,7 +1451,7 @@ fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry
     assert!(!project.join(".git/refs/heads/main").exists());
     let repo = first.unwrap().0;
     fs::remove_file(repo.join(".git/refs/heads/main")).unwrap();
-    let (child, mut peer) = fixture.connect(&mut fixture.command(CREATE_AGENT));
+    let (child, mut peer) = fixture.connect(&mut fixture.create_read_agent());
     peer.managed_info();
     peer.managed_owner(HUMAN);
     peer.done();
@@ -1130,7 +1470,7 @@ fn enrollment_does_not_create_a_workspace_without_a_verified_operator_or_in_an_i
     let fixture = Fixture::new();
     let home = fixture.root.path();
     let failure = error_json(
-        fixture.command(CREATE_AGENT).output().unwrap(),
+        fixture.create_read_agent().output().unwrap(),
         3,
         "unauthenticated",
     );
@@ -1138,7 +1478,7 @@ fn enrollment_does_not_create_a_workspace_without_a_verified_operator_or_in_an_i
     fixture.session(BASE, HUMAN, FUTURE);
     let error = error_json(
         fixture
-            .command(CREATE_AGENT)
+            .create_read_agent()
             .arg("--repo")
             .arg(home.join("runtime"))
             .output()
@@ -1151,19 +1491,23 @@ fn enrollment_does_not_create_a_workspace_without_a_verified_operator_or_in_an_i
     assert!(!error.to_string().contains(home.to_str().unwrap()));
     for flags in [["--repo", "/"], ["--repo", home.to_str().unwrap()]] {
         error_json(
-            fixture.command(CREATE_AGENT).args(flags).output().unwrap(),
+            fixture.create_read_agent().args(flags).output().unwrap(),
             2,
             "project_too_broad",
         );
     }
-    for flag in ["--workspace-read", "--baseline=main"] {
-        error_json(
-            fixture.command(CREATE_AGENT).arg(flag).output().unwrap(),
-            2,
-            "invalid_usage",
-        );
-    }
-    let (child, mut peer) = fixture.connect(&mut fixture.command(CREATE_AGENT));
+    let error = error_json(
+        fixture
+            .create_read_agent()
+            .arg("--baseline=main")
+            .output()
+            .unwrap(),
+        2,
+        "invalid_usage",
+    );
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--repo") && !message.contains("--workspace-read"));
+    let (child, mut peer) = fixture.connect(&mut fixture.create_read_agent());
     peer.managed_info();
     peer.managed_owner_request(HUMAN);
     peer.json(
@@ -1183,7 +1527,7 @@ fn registration_reports_the_specific_project_failure_without_switching_workspace
     let fixture = Fixture::new();
     let repo = fixture_project(&fixture);
     fixture.session(BASE, HUMAN, FUTURE);
-    let (child, mut peer) = fixture.connect(fixture.command(CREATE_AGENT).arg("--repo").arg(&repo));
+    let (child, mut peer) = fixture.connect(fixture.create_read_agent().arg("--repo").arg(&repo));
     peer.managed_info();
     peer.request("POST", "/local/v1/managed-agents/create")
         .scope(Some(BASE), Some(("human", HUMAN)));
@@ -1312,7 +1656,7 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         expected["workspace_mode"] = json!("project");
         expected["project_root"] = json!(repo);
         expected["workspace_summary"] = json!(
-            "Separate copy of the project's committed files. The Agent may read them for authorized requests, but cannot edit them."
+            "Separate copy of the project's committed files. The Agent may read files here only for the owner's requests in a private DM or the bound Topic. It cannot edit them."
         );
         assert_eq!(output, expected);
     }
@@ -1384,12 +1728,13 @@ fn managed_agent_create_rejects_foreign_credentials_and_conflicting_harness_flag
         "Answer questions",
         "--topic-id",
         "topic_0123456789abcdef0123456789abcdef",
+        "--workspace-read",
         "--json",
     ];
     for flags in [
         &["--harness", "claude"][..],
         &["--harness", "codex", "--jcode", "/bin/sh"],
-        &["--codex", "/bin/sh", "--workspace-read"],
+        &["--codex", "/bin/sh"],
         &["--connection-id", CONNECTION],
     ] {
         error_json(
@@ -1426,6 +1771,7 @@ fn managed_agent_create_reports_only_a_canonical_recovery_connection() {
             "topic_0123456789abcdef0123456789abcdef",
             "--jcode",
             "/bin/sh",
+            "--workspace-read",
         ]);
         if json_output {
             command.arg("--json");
@@ -1516,16 +1862,14 @@ fn managed_agent_access_requires_saved_owner_scope_and_an_exact_receipt() {
     let fixture = Fixture::new();
     fixture.session(BASE, HUMAN, FUTURE);
     fixture.session(OTHER_BASE, REPLACEMENT, FUTURE);
-    let access = |mode| {
-        fixture.command(&[
-            "agent",
-            "access",
-            "--id",
-            MANAGED_SLUG,
-            "--mode",
-            mode,
-            "--json",
-        ])
+    let access = |mode: &str| {
+        let mut command = fixture.command(&["agent", "access", "--id", MANAGED_SLUG, "--json"]);
+        if mode == "read-only" {
+            command.arg("--revoke");
+        } else {
+            command.args(["--mode", mode]);
+        }
+        command
     };
     error_json(
         access("workspace-full")
@@ -1541,6 +1885,8 @@ fn managed_agent_access_requires_saved_owner_scope_and_an_exact_receipt() {
         ("workspace-read", "workspace-read"),
         ("read-only", "read-only"),
         ("workspace-full", "workspace-read"),
+        ("workspace-read", "read-only"),
+        ("read-only", "workspace-read"),
     ] {
         let (child, mut peer) = fixture.connect(&mut access(mode));
         peer.managed_info();
@@ -1557,10 +1903,15 @@ fn managed_agent_access_requires_saved_owner_scope_and_an_exact_receipt() {
         peer.json("200 OK", Some("human"), receipt.clone());
         peer.done();
         let output = child.wait_with_output().unwrap();
-        if receipt_mode == mode {
-            assert_eq!(stdout_json(output), receipt);
-        } else {
+        if receipt_mode != mode {
             error_json(output, 7, "request_unconfirmed");
+        } else if mode == "read-only" {
+            assert_eq!(
+                stdout_json(output),
+                json!({"id":MANAGED_SLUG,"workspace_access":null,"workspace_access_revoked":true})
+            );
+        } else {
+            assert_eq!(stdout_json(output), receipt);
         }
     }
     fixture.no_connection();

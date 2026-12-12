@@ -163,6 +163,10 @@ pub fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
+pub fn standalone_repo_key(base: &str, owner: &str, topic: &str, slug: &str) -> String {
+    digest(&format!("{base}\0{owner}\0{topic}\0{slug}"))[..32].to_owned()
+}
+
 pub fn actor_kind(token: &str) -> Option<&'static str> {
     let (kind, suffix) = if let Some(suffix) = token.strip_prefix("as_h_") {
         ("human", suffix)

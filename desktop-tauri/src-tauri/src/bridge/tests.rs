@@ -234,6 +234,93 @@ fn background_tray_reads_the_human_snapshot_and_discards_it_on_session_change() 
 
 #[cfg(unix)]
 #[test]
+fn inspector_only_falls_back_to_plain_settings_when_the_local_route_is_missing() {
+    for (status, code) in [(404, "not_found"), (403, "actor_mismatch")] {
+        let fixture = fixture();
+        save_user(fixture.path(), "as_h_fixture");
+        let listener = listen(fixture.path());
+        let server = std::thread::spawn(move || {
+            let (mut stream, headers, body) = accept_request(&listener);
+            assert!(headers.starts_with("GET /local/v1/agents/inspector HTTP/1.1\r\n"));
+            assert!(headers.contains("authorization: Bearer as_h_fixture\r\n"));
+            assert!(body.is_empty());
+            write!(stream,"HTTP/1.1 {status} Failed\r\n{}: 1\r\n{}: {code}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",ipc::PROTOCOL,ipc::ERROR_CODE).unwrap();
+            if status == 404 {
+                let (mut stream, headers, _) = accept_request(&listener);
+                assert!(headers.starts_with("GET /local/v1/agents HTTP/1.1\r\n"));
+                reply_json(&mut stream, json!({(AGENT):{"name":"Existing Agent"}}));
+            }
+        });
+        let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+        let revision = desktop.client.session_revision().unwrap();
+        let response = runtime()
+            .block_on(desktop.handle(request(json!({"op":"settings","revision":revision}))));
+        if status == 404 {
+            assert_eq!(response.unwrap()[AGENT]["name"], "Existing Agent");
+        } else {
+            assert_eq!(response.unwrap_err().code, code);
+        }
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_access_only_sends_the_bound_identity_revision_and_valid_mode() {
+    for confirmed in [true, false] {
+        let fixture = fixture();
+        save_user(fixture.path(), "as_h_fixture");
+        let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+        let revision = desktop.client.session_revision().unwrap();
+        let change = json!({"op":"workspace_access", "id":AGENT, "revision":revision,
+            "alias":"research-agent", "expected_revision":u64::MAX.to_string(), "mode":"workspace-full"});
+        let runtime = runtime();
+        for (field, value) in [
+            ("alias", json!("../folder")),
+            ("id", json!(USER)),
+            ("mode", json!("arbitrary")),
+            ("snapshot", json!(true)),
+            ("expected_revision", json!("-1")),
+        ] {
+            let mut invalid = change.clone();
+            invalid[field] = value;
+            assert_eq!(
+                runtime
+                    .block_on(desktop.handle(request(invalid)))
+                    .unwrap_err()
+                    .code,
+                "invalid_request"
+            );
+        }
+        let mut unexpected = change.clone();
+        unexpected["path"] = json!("/tmp/not-bound");
+        assert!(serde_json::from_value::<Request>(unexpected).is_err());
+        let server = serve_once(fixture.path(), move |headers, body| {
+            assert!(headers.starts_with("POST /local/v1/managed-agents/access HTTP/1.1\r\n"));
+            assert!(headers.contains("authorization: Bearer as_h_fixture\r\n"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({
+                    "options":{"id":"research-agent", "connectionId":AGENT, "expectedRevision":u64::MAX},
+                    "mode":"workspace-full",
+                })
+            );
+            Some(
+                json!({"id":if confirmed {"research-agent"} else {"another-agent"}, "workspace_access":"workspace-full"}),
+            )
+        });
+        let result = runtime.block_on(desktop.handle(request(change)));
+        if confirmed {
+            assert_eq!(result.unwrap()["workspace_access"], "workspace-full");
+        } else {
+            assert_eq!(result.unwrap_err().code, "invalid_response");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn device_save_writes_the_camel_case_settings_and_compare_value_to_ipc() {
     let fixture = fixture();
     save_user(fixture.path(), "as_h_fixture");

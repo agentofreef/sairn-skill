@@ -221,7 +221,11 @@ impl Local {
 
     pub(crate) fn may_read_worktree(&self, lane: Lane<'_>, trusted_sender: &str) -> bool {
         self.config["workspaceRead"].as_bool() == Some(true)
-            && self.config["senderId"].as_str() == Some(trusted_sender)
+            && self.owner_request(lane, trusted_sender)
+    }
+
+    pub(crate) fn owner_request(&self, lane: Lane<'_>, trusted_sender: &str) -> bool {
+        self.config["senderId"].as_str() == Some(trusted_sender)
             && match lane {
                 Lane::Topic { topic_id, .. } => self.config["topicId"].as_str() == Some(topic_id),
                 Lane::Direct { peer_id, .. } => peer_id == trusted_sender,

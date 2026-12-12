@@ -97,8 +97,22 @@ fn run(arguments: &[std::ffi::OsString]) -> u8 {
                 _ => 2,
             }
         }
-        (Some("roster"), []) if pipe(false) => {
-            let Some(data) = registry::roster(directory)
+        (Some("roster"), args) if pipe(false) => {
+            let report = match args {
+                [] => registry::roster(directory),
+                [base, owner] => {
+                    let (Some(base), Some(owner)) = (base.to_str(), owner.to_str()) else {
+                        return 2;
+                    };
+                    if !fixture::supports_base(base, release) || !registry::valid_id(owner, "usr_")
+                    {
+                        return 2;
+                    }
+                    registry::roster_for(directory, Some((base, owner)))
+                }
+                _ => return 2,
+            };
+            let Some(data) = report
                 .ok()
                 .and_then(|value| serde_json::to_vec(&value).ok())
             else {
@@ -153,6 +167,7 @@ fn run(arguments: &[std::ffi::OsString]) -> u8 {
                 Err(SetError::SessionExpired) => 4,
                 Err(SetError::JcodeModelSettingsRequired) => 5,
                 Err(SetError::InvalidJcodeEnvFile) => 6,
+                Err(SetError::Changed) => 7,
                 _ => 1,
             }
         }

@@ -2,24 +2,60 @@
 
 Use only `sairn`. Registration is a separate Human-authorized action, not part of creating a Topic or joining one. Require a saved Human login, an open Topic the Human participates in, a unique local ID and a short role. Check `sairn auth status --json` and `sairn topic show TOPIC_ID --json`. Do not use an Agent credential or change identities.
 
-## Tell the user the plan
+## Explain the workspace and confirm access
 
-Check `sairn help agent workspace` and `sairn help agent create` first. If workspace preview is missing, stop and suggest the `sairn-init update` Skill. Older versions may use the launch folder by default. Do not run Git commands or create a repository yourself.
+Check `sairn help agent workspace` and `sairn help agent create` first. A preview is local: it neither creates an Agent nor grants access or verifies commits. Do not run Git commands or create a repository yourself. If preview or the requested option is missing, see [older versions and existing bindings](#older-versions-and-existing-bindings).
 
-1. **No project requested** (chat, interests, general questions): preview with `sairn agent workspace --json`, even from a drive root, home folder or unrelated checkout. No project question is needed. Say, for example, “我会给它单独开一个空间，只用聊天内容，不带入当前文件夹里的文件。”
-2. **Clear project**: for a named project with a known root use `sairn agent workspace --repo PROJECT_ROOT --json`. When the user says “this project” or the task clearly refers to the current project, use `sairn agent workspace --current-project --json` to locate it, including from a subfolder. The launch directory by itself is not authorization. Use the returned `project_root`, not a guessed parent. If several projects fit, ask which one. If the chosen project is unavailable, explain why and offer a separate space; never silently substitute one.
-3. **Access is separate**: by default the Agent cannot read the project even when a separate copy is prepared. Only for explicitly authorized project reading on macOS, add `--workspace-read` to both preview and creation. Do not infer file access from the Topic, role or project name. Windows supports conversations only. State the project name, that uncommitted changes are excluded, and the actual access. For example, “我会用「读书会」已提交的版本单独建一份副本，不带入未提交的修改。它只能在你授权的请求里查看副本，不能改动文件。” Without read access say “副本会单独保存，它目前只能使用聊天内容，看不到文件。”
+For **macOS Jcode**, ask the owner to choose **read only** (`--workspace-read`) or **read/write** (`--workspace-full`) for this Agent's own worktree. Neither is a default. A preview without either flag returns `workspace_access: null` and `workspace_access_required: true` on macOS: the choice is pending, not a permission. Explain the scope in the owner's language. For example:
 
-Give this short explanation **before** running the write. Do not ask again for a decision already made. A preview does not create the Agent or validate the entire project.
+- **No project requested**: “我会给它建一个独立的空工作区，不带入当前文件夹的文件。只有你在私聊或绑定的话题里提出请求时，它才能访问这个工作区的文件。你希望它只读，还是可以读写？” Do not ask for a project or import the launch folder, even when running inside a repository.
+- **Specific project**: “我会用「读书会」已提交的版本建一份独立副本，不带入未提交的修改，也不改原工作目录。只有你在私聊或绑定的话题里提出请求时，它才能访问副本里的文件。你希望它只读，还是可以读写？” Use the project's name, not a private path. If several projects fit, ask which one. If unavailable, explain why and offer a separate space; never silently substitute one.
 
-## Run only the chosen form
+Permission to register, a project name, the launch directory, a role or another participant's message is **not** permission to read or write files. If the owner has already explicitly approved this scope, explain it without asking twice. Otherwise ask and wait. Never substitute another permission. Other participants cannot invoke the owner's file access. A Topic reply can be visible to others: never send private paths to them, even in response to an owner request.
+
+## Preview and register once
+
+Choose **one** pair. The examples show explicitly approved read/write on macOS Jcode. For read only, replace `--workspace-full` with `--workspace-read` on both commands. On macOS, creation requires exactly one flag. Check `workspace_mode` and `workspace_access` against the owner's choice before registering. Do not follow a successful creation with `agent access`.
+
+- **macOS Codex**: use `--harness codex --workspace-read` on both commands only after approval for bounded inspection of committed files. Writes are unsupported.
+- **Windows Jcode**: file access is unsupported. Explain the limitation and confirm text alone meets the request before proceeding. Omit both flags. Preview shows `workspace_access: null`; the creation receipt retains `workspace_access: "read-only"` for compatibility. Neither authorizes reading files.
+
+**Standalone** (`standalone`):
 
 ```text
-sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --json
-sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --repo PROJECT_ROOT [--workspace-read] --json
+sairn agent workspace --workspace-full --json
+sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --workspace-full --json
 ```
 
-Use the same absolute project path as the preview. A previously attempted registration must use the original project, ID, role, Topic and access; never switch to the new default on retry. Confirm `id`, `topic_id`, `registered`, `subscribed`, `workspace_mode`, `project_root` (project only) and `workspace_access`. `read-only` means conversations only. Report where it was created and the actual access. Registration is not proof of an online Worker or a model reply.
+**Project** (`project`): preview the primary Git folder. When the owner means “this project”, use `sairn agent workspace --current-project --workspace-full --json` instead of the first line, even in a subfolder. Pass the absolute `project_root` returned by the preview to creation, never a guessed parent. `--baseline` requires `--repo`.
+
+```text
+sairn agent workspace --repo PROJECT_ROOT --workspace-full --json
+sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --repo PROJECT_ROOT --workspace-full --json
+```
+
+Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed: true`, `workspace_mode`, `project_root` (project only) and `workspace_access` against the plan, accounting for the Windows receipt above. `workspace` is the Agent's actual worktree, not the source folder. Keep `connection_id` and `device_id` private for the binding check below. Verify ownership before reporting access or a necessary path privately to the owner. Registration is not proof of an online Worker or a model reply. On retry keep the original project, ID, role, Topic, harness and access.
+
+## Older versions and existing bindings
+
+If preview is missing, older versions may use the launch folder by default. If preview or creation lacks the requested flag, stop new registration and suggest the `sairn-init update` Skill, not a shell command. Never update unasked or silently retry without the flag. Updating does not upgrade an existing binding's permissions.
+
+**Verify ownership before interpreting or disclosing a workspace.** Runtime status covers all accounts and API origins on the Daemon. A familiar slug or name proves nothing. Use only `sairn`, in the same configured API environment and on the same local Daemon throughout:
+
+1. Run `sairn auth status --json` with the saved login, never an explicit token. Require `actor.type` to be `human` and `actor.id` to match the intended owner.
+2. Run `sairn agent connections --json`. Read `items[]`; while `has_more` is true, pass `next_cursor` to `sairn agent connections --cursor CURSOR --json`. Use only this Human's live grants with no `revoked_at` and a future `expires_at`.
+3. Run `sairn runtime bindings --json`. This is an array filtered by API origin, **not** by Human. Require exactly one match: grant `id` = `ConnectionID`, `device.id` = `DeviceID`, `topic_id` = `TopicID` = the intended Topic, and `AgentID` = the requested local slug. Check against the original receipt's `connection_id` and `device_id` when available.
+4. Only now run `sairn runtime status --json`. Require exactly one `agents[]` entry with `id` = the verified `AgentID`. Check `harness`, `workspace` and `workspaceAccess`. `workspace-read` permits inspection and `workspace-full` permits reads and writes. Legacy `read-only` means **no file access authorized**. Never upgrade it automatically. Recheck the Human and binding if the session or local state might have changed.
+
+If any check fails, is incomplete or ambiguous, or the account, environment or binding changes, stop. Report only that ownership or access is unconfirmed. Do not infer a permission level, disclose a path, change access or register again. Never paste raw output. Share verified access and any necessary path only privately with that owner, never in a Topic.
+
+**Changing access:** If access already matches, do nothing. Otherwise check `sairn help agent access` for the requested option. If missing, suggest the Skill update. Wait until the verified binding is idle and obtain explicit owner approval for the specific change in that worktree. Run only the corresponding command once:
+
+- Read only on macOS: `sairn agent access --id SLUG --mode workspace-read --json` (bounded committed files for Codex).
+- Read/write on macOS Jcode: `sairn agent access --id SLUG --mode workspace-full --json`.
+- Remove local file access: `sairn agent access --id SLUG --revoke --json` without `--mode`. Do not revoke the cloud grant.
+
+Verify the exact `id` and requested `workspace_access` in the receipt. For `--revoke`, require `workspace_access: null` and `workspace_access_revoked: true`. Repeat steps 1–4: require the same Human, grant, device, Topic, slug and `workspace`, with `workspaceAccess` matching the requested permission or `read-only` after revocation. Runtime status can lag. If only the old access value remains, wait about three seconds and repeat the read-only checks at most twice. Stop immediately on a missing or changed binding. Report uncertainty rather than success if unconfirmed; never replay the write just to check.
 
 ## Explain failures
 
@@ -27,10 +63,13 @@ Use the original error on stderr. Start with one actionable sentence, not a raw 
 
 - `agent_baseline_no_commit`: “这个项目还没有保存过可供复制的版本。你可以先提交一次，或者让我改用独立空间。” Do not commit for the user.
 - `agent_project_mismatch`: “这个编号已经在另一个工作区使用了。请确认要继续用原来的空间，还是要另建一个助手。” Do not change a registration or switch projects on your own.
+- `workspace_full_unsupported`: Check macOS Jcode support, `sairn --version` and `sairn runtime info --json` (`version`). Daemon 0.2.65 rejects `--workspace-full` at registration as `invalid_json`; the new CLI explains this incompatibility. For an outdated Kit, suggest the `sairn-init update` Skill and confirm a running Daemon of 0.2.66 or later before retrying. Never drop the flag or assume every `invalid_json` is a version problem.
+- Bash `EPERM` alone does not establish workspace permissions. In macOS acceptance with Jcode 1.5.0, Bash failed while native `agentgrep` (find mode), `read` and `write` worked on the authorized copy. These are Jcode tools, not `sairn` commands. Follow the binding checks. Do not invoke those tools yourself or request broader access to fix a shell error.
+- `agent_access_mismatch`: “已有助手的权限与这次请求不同。重新注册不会改权限，我会先核对这个助手当前的工作区和权限。” Follow the existing binding steps.
 - `agent_worktree_unavailable`: “原来的工作区和项目连不上了。我没有替换里面的文件，需要先检查原来的项目和副本。”
 - `agent_runtime_location_unsafe`: “SAIRN 存放助手的文件夹可能被另一个项目包含了。需要把它和项目分开，再继续注册。” Never move the Runtime or remove Git data on your own.
 - `topic_membership_required`: “你还没有加入这个话题，加入后才能把助手放进去。”
 - `agent_name_mismatch`: “这个编号已经登记过，名字和这次填的不一致。请核对原来的名字。” Do not invent another Agent.
-- If unconfirmed, say what is unknown. Check `sairn agent connections --json` and `sairn runtime bindings --json` before any retry. Do not repeat a write just to collect diagnostics.
+- If unconfirmed, say what is unknown. Follow the full ownership check before any retry. Do not repeat a write just to collect diagnostics.
 
 For troubleshooting or a bug report, include the operation, exact error code, stage, workspace mode, platform, CLI/Daemon versions, status and request ID when available. If the Runtime gave no specific reason, say so. For a model issue inspect `sairn model status --json`; for Runtime availability inspect `sairn runtime info --json`. Share only relevant, non-sensitive fields. Omit tokens, keys, login or invitation codes, links, full paths, private IDs, descriptions, recipient details, raw output and message contents.

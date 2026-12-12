@@ -1,7 +1,7 @@
 import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
 import {
-  account, agent, authorization, contact, history, inbox, localModelReport, mention, message, modelCatalog, preparations, record, room, rows, settingsRoster, unread, validSettings, validText,
-  type Account, type Agent, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster,
+  account, agent, agentSettings, authorization, contact, history, inbox, localModelReport, mention, message, modelCatalog, preparations, record, room, rows, settingsRoster, unread, validSettings, validText, workspaceModes,
+  type Account, type Agent, type AgentWorkspace, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster, type WorkspaceAccess,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
 
@@ -23,15 +23,23 @@ export type View = {
   selected: Partial<Record<Kind | 'device', string>>; histories: Record<string, History>; drafts: Record<string, Draft>;
   topicViews: Record<string, Record<string, DiscussionSlot>>; topicDrafts: Record<string, Record<string, TopicDraft>>;
   denied: ReadonlySet<string>; removed: ReadonlySet<string>; hidden: ReadonlySet<string>;
-  unconfirmedRemovals: ReadonlySet<string>;
+  unconfirmedRemovals: ReadonlySet<string>; workspaceBindings: ReadonlyMap<string, string>; workspaceLoadFailed: boolean;
   challenge?: Challenge & { deadline: number }; loginBusy: boolean; loginNotice?: string;
 };
 
 export const isOnline = (view: View) => view.synced || Boolean(view.inbox.data && !view.inbox.failed);
+export function localWorkspace(view: View, agent: Agent) {
+  const workspace = view.settings?.workspaces?.[agent.id];
+  if (view.account && !view.workspaceLoadFailed &&
+      !view.removed.has(agent.id) && !view.unconfirmedRemovals.has(agent.id) &&
+      authorization(agent) === 'active' && agent.device?.id && agent.device.id === workspace?.deviceId &&
+      view.workspaceBindings.get(agent.id) === workspace.deviceId) return workspace;
+}
+
 export const emptyDraft: Draft = { text: '', phase: 'ready' };
 const noAccount = (version = '', phase: View['phase'] = 'boot'): View => ({
   phase, version, page: 'home', syncing: false, synced: false, topics: [], dms: [], contacts: [], devices: [], loaded: {}, unread: null,
-  inbox: { cursors: [] }, inboxSource: undefined, localModel: {},
+  inbox: { cursors: [] }, inboxSource: undefined, localModel: {}, workspaceBindings: new Map(), workspaceLoadFailed: false,
   preparations: [], selected: {}, histories: {}, drafts: {}, topicViews: {}, topicDrafts: {}, denied: new Set(), removed: new Set(), hidden: new Set(), unconfirmedRemovals: new Set(), loginBusy: false,
 });
 const directory = (kind: Kind) => kind === 'topic' ? 'topics' : 'dms';
@@ -58,6 +66,8 @@ export class Desktop {
   private inboxJob?: { cursor?: string; task: Promise<void> };
   private requests = new Map<string, object>();
   private roster = {};
+  private deviceWrite = false;
+  private rosterRequiresOnline = false;
   private sessionEpoch = {};
   private selection = {};
   private catalogs = { topics: {}, dms: {} };
@@ -98,6 +108,8 @@ export class Desktop {
     this.requests.clear();
     this.timeouts.clear();
     this.roster = {};
+    this.deviceWrite = false;
+    this.rosterRequiresOnline = false;
     this.selection = {};
     this.catalogs = { topics: {}, dms: {} };
     this.roomEpochs.clear();
@@ -207,8 +219,9 @@ export class Desktop {
     }
     if (explicit) this.set({ syncing: true, notice: undefined });
     const task = (async () => {
-      if (!this.view.account) await this.load(scope);
+      if (!this.view.account) await this.load(scope, this.roster);
       if (this.scope !== scope) return;
+      const roster = this.deviceWrite ? null : this.roster;
       let synced = false;
       try {
         const result = record(await this.call(scope, { op: 'sync' }));
@@ -224,7 +237,7 @@ export class Desktop {
       if (synced !== this.view.synced) {
         this.set({ synced, notice: synced && this.view.notice === 'refreshFailed' ? undefined : this.view.notice });
       }
-      await this.load(scope, explicit);
+      await this.load(scope, roster, explicit, synced);
     })().finally(() => {
       if (this.scope === scope && this.view.syncing) this.set({ syncing: false });
       if (this.syncJob?.scope === scope) this.syncJob = undefined;
@@ -233,7 +246,7 @@ export class Desktop {
     return task;
   }
 
-  private async load(scope: Scope, recheckDenied = false) {
+  private async load(scope: Scope, roster: object | null, recheckDenied = false, synced?: boolean) {
     try {
       const next = account(await this.read(scope, { op: 'account' }));
       if (this.scope !== scope) return;
@@ -248,12 +261,16 @@ export class Desktop {
       if (this.scope === scope) {
         if (accessDenied(failure(error))) this.reject(scope);
         else if (!this.view.account) this.set({ notice: this.errorNotice(error) });
+        else if (roster === this.roster && !this.deviceWrite) this.setRoster({ workspaceLoadFailed: true });
       }
       return;
     }
+    const needsVerification = this.view.devices.some(row => (recheckDenied && row.revoked) ||
+      (this.view.settings?.workspaces && authorization(row) === 'active' && row.device?.id && this.view.workspaceBindings.get(row.id) !== row.device.id));
+    const verifyLive = synced === false && needsVerification && (recheckDenied || isOnline(this.view));
     await Promise.all([
       this.loadRooms(scope, 'topic', recheckDenied), this.loadRooms(scope, 'dm', recheckDenied),
-      this.loadRoster(scope),
+      roster === this.roster && !this.deviceWrite && this.loadRoster(scope, synced ? 'synced' : verifyLive ? 'live' : 'snapshot'),
       this.loadPart(scope, 'contacts', value => ({ contacts: rows(value, contact), loaded: { ...this.view.loaded, contacts: true } }), { contacts: [] }),
       this.loadPart(scope, 'unread', value => ({ unread: unread(value) ?? this.view.unread }), { unread: null }),
     ]);
@@ -346,24 +363,69 @@ export class Desktop {
     }
   }
 
-  private async loadRoster(scope: Scope) {
-    const epoch = this.roster;
-    await Promise.all([
-      this.read(scope, { op: 'devices' }).then(value => {
-        if (this.scope === scope && epoch === this.roster) {
-          this.set({ devices: rows(value, agent).filter(row => !this.view.removed.has(row.id)), loaded: { ...this.view.loaded, devices: true } });
+  private denyWorkspace(id: string) {
+    this.rosterRequiresOnline = true;
+    const workspaceBindings = new Map(this.view.workspaceBindings);
+    workspaceBindings.delete(id);
+    this.setRoster({ workspaceBindings });
+  }
+
+  private setRoster(patch: Partial<View>, verified = false) {
+    if (patch.devices) {
+      const bindings = new Map<string, string>();
+      for (const row of patch.devices) {
+        const device = row.device?.id;
+        if (device && authorization(row) === 'active' && (verified || this.view.workspaceBindings.get(row.id) === device)) {
+          bindings.set(row.id, device);
         }
-      }).catch(error => {
-        if (this.scope === scope && epoch === this.roster && accessDenied(failure(error))) {
-          this.set({ devices: [], settings: undefined, selected: { ...this.view.selected, device: undefined } });
-        }
-      }),
-      this.call(scope, { op: 'settings' }).then(value => {
-        if (this.scope === scope && epoch === this.roster) this.set({ settings: settingsRoster(value) });
-      }).catch(error => {
-        if (this.scope === scope && epoch === this.roster && accessDenied(failure(error))) this.set({ settings: undefined });
-      }),
-    ]);
+      }
+      patch.workspaceBindings = bindings;
+    }
+    const next = { ...this.view, ...patch };
+    if (next.settings?.workspaces) {
+      const workspaces: Record<string, AgentWorkspace> = {};
+      for (const row of next.devices) {
+        const workspace = localWorkspace(next, row);
+        if (workspace) workspaces[row.id] = workspace;
+      }
+      patch.settings = { ...next.settings, workspaces };
+    }
+    this.set(patch);
+  }
+
+  private async loadRoster(scope: Scope, source: 'snapshot' | 'synced' | 'live' = 'snapshot') {
+    if (this.scope !== scope) return false;
+    const epoch = this.roster = {};
+    const current = () => this.scope === scope && epoch === this.roster;
+    const live = this.rosterRequiresOnline || source === 'live';
+    const devices = this.read(scope, { op: 'devices' }, !live).then(value => {
+      if (!current()) return false;
+      const verified = live || source === 'synced';
+      const list = new Map(rows(value, agent).filter(row => !this.view.removed.has(row.id)).map(row => [row.id, row]));
+      if (!verified) {
+        for (const row of this.view.devices) if (row.revoked) list.set(row.id, row);
+      }
+      this.rosterRequiresOnline = false;
+      this.setRoster({ devices: [...list.values()], loaded: { ...this.view.loaded, devices: true } }, verified);
+      return true;
+    }).catch(error => {
+      if (current() && accessDenied(failure(error))) {
+        this.roster = {};
+        this.rosterRequiresOnline = true;
+        this.setRoster({ devices: [], settings: undefined, selected: { ...this.view.selected, device: undefined } });
+      } else if (current()) this.setRoster({ workspaceLoadFailed: true });
+      return false;
+    });
+    if (live) await devices;
+    if (!current()) return false;
+    const local = this.call(scope, { op: 'settings' }).then(settingsRoster).then(async settings => {
+      const verified = await devices;
+      if (current()) this.setRoster({ settings, workspaceLoadFailed: !verified });
+    }).catch(error => {
+      if (current()) this.setRoster({ workspaceLoadFailed: true, settings: accessDenied(failure(error)) ? undefined : this.view.settings });
+    });
+    await Promise.all([devices, local]);
+    return current() && !this.view.workspaceLoadFailed;
   }
 
   navigate(page: Page) {
@@ -959,12 +1021,52 @@ export class Desktop {
     }
   }
 
+  async changeWorkspaceAccess(id: string, expected: AgentWorkspace, mode: WorkspaceAccess): Promise<string> {
+    const scope = this.scope;
+    const selection = this.selection;
+    const agent = this.view.devices.find(row => row.id === id);
+    if (!scope || !agent || !expected || this.deviceWrite || this.view.page !== 'devices' || this.view.selected.device !== id ||
+        localWorkspace(this.view, agent) !== expected || mode === expected.access ||
+        (mode !== 'read-only' && !workspaceModes(expected).includes(mode))) return 'workspaceChanged';
+    if (!isOnline(this.view)) return 'workspaceOffline';
+    this.deviceWrite = true;
+    this.roster = {};
+    try {
+      let issue = '';
+      try {
+        const receipt = record(await this.call(scope, { op: 'workspace_access', id, alias: expected.alias, expected_revision: expected.revision, mode }));
+        if (receipt.id !== expected.alias || receipt.workspace_access !== mode) issue = 'workspaceUnconfirmed';
+      } catch (error) {
+        if (this.scope !== scope) return 'workspaceUnconfirmed';
+        const detail = failure(error);
+        if ([403, 404, 410].includes(detail.status)) this.denyWorkspace(id);
+        issue = detail.code === 'agent_worktree_unavailable' ? 'workspaceAccessUnavailable'
+          : detail.status === 409 ? 'workspaceChanged'
+          : detail.status >= 400 && detail.status < 500 ? 'workspaceRejected' : 'workspaceUnconfirmed';
+      }
+      if (this.scope !== scope) return 'workspaceUnconfirmed';
+      const verified = await this.loadRoster(scope);
+      if (issue) return issue;
+      const fresh = this.view.devices.find(row => row.id === id);
+      const workspace = fresh && localWorkspace(this.view, fresh);
+      if (!verified || selection !== this.selection || !workspace || workspace.alias !== expected.alias ||
+          workspace.deviceId !== expected.deviceId || workspace.path !== expected.path || workspace.access !== mode ||
+          workspace.mode !== expected.mode || workspace.harness !== expected.harness ||
+          (mode !== 'read-only' && !workspaceModes(workspace).includes(mode)) ||
+          BigInt(workspace.revision) !== BigInt(expected.revision) + 1n) return 'workspaceUnconfirmed';
+      return '';
+    } finally {
+      if (this.scope === scope) this.deviceWrite = false;
+    }
+  }
+
   async deviceAction(request: Extract<ProtectedRequest, { op: 'save_settings' | 'hide_agent' | 'remove_agent' }>) {
     const scope = this.scope;
     const agent = this.view.devices.find(row => row.id === request.id);
-    if (!scope || !agent || (request.op === 'hide_agent' && !agent.revoked) ||
+    if (!scope || !agent || this.deviceWrite || (request.op === 'hide_agent' && !agent.revoked) ||
       (request.op === 'remove_agent' && this.view.unconfirmedRemovals.has(request.id)) ||
       (request.op === 'save_settings' && (authorization(agent) !== 'active' || !validSettings(request.settings) || !validSettings(request.expected)))) return 'actionUnavailable';
+    this.deviceWrite = true;
     this.roster = {};
     try {
       const result = await this.call(scope, request);
@@ -973,46 +1075,56 @@ export class Desktop {
       if (request.op === 'hide_agent') {
         this.set({ hidden: new Set(this.view.hidden).add(request.id) });
       } else if (request.op === 'remove_agent') {
-        this.set({ devices: this.view.devices.filter(row => row.id !== request.id),
+        this.setRoster({ devices: this.view.devices.filter(row => row.id !== request.id),
           removed: new Set(this.view.removed).add(request.id), selected: { ...this.view.selected, device: undefined },
           settings: this.view.settings && { ...this.view.settings, items: omit(this.view.settings.items, request.id) },
           preparations: this.view.preparations.filter(item => item.agent !== request.id) });
       } else {
-        if (!validSettings(result) || !this.view.settings) throw invalid;
-        this.set({ settings: { ...this.view.settings, items: { ...this.view.settings.items, [request.id]: result } } });
+        const settings = agentSettings(result);
+        if (!settings || !this.view.settings) throw invalid;
+        this.set({ settings: { ...this.view.settings, items: { ...this.view.settings.items, [request.id]: settings } } });
+        if (this.view.settings.workspaces?.[request.id]) await this.loadRoster(scope);
       }
-      return '';
+      return this.scope === scope ? '' : 'actionUnavailable';
     } catch (error) {
       if (request.op === 'remove_agent' && (this.scope === scope ||
         (this.scope?.revision === scope.revision && failure(error).code === 'revocation_unconfirmed'))) {
-        this.set({ unconfirmedRemovals: new Set(this.view.unconfirmedRemovals).add(request.id) });
+        this.setRoster({ unconfirmedRemovals: new Set(this.view.unconfirmedRemovals).add(request.id) });
       }
-      if (request.op === 'save_settings' && failure(error).code === 'settings_changed') {
-        await this.loadRoster(scope);
-        return 'settingsChanged';
+      if (request.op === 'save_settings' && this.scope === scope) {
+        const detail = failure(error);
+        if (accessDenied(detail)) this.denyWorkspace(request.id);
+        if (accessDenied(detail) || detail.code === 'settings_changed') await this.loadRoster(scope);
+        if (detail.code === 'settings_changed') return 'settingsChanged';
       }
       return 'actionUnavailable';
+    } finally {
+      if (this.scope === scope) this.deviceWrite = false;
     }
   }
 
   async checkDeviceRemoval(id: string): Promise<Agent | 'missing' | 'unconfirmed'> {
     const scope = this.scope;
-    if (!scope || !this.view.unconfirmedRemovals.has(id)) return 'unconfirmed';
+    if (!scope || this.deviceWrite || !this.view.unconfirmedRemovals.has(id)) return 'unconfirmed';
+    this.deviceWrite = true;
     const epoch = this.roster = {};
     try {
       const [value, local] = await Promise.all([this.read(scope, { op: 'devices' }, false), this.call(scope, { op: 'settings' })]);
-      if (this.scope !== scope || this.roster !== epoch || !local || typeof local !== 'object' || Array.isArray(local)) return 'unconfirmed';
+      if (this.scope !== scope || this.roster !== epoch) return 'unconfirmed';
       const projection = record(value);
-      const fresh = rows(value, agent).find(row => row.id === id);
+      const devices = rows(value, agent).filter(row => !this.view.removed.has(row.id));
+      const fresh = devices.find(row => row.id === id);
       const settings = settingsRoster(local);
-      if (!fresh && (!Array.isArray(projection.items) || projection.has_more !== false || settings.items[id])) return 'unconfirmed';
+      if (!fresh && (!Array.isArray(projection.items) || projection.has_more !== false || settings.items[id] || settings.workspaces?.[id])) return 'unconfirmed';
       const unconfirmedRemovals = new Set(this.view.unconfirmedRemovals);
       unconfirmedRemovals.delete(id);
-      this.set({ settings, unconfirmedRemovals, devices: this.view.devices.flatMap(row => row.id === id ? fresh ?? [] : row),
-        selected: !fresh && this.view.selected.device === id ? { ...this.view.selected, device: undefined } : this.view.selected });
+      this.setRoster({ settings, unconfirmedRemovals, workspaceLoadFailed: false, devices,
+        selected: !fresh && this.view.selected.device === id ? { ...this.view.selected, device: undefined } : this.view.selected }, true);
       return fresh ?? 'missing';
     } catch {
       return 'unconfirmed';
+    } finally {
+      if (this.scope === scope) this.deviceWrite = false;
     }
   }
 

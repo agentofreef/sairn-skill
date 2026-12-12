@@ -191,6 +191,28 @@ impl Error {
         self
     }
 
+    pub(crate) fn registration_request(
+        mut self,
+        project: bool,
+        workspace_full: bool,
+        version: Option<&str>,
+    ) -> Self {
+        if workspace_full
+            && self.is_remote(StatusCode::BAD_REQUEST, "invalid_json")
+            && let Some(version) = version
+            && version
+                .split('.')
+                .filter_map(|part| part.parse::<u32>().ok())
+                .lt([0, 2, 66])
+        {
+            self.code = "workspace_full_unsupported".into();
+            self.message = format!(
+                "Daemon {version} does not recognize --workspace-full during registration (invalid_json). Update the SAIRN Agent Kit and verify Daemon 0.2.66 or later with 'sairn runtime info --json' before retrying with the same flag."
+            );
+        }
+        self.registration("registration", project, version)
+    }
+
     pub(crate) fn registration(
         mut self,
         stage: &'static str,
@@ -198,6 +220,7 @@ impl Error {
         version: Option<&str>,
     ) -> Self {
         let stage = match self.code.as_str() {
+            "workspace_read_unsupported" | "workspace_full_unsupported" => "workspace_selection",
             "agent_baseline_no_commit" | "agent_baseline_invalid" => "project_baseline",
             "agent_workspace_invalid"
             | "agent_workspace_conflict"
