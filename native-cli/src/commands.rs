@@ -25,10 +25,12 @@ use std::{
 };
 use url::form_urlencoded;
 
+mod invite;
 mod model_status;
 mod topic;
 #[cfg(windows)]
 mod windows_body;
+mod workspace;
 
 const COMMAND_NAME: &str = env!("CARGO_BIN_NAME");
 
@@ -41,6 +43,8 @@ enum Action {
     Login,
     Logout,
     CreateTopic,
+    CreateInvite,
+    Workspace,
     CreateAgent,
     ManagedAgent(&'static str),
     RevokeAgent,
@@ -61,7 +65,11 @@ impl Action {
     }
 
     fn saved_human(self) -> bool {
-        self.managed_write() || matches!(self, Self::Get(LOCAL_AGENTS | HUMAN_INBOX))
+        self.managed_write()
+            || matches!(
+                self,
+                Self::Get(LOCAL_AGENTS | HUMAN_INBOX) | Self::CreateInvite
+            )
     }
 
     fn allows_prompt(self) -> bool {
@@ -69,6 +77,7 @@ impl Action {
             && !matches!(
                 self,
                 Self::Version
+                    | Self::Workspace
                     | Self::Info
                     | Self::OperatorRead(_)
                     | Self::Login
@@ -100,6 +109,7 @@ impl Spec {
             Action::Login => "Start sign-in and wait for the Human to approve it.",
             Action::Logout => "Sign out the saved Human session.",
             Action::Get("/v1/me") => "Verify the current account, actor and scopes.",
+            Action::Workspace => "Preview the workspace and file access without creating anything.",
             Action::CreateAgent => "Register a managed Agent for an open Topic.",
             Action::ManagedAgent(ACCESS_AGENT) => "Change an Agent's local workspace access.",
             Action::ManagedAgent(PAUSE_AGENT) => "Pause a local Agent.",
@@ -111,6 +121,7 @@ impl Spec {
             Action::Get(AGENT_CONNECTIONS) => "List the Human's Agent connections.",
             Action::Get("/v1/agent/status") => "Show the current Agent's status.",
             Action::CreateTopic => "Create a Topic with an explicit audience.",
+            Action::CreateInvite => "Create a private Topic invitation link as the Human owner.",
             Action::Get("/v1/topics") if self.operands.is_empty() => "List visible Topics.",
             Action::Get("/v1/topics") => "Show one Topic and your participation status.",
             Action::Get("/v1/dm") => "List direct conversations.",
@@ -181,6 +192,12 @@ const COMMANDS: &[Spec] = &[
     command("auth logout", "", "", Action::Logout),
     command("agent status", "", "", Action::Get("/v1/agent/status")),
     command(
+        "agent workspace",
+        "",
+        "repo=DIR current-project workspace-read",
+        Action::Workspace,
+    ),
+    command(
         "agent create",
         "",
         "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR baseline=BRANCH workspace-read harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
@@ -231,6 +248,12 @@ const COMMANDS: &[Spec] = &[
         "",
         "title=TEXT visibility=private|unlisted|public description=TEXT type=social|discussion|activity participation-policy=private|open idempotency-key=KEY",
         Action::CreateTopic,
+    ),
+    command(
+        "topic invite create",
+        "TOPIC_ID",
+        invite::OPTIONS,
+        Action::CreateInvite,
     ),
     command("topic list", "", PAGE, Action::Get("/v1/topics")),
     command("topic show", "TOPIC_ID", "", Action::Get("/v1/topics")),
@@ -326,6 +349,7 @@ fn help(group: &str) -> Reply {
             let qualifier = if matches!(option, "id=SLUG" | "yes")
                 || matches!(spec.action, Action::CreateTopic)
                     && (option == "title=TEXT" || option.starts_with("visibility="))
+                || matches!(spec.action, Action::CreateInvite) && option.starts_with("kind=")
                 || matches!(spec.action, Action::ManagedAgent(ACCESS_AGENT))
                     && option.starts_with("mode=")
                 || matches!(spec.action, Action::CreateAgent)
@@ -347,15 +371,17 @@ fn help(group: &str) -> Reply {
             }
             Action::OperatorRead(_) => "No bearer is sent.",
             Action::Get(HUMAN_INBOX) => "Explicit tokens and Agent-only mode are not supported.",
-            Action::CreateAgent => {
-                "Jcode uses the device model settings unless --jcode-env-file pins a private file. --repo requires a committed local Git baseline."
+            Action::Workspace => {
+                "Use --current-project only when the user means the project containing this folder. Pass the returned project_root to agent create --repo. Without a project, a separate workspace is planned. This local preview does not verify commits, sign in or grant access."
             }
+            Action::CreateAgent => workspace::HELP,
             Action::ManagedAgent(ACCESS_AGENT) => "Full worktree access is Jcode-only.",
             Action::RemoveAgent => "Detaches the local Worker and removes the roster entry.",
             Action::SetAgentSettings => {
                 "Replace local settings with a JSON object that includes the previous settings in expected."
             }
             Action::CreateTopic => topic::HELP,
+            Action::CreateInvite => invite::HELP,
             Action::Get("/v1/topics") if spec.operands.is_empty() => {
                 "Example: sairn topic list --limit=10 --json"
             }
@@ -486,10 +512,16 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     if spec.action.saved_human()
         || matches!(
             spec.action,
-            Action::OperatorRead(_) | Action::Login | Action::Logout
+            Action::OperatorRead(_) | Action::Login | Action::Logout | Action::Workspace
         )
     {
         require_operator(mode)?;
+    }
+    if matches!(spec.action, Action::Workspace) {
+        let plan = workspace::Plan::select(&options)?;
+        let mut preview = json!({"preview":true});
+        plan.describe(&mut preview);
+        return Ok(Reply::Json(preview));
     }
     let wire = if style.prompt {
         Wire::Prompt
@@ -497,8 +529,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         Wire::Json
     };
     let mut snapshot = None;
-    let call = match spec.action {
-        Action::Version => unreachable!(),
+    let mut enrollment = None;
+    let mut call = match spec.action {
+        Action::Version | Action::Workspace => unreachable!(),
         Action::Info => Call::new(Method::GET, "/local/v1/info", Wire::Json),
         Action::OperatorRead(route) => Call::new(Method::GET, route, Wire::Json),
         Action::Doctor => Call::new(Method::GET, "/health/ready", wire),
@@ -506,7 +539,25 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         Action::Logout => Call::new(Method::DELETE, AUTH_SESSION, Wire::Json),
         Action::Sync => Call::new(Method::POST, "/local/v1/sync", Wire::Json),
         Action::CreateTopic => topic::create_call(&options)?,
-        Action::CreateAgent => create_agent_call(&options)?,
+        Action::CreateInvite => {
+            if !style.json {
+                return Err(Error::usage(
+                    "Use --json and keep the invitation link private.",
+                ));
+            }
+            invite::create_call(operands[0], &options)?
+        }
+        Action::CreateAgent => {
+            let project = options.contains_key("repo");
+            let plan = workspace::Plan::select(&options)
+                .map_err(|error| error.registration("workspace_selection", project, None))?;
+            let fields = create_agent_options(&options)
+                .map_err(|error| error.registration("agent_configuration", project, None))?;
+            enrollment = Some((plan, fields));
+            let mut call = Call::new(Method::POST, CREATE_AGENT, Wire::Json);
+            call.success_status = Some(StatusCode::OK);
+            call
+        }
         Action::ManagedAgent(route) => managed_agent_call(route, &options)?,
         Action::RevokeAgent | Action::RemoveAgent | Action::SetAgentSettings => {
             agent_connection_call(spec.action, operands[0], &options)?
@@ -554,9 +605,16 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         Action::Api => raw_call(operands[0], operands[1], wire, &options)?,
     };
     let read_model = matches!(spec.action, Action::OperatorRead(LOCAL_MODEL));
-    let model_context = |error| {
+    let model_context = |error: Error| {
         if read_model {
             model_status::unchecked(error)
+        } else {
+            error
+        }
+    };
+    let registration = |error: Error, stage| {
+        if matches!(spec.action, Action::CreateAgent) {
+            error.registration(stage, options.contains_key("repo"), None)
         } else {
             error
         }
@@ -564,13 +622,16 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     let scope = if read_model || matches!(spec.action, Action::Info) {
         None
     } else {
-        Some(Scope::select(
-            !matches!(
-                spec.action,
-                Action::Doctor | Action::OperatorRead(_) | Action::Login
-            ),
-            mode,
-        )?)
+        Some(
+            Scope::select(
+                !matches!(
+                    spec.action,
+                    Action::Doctor | Action::OperatorRead(_) | Action::Login
+                ),
+                mode,
+            )
+            .map_err(|error| registration(error, "sign_in"))?,
+        )
     };
     if matches!(
         spec.action,
@@ -606,7 +667,8 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             ))
         })?
         .block_on(async {
-            let (mut daemon, info) = Daemon::connect(&directory).await?;
+            let (mut daemon, info) = Daemon::connect(&directory).await
+                .map_err(|error| registration(error, "daemon_connection"))?;
             if read_model {
                 return model_status::public_report(daemon.request_local(call).await?);
             }
@@ -619,23 +681,43 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             if matches!(spec.action, Action::CreateAgent | Action::ManagedAgent(_))
                 && info["managed_enrollment"].as_bool() != Some(true)
             {
-                return Err(Error::new(
+                return Err(registration(Error::new(
                     1,
                     "daemon_incompatible",
-                    "The local Daemon did not confirm managed Agent control.",
-                ));
+                    "This Runtime cannot register or manage Agents. Update the SAIRN Agent Kit on this device.",
+                ), "runtime_support"));
             }
             if matches!(spec.action, Action::ManagedAgent(_)) {
-                let identity = daemon
-                    .request(&scope, Call::new(Method::GET, "/v1/me", Wire::Json))
-                    .await?
-                    .into_json()?;
-                let actor = check_actor(&identity, &scope)?;
-                if !human_id(&actor.id) {
-                    return Err(actor_mismatch());
-                }
+                verified_owner(&mut daemon, &scope).await?;
             }
-            let mut reply = if let Some((kind, id, limit)) = snapshot {
+            let mut reply = if let Some((plan, mut fields)) = enrollment {
+                let diagnostic = |error: Error, stage| {
+                    error.registration(stage, plan.project.is_some(), info["version"].as_str())
+                };
+                if !style.json {
+                    eprintln!("{}", plan.summary());
+                    if let Some(root) = &plan.project {
+                        eprintln!("Project: {}", root.display());
+                    }
+                }
+                if let Some(root) = &plan.project {
+                    fields["repo"] = json!(root);
+                } else {
+                    let owner = verified_owner(&mut daemon, &scope).await
+                        .map_err(|error| diagnostic(error, "verify_owner"))?;
+                    let repo = workspace::standalone(&scope.base, &owner, options["topic-id"], options["id"], &directory)
+                        .map_err(|error| diagnostic(error, "prepare_workspace"))?;
+                    fields["repo"] = json!(repo);
+                    fields["baseline"] = json!("main");
+                }
+                call.body = json!({"options": fields}).to_string().into_bytes();
+                let result = daemon.request(&scope, call).await
+                    .map_err(|error| diagnostic(error, "registration"))?;
+                let mut receipt = result.into_json().and_then(|value| create_agent_receipt(value, &options))
+                    .map_err(|error| diagnostic(error, "verify_receipt"))?;
+                plan.describe(&mut receipt);
+                Reply::Json(receipt)
+            } else if let Some((kind, id, limit)) = snapshot {
                 let cached_identity = Call::new(Method::GET, "/v1/agent/status", Wire::Snapshot);
                 let identity = daemon.request(&scope, cached_identity).await?.into_json()?;
                 let actor = check_actor(&identity, &scope)?;
@@ -643,10 +725,11 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 cached_history(actor, kind, id, limit, &page, style.prompt)?
             } else if matches!(spec.action, Action::CreateTopic) {
                 topic::create(&mut daemon, &scope, call, &options).await?
+            } else if matches!(spec.action, Action::CreateInvite) {
+                invite::create(&mut daemon, &scope, call, operands[0], &options).await?
             } else {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {
-                    Action::CreateAgent => create_agent_receipt(reply.into_json()?, &options)?,
                     Action::ManagedAgent(ACCESS_AGENT) => {
                         let value = reply.into_json()?;
                         if value != json!({"id":managed_slug(&options)?,"workspace_access":options["mode"]}) {
@@ -674,6 +757,18 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             Ok(reply)
         })
         .map_err(model_context)
+}
+
+async fn verified_owner(daemon: &mut Daemon, scope: &Scope) -> Result<String> {
+    let identity = daemon
+        .request(scope, Call::new(Method::GET, "/v1/me", Wire::Json))
+        .await?
+        .into_json()?;
+    let actor = check_actor(&identity, scope)?;
+    if !human_id(&actor.id) {
+        return Err(actor_mismatch());
+    }
+    Ok(actor.id)
 }
 
 fn managed_slug<'args>(options: &Options<'args>) -> Result<&'args str> {
@@ -711,7 +806,7 @@ fn managed_agent_call(route: &str, options: &Options<'_>) -> Result<Call> {
     Ok(call)
 }
 
-fn create_agent_call(options: &Options<'_>) -> Result<Call> {
+fn create_agent_options(options: &Options<'_>) -> Result<Value> {
     let id = managed_slug(options)?;
     let flag = |name| options.get(name).copied();
     let description = flag("description")
@@ -726,6 +821,13 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
         .filter(|value| prefixed_id(value, "topic_"))
         .ok_or_else(|| Error::usage("Supply a canonical Topic ID with --topic-id."))?;
     let harness = flag("harness").unwrap_or("jcode");
+    if cfg!(windows) && harness == "codex" {
+        return Err(Error::new(
+            2,
+            "agent_harness_unsupported",
+            "Windows Agents support Jcode only. Use --harness jcode or register the Codex Agent on macOS.",
+        ));
+    }
     let workspace_read = options.contains_key("workspace-read");
     let (env_flag, env_field, other_flags) = match harness {
         "jcode" => (
@@ -760,12 +862,12 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
             .flatten()
             .ok_or_else(|| Error::usage("Supply a nonempty local path."))
     };
-    let repo = path(flag("repo").unwrap_or("."))?;
-    let repo = repo
-        .canonicalize()
-        .ok()
-        .filter(|path| path.is_dir())
-        .ok_or_else(|| Error::usage("--repo must name an existing directory."))?;
+    if flag("name").is_some_and(|name| name.trim().len() > 80 || name.chars().any(char::is_control))
+    {
+        return Err(Error::usage(
+            "Choose a shorter, single-line Agent name (up to 80 UTF-8 bytes).",
+        ));
+    }
     let executable = harness_executable(flag(harness).unwrap_or(harness)).ok_or_else(|| {
         Error::usage(&format!(
             "Supply an executable with --{harness} or put {harness} on PATH or in ~/.local/bin."
@@ -785,7 +887,7 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
         ),
     };
     let mut fields = json!({"id":id,"name":flag("name").map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id),
-        "description":description,"topicId":topic,"repo":repo,"harness":harness,"workspaceRead":workspace_read});
+        "description":description,"topicId":topic,"harness":harness,"workspaceRead":workspace_read});
     fields[harness] = json!(executable);
     fields[env_field] = provider;
     if let Some(baseline) = flag("baseline") {
@@ -795,10 +897,7 @@ fn create_agent_call(options: &Options<'_>) -> Result<Call> {
         fields["connectionId"] = json!(connection);
         fields["credentialFile"] = json!(path(file)?);
     }
-    let mut call = Call::new(Method::POST, CREATE_AGENT, Wire::Json);
-    call.body = json!({"options":fields}).to_string().into_bytes();
-    call.success_status = Some(StatusCode::OK);
-    Ok(call)
+    Ok(fields)
 }
 
 #[cfg(unix)]
@@ -852,7 +951,7 @@ fn harness_executable(program: &str) -> Option<PathBuf> {
     })
 }
 
-fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Reply> {
+fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Value> {
     let matches_id = |field: &str, prefix| {
         value[field]
             .as_str()
@@ -875,6 +974,10 @@ fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Reply
         || !value["baseline"]
             .as_str()
             .is_some_and(|refname| !refname.is_empty())
+        || !options.contains_key("repo") && value["baseline"] != "main"
+        || options.get("baseline").is_some_and(|branch| {
+            value["baseline"] != branch.strip_prefix("refs/heads/").unwrap_or(branch)
+        })
         || !value["workspace"]
             .as_str()
             .is_some_and(|path| Path::new(path).is_absolute())
@@ -884,7 +987,7 @@ fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Reply
     {
         return Err(Error::unconfirmed());
     }
-    Ok(Reply::Json(Value::Object(
+    Ok(Value::Object(
         [
             "id",
             "topic_id",
@@ -901,7 +1004,7 @@ fn create_agent_receipt(mut value: Value, options: &Options<'_>) -> Result<Reply
         .into_iter()
         .map(|field| (field.to_owned(), value[field].take()))
         .collect(),
-    )))
+    ))
 }
 
 pub(crate) fn prefixed_id(value: &str, prefix: &str) -> bool {

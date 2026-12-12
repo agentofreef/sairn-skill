@@ -181,10 +181,11 @@ impl WorkerProgram {
             .map_err(|_| unconfirmed())?;
         match output.status.code() {
             Some(0) => serde_json::from_slice(&output.stdout).map_err(|_| unconfirmed()),
-            Some(2) => Err(Failure::new(
-                StatusCode::BAD_REQUEST,
-                "agent_management_rejected",
-            )),
+            Some(2) => Err(serde_json::from_slice(&output.stdout)
+                .map(super::enrollment::rejection)
+                .unwrap_or_else(|_| {
+                    Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected")
+                })),
             Some(3) => Err(super::connection_missing()),
             Some(4) => Err(super::enrollment::session_changed()),
             Some(5) => Err(Failure::new(

@@ -143,6 +143,11 @@ fn run(arguments: &[std::ffi::OsString]) -> u8 {
             };
             match outcome {
                 Ok(receipt) if serde_json::to_writer(&mut output, &receipt).is_ok() => 0,
+                Err(SetError::Enrollment(reason))
+                    if serde_json::to_writer(&mut output, &reason).is_ok() =>
+                {
+                    2
+                }
                 Err(SetError::Invalid) => 2,
                 Err(SetError::Missing) => 3,
                 Err(SetError::SessionExpired) => 4,

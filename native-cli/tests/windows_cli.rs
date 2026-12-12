@@ -11,6 +11,8 @@ fn help_uses_sairn_without_executing_commands() {
         &["help"][..],
         &["help", "topic"],
         &["help", "topic", "create"],
+        &["help", "topic", "invite", "create"],
+        &["help", "agent", "workspace"],
         &["auth", "logout", "--help"],
         &["version", "-h"],
     ] {
@@ -25,10 +27,36 @@ fn help_uses_sairn_without_executing_commands() {
 }
 
 #[test]
+fn unsupported_codex_is_reported_before_preparing_a_workspace() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+        .env_remove("AGENT_SOCIAL_AGENT_ONLY")
+        .env_remove("AGENT_SOCIAL_TOKEN")
+        .args([
+            "agent",
+            "create",
+            "--id=calendar",
+            "--description=Calendar helper",
+            "--topic-id=topic_0123456789abcdef0123456789abcdef",
+            "--harness=codex",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "agent_harness_unsupported");
+}
+
+#[test]
 fn commands_do_not_bypass_agent_only_validation() {
     let connection = "agtc_0123456789abcdef0123456789abcdef";
     let revoke_path = format!("/v1/agent/connections/{connection}");
     let cases: &[(&[&str], &str)] = &[
+        (&["agent", "workspace"], "invalid_config"),
+        (
+            &["topic", "invite", "create", "topic_fixture"],
+            "invalid_config",
+        ),
         (&["agent", "create"], "invalid_config"),
         (&["agent", "access"], "invalid_config"),
         (&["agent", "pause"], "invalid_config"),

@@ -106,6 +106,8 @@ struct ErrorDetails {
     connection_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idempotency_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Value>,
 }
 
 impl Error {
@@ -186,6 +188,67 @@ impl Error {
         if let Some(id) = request_id.filter(|id| !id.is_empty()) {
             self.details.get_or_insert_with(Box::default).request_id = Some(id.to_owned());
         }
+        self
+    }
+
+    pub(crate) fn registration(
+        mut self,
+        stage: &'static str,
+        project: bool,
+        version: Option<&str>,
+    ) -> Self {
+        let stage = match self.code.as_str() {
+            "agent_baseline_no_commit" | "agent_baseline_invalid" => "project_baseline",
+            "agent_workspace_invalid"
+            | "agent_workspace_conflict"
+            | "agent_runtime_location_unsafe"
+            | "agent_worktree_unavailable"
+            | "agent_repo_not_primary"
+            | "agent_repo_unsupported" => "prepare_workspace",
+            "topic_not_open_for_agent" | "topic_membership_required" | "agent_not_mentionable" => {
+                "topic_access"
+            }
+            "agent_id_conflict"
+            | "agent_name_mismatch"
+            | "agent_description_mismatch"
+            | "agent_topic_mismatch"
+            | "agent_project_mismatch"
+            | "agent_baseline_mismatch"
+            | "agent_harness_mismatch"
+            | "agent_access_mismatch"
+            | "agent_limit_reached" => "local_registration",
+            "jcode_model_settings_required"
+            | "invalid_jcode_env_file"
+            | "invalid_codex_env_file" => "model_configuration",
+            "agent_harness_unsupported" | "invalid_agent_harness" => "agent_configuration",
+            "subscription_conflict" => "inbox_subscription",
+            "agent_connection_limit" | "idempotency_conflict" | "agent_creation_conflict" => {
+                "create_grant"
+            }
+            "agent_credential_unavailable"
+            | "agent_grant_mismatch"
+            | "agent_grant_expired"
+            | "agent_grant_revoked"
+            | "agent_authorization_denied" => "agent_authorization",
+            _ => stage,
+        };
+        let mut diagnostic = json!({
+            "command": "agent create",
+            "stage": stage,
+            "workspace_mode": if project {"project"} else {"standalone"},
+            "cli_version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+        });
+        if let Some(version) = version {
+            diagnostic["daemon_version"] = json!(version);
+        }
+        if let Some(status) = self.status {
+            diagnostic["status"] = json!(status.as_u16());
+        }
+        if self.code == "agent_management_rejected" {
+            self.message = "The Runtime declined this registration without identifying the field. Check the workspace preview and existing Agent ID. Include the diagnostic from --json if reporting this problem.".into();
+        }
+        self.details.get_or_insert_with(Box::default).diagnostic = Some(diagnostic);
         self
     }
 

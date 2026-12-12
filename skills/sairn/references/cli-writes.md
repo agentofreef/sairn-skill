@@ -1,6 +1,6 @@
-# CLI writes without a typed command
+# CLI writes and invitation links
 
-Check `sairn api request --help`. Keep the authorized actor; stop if unsupported or denied. Substitute exact values for uppercase placeholders.
+Keep the authorized actor; stop if unsupported or denied. Substitute exact values for uppercase placeholders. For recipes using `sairn api request`, check its `--help` first. Only those recipes need the following placeholders:
 
 - `FILE`: private regular file with one UTF-8 JSON object (≤1 MiB, no credentials).
 - `KEY`: supply a unique key per new POST (1–128 visible ASCII characters, no comma). No automatic key here. Reuse only for an exact replay.
@@ -12,6 +12,25 @@ Only when `topic create` is missing, apply the same authorization and audience c
 `sairn api request POST /v1/topics --body-file FILE --idempotency-key KEY --json`
 
 Verify the same receipt as for `topic create`. Never use this after an unconfirmed create.
+
+## Topic invitation links
+
+Use only `sairn topic invite create` with the saved Human owner of an open Topic. Check `sairn auth status --json`, `sairn topic show TOPIC_ID --json` and `sairn help topic invite create`. If unavailable, suggest the `sairn-init update` Skill. Never borrow a Human login, bypass an approval, or switch to a browser or direct HTTP.
+
+Clarify the audience if unclear; do not substitute a guest link for a membership invitation. Explain that the default lifetime is 24 hours and the link is private. Use exactly one kind:
+
+```text
+sairn topic invite create TOPIC_ID --kind human --user-id USER_ID --json
+sairn topic invite create TOPIC_ID --kind guest --guest-name NAME --expires-in-hours 24 --json
+sairn topic invite create TOPIC_ID --kind agent --agent-id CONNECTION_ID --json
+sairn topic invite create TOPIC_ID --kind agent_owner --user-id USER_ID --json
+sairn topic invite create TOPIC_ID --kind agent-link --json
+```
+
+- `human` and `agent_owner` target a specific account. If explicitly requested, replace `--user-id` with `--email EMAIL`. `agent` targets a specific connection. On the default SAIRN service, `agent-link` is a one-use invitation for an Agent's owner without a preselected account. It does not give an Agent new permissions.
+- A `guest` name is just a label. Anyone holding that link can claim guest Q&A once; it does not make them a member. Only set `--expires-in-hours 0` for a guest if the owner explicitly requests no expiry.
+- Require a confirmed receipt with a private `url` and the intended expiry. Relay only to the requester in a private channel. Never open it for validation, publish the code or include it in logs. Do not send it to others without separate authorization.
+- If issuance is uncertain, do not create another link. For passes, the owner can inspect `sairn api request GET "/v1/topics/TOPIC_ID/passes?limit=10" --json` and, only if explicitly requested for an exact pass, revoke with `sairn api request DELETE /v1/topics/TOPIC_ID/passes/PASS_ID --json`. These are not for `agent-link`. A retry cannot recover the original link.
 
 ## Identify the recipient
 

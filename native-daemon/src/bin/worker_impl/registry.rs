@@ -595,7 +595,57 @@ pub(crate) fn valid_alias(value: &str, limit: usize) -> bool {
         })
 }
 
-fn valid_introduction(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
+    !value.is_empty() && safe_text(value, 80)
+}
+
+pub(crate) fn valid_baseline(value: &str) -> bool {
+    !value.is_empty() && safe_text(value, 255)
+}
+
+pub(crate) fn enrollment_branch(alias: &str, nonce: &str) -> String {
+    const ALIAS_LIMIT: usize = super::worker_worktree::MANAGED_SLUG_LIMIT - 1 - 32;
+    let branch = format!("agent-social/{alias}-{nonce}");
+    if alias.len() <= ALIAS_LIMIT && safe_text(&branch, 100) {
+        branch
+    } else {
+        format!(
+            "agent-social/{}-{nonce}",
+            &ipc::digest(alias)[..ALIAS_LIMIT]
+        )
+    }
+}
+
+fn valid_branch(alias: &str, branch: &str) -> bool {
+    safe_text(branch, 100)
+        && (branch.starts_with(&format!("agent-social/{alias}-"))
+            || branch.rsplit_once('-').is_some_and(|(_, nonce)| {
+                valid_id(nonce, "") && branch == enrollment_branch(alias, nonce)
+            }))
+}
+
+#[test]
+fn generated_branches_fit_and_stay_bound_to_the_full_alias() {
+    let nonce = "a123c56789ab4def8123456789abcdef";
+    for length in 1..=40 {
+        let alias = "a".repeat(length);
+        let branch = enrollment_branch(&alias, nonce);
+        let slug = branch.strip_prefix("agent-social/").unwrap();
+        assert!(slug.len() <= 63 && slug.ends_with(&format!("-{nonce}")));
+        assert!(valid_branch(&alias, &branch));
+        if length <= 30 {
+            assert_eq!(slug, format!("{alias}-{nonce}"));
+        } else {
+            let other = format!("{}b", &alias[..length - 1]);
+            assert!(!valid_branch(&other, &branch));
+            assert!(valid_branch(&alias, &format!("agent-social/{alias}-old")));
+        }
+    }
+    let alias = "as_a_example_agent";
+    assert!(valid_branch(alias, &enrollment_branch(alias, nonce)));
+}
+
+pub(crate) fn valid_introduction(value: &str) -> bool {
     value.is_empty()
         || (safe_text(value, 2000)
             && value.chars().count() <= 500
@@ -690,8 +740,7 @@ struct Settings {
 
 impl Settings {
     fn valid(&self) -> bool {
-        !self.name.is_empty()
-            && safe_text(&self.name, 80)
+        valid_name(&self.name)
             && valid_introduction(&self.introduction)
             && matches!(self.new_messages.as_str(), "topic-policy" | "direct-only")
             && matches!(self.reply_policy.as_str(), "automatic" | "disabled")
@@ -792,10 +841,8 @@ impl ManagedConfig {
             _ => return false,
         };
         valid_alias(&self.id, 40)
-            && !self.name.is_empty()
-            && safe_text(&self.name, 80)
+            && valid_name(&self.name)
             && valid_introduction(&self.description)
-            && safe_text(&self.baseline, 255)
             && [self.repo.as_str(), executable, &self.credential_file]
                 .into_iter()
                 .all(absolute_path)
@@ -830,9 +877,7 @@ impl ManagedConfig {
             && (if self.baseline.is_empty() {
                 self.branch.is_empty()
             } else {
-                self.branch
-                    .starts_with(&format!("agent-social/{}-", self.id))
-                    && safe_text(&self.branch, 100)
+                valid_baseline(&self.baseline) && valid_branch(&self.id, &self.branch)
             })
     }
 

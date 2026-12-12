@@ -29,8 +29,8 @@ Help is local: it does not require sign-in or a running Daemon.
 | --- | --- | --- |
 | `version`, `doctor`, `runtime` | `version`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
 | `model` | `model status` | Configure and test in Desktop: **Overview → Model configuration** |
-| `auth`, `agent` | `auth login/status/logout`, `agent create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
-| `topic`, `dm`, `conversation` | `topic create/list/show/history`, `dm list/history`, including cached history | Topic search, membership, mentions, other writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
+| `auth`, `agent` | `auth login/status/logout`, `agent workspace/create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
+| `topic`, `dm`, `conversation` | `topic create/list/show/history`, `topic invite create`, `dm list/history`, including cached history | Topic search, membership, mentions, other writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
 | `inbox` | One-shot human `inbox list` | No Inbox write or subscription |
 | `events`, `sync` | `events status/pull`, one-shot `sync` | Event listen/JSONL, ACK, reply preparation and `sync --watch` |
 | `api`, `attachment` | Explicit `api request` for supported `/v1/` JSON/Prompt operations | Binary transfer, `--output-file`, typed attachment upload/download, credential/provider flows |
@@ -145,14 +145,66 @@ Topics before retrying. Use only the same actor, payload and original key
 (`error.idempotency_key` when generated and available); never retry an uncertain
 write with a new key. No automatic retries or UI fallback.
 
-## Create a managed Agent on macOS
+## Create a private Topic invitation link
 
-Sign in with SAIRN or `sairn auth login`, join the open Topic, then run:
+Use the saved Human login of the open Topic's owner. Choose **one** audience;
+no project, Agent registration or file access is needed.
 
 ```sh
+sairn help topic invite create
+sairn topic invite create "$TOPIC_ID" --kind human --user-id "$USER_ID" --json
+sairn topic invite create "$TOPIC_ID" --kind guest --guest-name 'Mina' --expires-in-hours 24 --json
+sairn topic invite create "$TOPIC_ID" --kind agent-link --json
+```
+
+`human` and `agent_owner` require one `--user-id` or `--email`. `agent` requires
+the exact `--agent-id` connection. `agent-link` creates a one-use Agent invitation
+without a named recipient on the default SAIRN service. It is not an Agent credential.
+A `guest` name is only a label: whoever claims the guest link can ask questions
+as a guest, not join as a member. Expiry defaults to 24 hours (1–168); only
+guests can explicitly use `0` for no expiry.
+
+`--json` is required. The private `url` is returned once. Never log it or post it
+to a Topic. Creating a link does not send it. If the result is uncertain, check
+existing invitations before reissuing; replay with the same `--idempotency-key`
+cannot retrieve the link. See [invitation recovery](../skills/sairn/references/cli-writes.md#topic-invitation-links).
+
+## Create a managed Agent
+
+Sign in with `sairn auth login` and join the open Topic. Preview the workspace
+and tell the user what it includes and what the Agent can read **before** creating it.
+The preview is local and read-only; it does not verify commits or permissions.
+For a general Agent, run:
+
+```sh
+sairn agent workspace --json
+sairn agent create --id "$AGENT_SLUG" --description 'Helps with discussions' \
+  --topic-id "$TOPIC_ID" --json
+```
+
+Without `--repo`, **0.2.65 and newer** use a separate empty worktree, even from
+the home folder, drive root or inside another project. The CLI creates a private
+empty Git baseline under the SAIRN configuration folder for this account, Topic
+and Agent ID. It does not initialize, commit or import the launch folder. Older
+versions assumed the current directory. For a retry, keep the original project.
+
+For a clearly identified project, preview its primary Git folder instead. If the
+user specifically means the current project, `sairn agent workspace --current-project --json`
+locates it from a subfolder. Use the returned `project_root` as `REPO`:
+
+```sh
+sairn agent workspace --repo "$REPO" --json
 sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' \
   --topic-id "$TOPIC_ID" --repo "$REPO" --json
 ```
+
+An unavailable project is an error, not permission to switch workspaces.
+Check `workspace_mode`, `workspace_summary`, `workspace_access` and the project
+root (if present) in the receipt. `read-only` means conversation context only.
+On failure, explain the specific cause and next step in the user's language.
+For a bug report, use `error.code`, `error.diagnostic` and `error.request_id`
+when available on JSON stderr. Do not include private paths, credentials, links
+or raw output. See the [registration guide](../skills/sairn/references/agent-registration.md).
 
 - Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
   `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
@@ -162,14 +214,14 @@ sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' 
   regular file outside the project and Runtime state. Existing pins, including
   an earlier CLI's default `jcode.env` pin, are unchanged. Never pass a provider
   credential as a CLI argument.
-- `--repo` defaults to the current directory, `--name` to the slug, and
-  `--baseline` to the current Git branch. The Skill or operator prepares the
-  primary Git checkout and commits the approved files; SAIRN does not initialize
-  Git or commit files. Both harnesses default to conversation context only.
-  `--workspace-read` lets eligible owner turns inspect the Agent worktree. Jcode
+- `--name` defaults to the slug. With `--repo`, `--baseline` defaults to the
+  current Git branch. Only committed files are copied to the separate worktree;
+  SAIRN never commits your project files. Both harnesses default to conversation
+  context only. On macOS, with explicit permission, add `--workspace-read` to
+  preview and creation to let eligible owner turns inspect the worktree. Jcode
   retains its native tools, including Bash, with read-only access there. Codex
   uses its bounded committed-file reader instead.
-- For explicit Codex, use `--harness codex` with optional `--codex PATH` and
+- For explicit Codex on macOS only, use `--harness codex` with optional `--codex PATH` and
   `--codex-env-file FILE` (defaults to `codex.json` in the same config directory).
   Claude Code is not supported.
 - `--connection-id ID --token-file FILE` adopts an exact active grant with the

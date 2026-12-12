@@ -509,8 +509,12 @@ fn help_alias_matches_both_flags_without_executing_commands() {
         &["version"],
         &["auth", "logout"],
         &["agent", "runtime", "pause"],
+        &["agent", "workspace"],
+        &["agent", "create"],
         &["topic"],
         &["topic", "create"],
+        &["topic", "invite"],
+        &["topic", "invite", "create"],
     ] {
         let alias = fixture.command(&["help"]).args(path).output().unwrap();
         assert!(alias.status.success(), "{path:?}: {alias:?}");
@@ -956,6 +960,265 @@ fn managed_agent_help_and_invalid_arguments_never_contact_daemon() {
     fixture.no_connection();
 }
 
+fn fixture_project(fixture: &Fixture) -> PathBuf {
+    let repo = fixture.root.path().join("project");
+    fs::create_dir(&repo).unwrap();
+    assert!(
+        Command::new("/usr/bin/git")
+            .env_clear()
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template=", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    repo.canonicalize().unwrap()
+}
+
+#[test]
+fn workspace_preview_only_discovers_the_current_project_on_request() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let project = fixture_project(&fixture);
+    let nested = project.join("src");
+    fs::create_dir(&nested).unwrap();
+    let preview = |directory: &std::path::Path, flags: &[&str]| {
+        fixture
+            .command(&["agent", "workspace", "--json"])
+            .current_dir(directory)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for directory in [std::path::Path::new("/"), home, &project, &nested] {
+        let plan = stdout_json(preview(directory, &[]));
+        assert_eq!(plan["preview"], true);
+        assert_eq!(plan["workspace_mode"], "standalone");
+        assert_eq!(plan["workspace_access"], "read-only");
+        assert!(plan.get("project_root").is_none());
+        assert!(
+            plan["workspace_summary"]
+                .as_str()
+                .unwrap()
+                .contains("No files")
+        );
+    }
+    let plan = stdout_json(preview(&nested, &["--current-project"]));
+    assert_eq!(plan["project_root"], json!(project));
+    assert_eq!(plan["workspace_mode"], "project");
+    assert!(
+        plan["workspace_summary"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read")
+    );
+    assert_eq!(
+        stdout_json(preview(&nested, &["--current-project", "--workspace-read"]))["workspace_access"],
+        "workspace-read"
+    );
+    error_json(preview(&nested, &["--repo", "."]), 2, "project_not_found");
+    error_json(preview(&nested, &["--repo", "/"]), 2, "project_too_broad");
+    error_json(
+        preview(home, &["--current-project"]),
+        2,
+        "project_too_broad",
+    );
+    error_json(preview(&nested, &["--workspace-read"]), 2, "invalid_usage");
+    fs::write(nested.join(".git"), "gitdir: unrelated").unwrap();
+    error_json(
+        preview(&nested, &["--current-project"]),
+        2,
+        "project_not_primary",
+    );
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
+}
+
+const CREATE_AGENT: &[&str] = &[
+    "agent",
+    "create",
+    "--id",
+    MANAGED_SLUG,
+    "--description",
+    "Answer questions",
+    "--topic-id",
+    "topic_0123456789abcdef0123456789abcdef",
+    "--jcode",
+    "/bin/sh",
+    "--json",
+];
+
+#[test]
+fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let home = fixture.root.path();
+    let project = fixture_project(&fixture);
+    let document = project.join("private.txt");
+    fs::write(&document, "do not copy this").unwrap();
+    let mut first = None;
+    for directory in [std::path::Path::new("/"), home, &project] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command
+            .current_dir(directory)
+            .env("GIT_DIR", project.join(".git"))
+            .env("GIT_WORK_TREE", &project);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.managed_owner(HUMAN);
+        let request = peer.request("POST", "/local/v1/managed-agents/create");
+        request.scope(Some(BASE), Some(("human", HUMAN)));
+        let submitted: Value = serde_json::from_slice(&request.body).unwrap();
+        let fields = &submitted["options"];
+        let repo = PathBuf::from(fields["repo"].as_str().unwrap());
+        assert!(
+            repo.starts_with(
+                home.canonicalize()
+                    .unwrap()
+                    .join("config/agent-repositories")
+            )
+        );
+        ipc::private_dir(&repo, false).unwrap();
+        assert_eq!(fields["baseline"], "main");
+        assert_eq!(fields["workspaceRead"], false);
+        assert!(submitted.get("initializeRepo").is_none());
+        let tree = Command::new("/usr/bin/git")
+            .env_clear()
+            .current_dir(&repo)
+            .args(["ls-tree", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(tree.status.success() && tree.stdout.is_empty());
+        let fingerprint = (
+            repo.clone(),
+            fs::read(repo.join(".git/refs/heads/main")).unwrap(),
+        );
+        assert_eq!(
+            *first.get_or_insert_with(|| fingerprint.clone()),
+            fingerprint
+        );
+        peer.json("200 OK", Some("human"), json!({"id":MANAGED_SLUG,"connection_id":CONNECTION,
+            "device_id":"dev_0123456789abcdef0123456789abcdef","topic_id":fields["topicId"],"baseline":"main",
+            "workspace":home.join("runtime/worktree-fixture"),"harness":"jcode",
+            "workspace_access":"read-only","registered":true,"subscribed":true,"agent_dm":false}));
+        peer.done();
+        let result = stdout_json(child.wait_with_output().unwrap());
+        assert_eq!(result["workspace_mode"], "standalone");
+        assert!(result.get("project_root").is_none());
+    }
+    assert_eq!(fs::read_to_string(document).unwrap(), "do not copy this");
+    assert!(!home.join(".git").exists());
+    assert!(!project.join(".git/refs/heads/main").exists());
+    let repo = first.unwrap().0;
+    fs::remove_file(repo.join(".git/refs/heads/main")).unwrap();
+    let (child, mut peer) = fixture.connect(&mut fixture.command(CREATE_AGENT));
+    peer.managed_info();
+    peer.managed_owner(HUMAN);
+    peer.done();
+    let error = error_json(
+        child.wait_with_output().unwrap(),
+        1,
+        "workspace_baseline_changed",
+    );
+    assert_eq!(error["error"]["diagnostic"]["stage"], "prepare_workspace");
+    assert!(!repo.join(".git/refs/heads/main").exists());
+    fixture.no_connection();
+}
+
+#[test]
+fn enrollment_does_not_create_a_workspace_without_a_verified_operator_or_in_an_invalid_project() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let failure = error_json(
+        fixture.command(CREATE_AGENT).output().unwrap(),
+        3,
+        "unauthenticated",
+    );
+    assert_eq!(failure["error"]["diagnostic"]["stage"], "sign_in");
+    fixture.session(BASE, HUMAN, FUTURE);
+    let error = error_json(
+        fixture
+            .command(CREATE_AGENT)
+            .arg("--repo")
+            .arg(home.join("runtime"))
+            .output()
+            .unwrap(),
+        2,
+        "project_not_found",
+    );
+    assert_eq!(error["error"]["diagnostic"]["stage"], "workspace_selection");
+    assert_eq!(error["error"]["diagnostic"]["workspace_mode"], "project");
+    assert!(!error.to_string().contains(home.to_str().unwrap()));
+    for flags in [["--repo", "/"], ["--repo", home.to_str().unwrap()]] {
+        error_json(
+            fixture.command(CREATE_AGENT).args(flags).output().unwrap(),
+            2,
+            "project_too_broad",
+        );
+    }
+    for flag in ["--workspace-read", "--baseline=main"] {
+        error_json(
+            fixture.command(CREATE_AGENT).arg(flag).output().unwrap(),
+            2,
+            "invalid_usage",
+        );
+    }
+    let (child, mut peer) = fixture.connect(&mut fixture.command(CREATE_AGENT));
+    peer.managed_info();
+    peer.managed_owner_request(HUMAN);
+    peer.json(
+        "200 OK",
+        Some("human"),
+        json!({"actor":{"type":"human", "id":CONNECTION}}),
+    );
+    peer.done();
+    let failure = error_json(child.wait_with_output().unwrap(), 4, "actor_mismatch");
+    assert_eq!(failure["error"]["diagnostic"]["stage"], "verify_owner");
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
+}
+
+#[test]
+fn registration_reports_the_specific_project_failure_without_switching_workspaces() {
+    let fixture = Fixture::new();
+    let repo = fixture_project(&fixture);
+    fixture.session(BASE, HUMAN, FUTURE);
+    let (child, mut peer) = fixture.connect(fixture.command(CREATE_AGENT).arg("--repo").arg(&repo));
+    peer.managed_info();
+    peer.request("POST", "/local/v1/managed-agents/create")
+        .scope(Some(BASE), Some(("human", HUMAN)));
+    let message = "The current Git branch has no commit.";
+    peer.json("400 Bad Request", None, json!({"error": {
+        "code":"agent_baseline_no_commit", "message":message, "request_id":"fixture-trace", "private":repo
+    }}));
+    peer.done();
+    let failure = error_json(
+        child.wait_with_output().unwrap(),
+        2,
+        "agent_baseline_no_commit",
+    );
+    let error = &failure["error"];
+    assert_eq!(error["message"], message);
+    assert_eq!(error["request_id"], "fixture-trace");
+    assert_eq!(
+        error["diagnostic"],
+        json!({
+            "command":"agent create", "stage":"project_baseline", "workspace_mode":"project",
+            "cli_version":env!("CARGO_PKG_VERSION"), "daemon_version":"0.1.38", "status":400,
+            "platform":std::env::consts::OS
+        })
+    );
+    assert!(!error.to_string().contains(repo.to_str().unwrap()));
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("config/agent-repositories")
+            .exists()
+    );
+    fixture.no_connection();
+}
+
 #[test]
 fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
     let fixture = Fixture::new();
@@ -976,8 +1239,7 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
     let provider = home.join("config/pinned-jcode.env");
     let topic = "topic_0123456789abcdef0123456789abcdef";
     let installation = "dev_0123456789abcdef0123456789abcdef";
-    let repo = home.join("project");
-    fs::create_dir(&repo).unwrap();
+    let repo = fixture_project(&fixture);
     let args = [
         "agent",
         "create",
@@ -992,7 +1254,10 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
     ];
     let create = || {
         let mut command = fixture.command(&args);
-        command.current_dir(&repo).env("PATH", &bin);
+        command
+            .current_dir(&repo)
+            .args(["--repo", "."])
+            .env("PATH", &bin);
         command
     };
     let missing = error_json(create().output().unwrap(), 2, "invalid_usage");
@@ -1042,7 +1307,14 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         );
         peer.json("200 OK", Some("human"), response.clone());
         peer.done();
-        assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+        let output = stdout_json(child.wait_with_output().unwrap());
+        let mut expected = receipt.clone();
+        expected["workspace_mode"] = json!("project");
+        expected["project_root"] = json!(repo);
+        expected["workspace_summary"] = json!(
+            "Separate copy of the project's committed files. The Agent may read them for authorized requests, but cannot edit them."
+        );
+        assert_eq!(output, expected);
     }
     fixture.no_connection();
 }
@@ -1072,7 +1344,8 @@ fn managed_agent_create_allows_explicit_codex_workspace_reads() {
         "--workspace-read",
         "--json",
     ]);
-    command.current_dir(home);
+    let project = fixture_project(&fixture);
+    command.current_dir(home).arg("--repo").arg(&project);
     let (child, mut peer) = fixture.connect(&mut command);
     peer.managed_info();
     let request = peer.request("POST", "/local/v1/managed-agents/create");
@@ -1081,7 +1354,7 @@ fn managed_agent_create_allows_explicit_codex_workspace_reads() {
     assert_eq!(
         submitted["options"],
         json!({"id":MANAGED_SLUG,"name":MANAGED_SLUG,"description":"Answer calendar questions",
-            "topicId":topic,"repo":home.canonicalize().unwrap(),"workspaceRead":true,"harness":"codex",
+            "topicId":topic,"repo":project,"workspaceRead":true,"harness":"codex",
             "codex":executable.canonicalize().unwrap(),"codexEnvFile":home.join("config/codex.json")})
     );
     let receipt = json!({"id":MANAGED_SLUG,"connection_id":CONNECTION,
@@ -1090,7 +1363,11 @@ fn managed_agent_create_allows_explicit_codex_workspace_reads() {
         "workspace_access":"workspace-read","registered":true,"subscribed":true,"agent_dm":true});
     peer.json("200 OK", Some("human"), receipt.clone());
     peer.done();
-    assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    let output = stdout_json(child.wait_with_output().unwrap());
+    assert_eq!(output["project_root"], json!(project));
+    for (name, value) in receipt.as_object().unwrap() {
+        assert_eq!(&output[name], value);
+    }
     fixture.no_connection();
 }
 
@@ -1156,6 +1433,7 @@ fn managed_agent_create_reports_only_a_canonical_recovery_connection() {
         command.current_dir(fixture.root.path());
         let (child, mut peer) = fixture.connect(&mut command);
         peer.managed_info();
+        peer.managed_owner(HUMAN);
         peer.request("POST", "/local/v1/managed-agents/create")
             .scope(Some(BASE), Some(("human", HUMAN)));
         peer.respond(
@@ -1179,6 +1457,9 @@ fn managed_agent_create_reports_only_a_canonical_recovery_connection() {
             let value: Value = serde_json::from_str(&stderr).unwrap();
             assert_eq!(value["error"]["connection_id"].as_str(), expected);
             assert_eq!(value["error"]["request_id"], "fixture-trace");
+            assert_eq!(value["error"]["diagnostic"]["daemon_version"], "0.1.38");
+            assert_eq!(value["error"]["diagnostic"]["status"], 409);
+            assert_eq!(value["error"]["diagnostic"]["workspace_mode"], "standalone");
         } else {
             assert!(stderr.contains(CONNECTION));
             assert!(stderr.contains("fixture-trace"));
@@ -2492,6 +2773,217 @@ fn sync_is_one_daemon_request_and_returns_the_actor_receipt() {
     peer.json("200 OK", Some("agent"), receipt.clone());
     peer.done();
     assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_invite_create_requires_saved_owner_login_and_private_output() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let create = [
+        "topic",
+        "invite",
+        "create",
+        "topic_0123456789abcdef0123456789abcdef",
+    ];
+    let flags = ["--kind=guest", "--guest-name=Mina"];
+    let mut agent_only = fixture.command(&create);
+    agent_only.env("AGENT_SOCIAL_AGENT_ONLY", "1");
+    for mut command in [fixture.agent(&create), agent_only] {
+        error_json(
+            command.args(flags).arg("--json").output().unwrap(),
+            4,
+            "local_operator_required",
+        );
+    }
+    assert_eq!(
+        fixture
+            .command(&create)
+            .args(flags)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    for arguments in [
+        &["--kind=human"][..],
+        &[
+            "--kind=guest",
+            "--guest-name=Mina",
+            "--email=recipient@example.org",
+        ],
+        &["--kind=human", "--user-id", OWNER, "--expires-in-hours=0"],
+        &["--kind=agent", "--agent-id", OWNER],
+        &[
+            "--kind=guest",
+            "--guest-name=Mina",
+            "--expires-in-hours=169",
+        ],
+        &[
+            "--kind=agent_owner",
+            "--user-id",
+            OWNER,
+            "--idempotency-key=one,two",
+        ],
+    ] {
+        error_json(
+            fixture
+                .command(&create)
+                .args(arguments)
+                .arg("--json")
+                .output()
+                .unwrap(),
+            2,
+            "invalid_usage",
+        );
+    }
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("config/agent-repositories")
+            .exists()
+    );
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_invite_agent_link_uses_the_known_site_and_does_not_echo_the_code() {
+    let fixture = Fixture::new();
+    let topic = "topic_0123456789abcdef0123456789abcdef";
+    let args = [
+        "topic",
+        "invite",
+        "create",
+        topic,
+        "--kind",
+        "agent-link",
+        "--json",
+    ];
+    error_json(
+        fixture.command(&args).output().unwrap(),
+        2,
+        "invalid_config",
+    );
+    fixture.no_connection();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let (child, mut peer) = fixture.connect(
+        fixture
+            .command(&args)
+            .env("AGENT_SOCIAL_API_URL", ipc::DEFAULT_API),
+    );
+    peer.info();
+    let request = peer.request("POST", &format!("/v1/topics/{topic}/agent-invitations"));
+    request.scope(Some(ipc::DEFAULT_API), Some(("human", HUMAN)));
+    assert!(!request.header("idempotency-key").unwrap().is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"expires_in_hours":24})
+    );
+    let code = "tinv_0123456789abcdef0123456789abcdef";
+    peer.json(
+        "201 Created",
+        Some("human"),
+        json!({"code":code,"expires_at":FUTURE}),
+    );
+    peer.done();
+    let result = stdout_json(child.wait_with_output().unwrap());
+    assert_eq!(
+        result,
+        json!({
+            "kind":"agent-link", "topic_id":topic, "expires_at":FUTURE,
+            "url":format!("https://social.foundry-router.online/invite/agent/{topic}/{code}"),
+        })
+    );
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("config/agent-repositories")
+            .exists()
+    );
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_invite_create_checks_recipient_and_keeps_the_one_time_link_out_of_errors() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let topic = "topic_0123456789abcdef0123456789abcdef";
+    let code = format!("tpc_{}", "a".repeat(64));
+    let url = format!("https://web.invalid/invite?code={code}");
+    for (kind, option, recipient, field, mismatch) in [
+        ("human", "--user-id", OWNER, "recipient_user_id", false),
+        (
+            "agent_owner",
+            "--email",
+            "owner@example.org",
+            "recipient_email",
+            false,
+        ),
+        (
+            "agent",
+            "--agent-id",
+            CONNECTION,
+            "recipient_agent_id",
+            false,
+        ),
+        ("guest", "--guest-name", "小林", "guest_name", false),
+        ("guest", "--guest-name", "小林", "guest_name", true),
+    ] {
+        let mut command = fixture.command(&[
+            "topic",
+            "invite",
+            "create",
+            topic,
+            "--kind",
+            kind,
+            option,
+            recipient,
+            "--expires-in-hours=24",
+            "--json",
+        ]);
+        command.current_dir("/");
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.info();
+        let request = peer.request("POST", &format!("/v1/topics/{topic}/passes"));
+        request.scope(Some(BASE), Some(("human", HUMAN)));
+        let key = request.header("idempotency-key").unwrap();
+        assert!(!key.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"purpose":kind, (field):recipient,"expires_in_hours":24})
+        );
+        let mut receipt = json!({
+            "id":"tpass_0123456789abcdef0123456789abcdef","topic_id":topic,"purpose":kind,
+            (field): if mismatch {"unrelated"} else {recipient},"status":"available", "allow_join_request":false,
+            "created_at":"2026-12-12T00:00:00Z", "expires_at":"2026-12-13T00:00:00Z", "url":url, "code":code,
+        });
+        if kind == "guest" {
+            receipt["responder_user_id"] = json!(OWNER);
+        }
+        peer.json("201 Created", Some("human"), receipt);
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        if mismatch {
+            let error = error_json(output, 7, "request_unconfirmed");
+            assert!(!error.to_string().contains(&code));
+            assert_eq!(error["error"]["idempotency_key"], key);
+        } else {
+            let result = stdout_json(output);
+            assert_eq!(result["url"], url);
+            assert!(result.get("code").is_none());
+            assert!(result.get(field).is_none());
+        }
+    }
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("config/agent-repositories")
+            .exists()
+    );
     fixture.no_connection();
 }
 

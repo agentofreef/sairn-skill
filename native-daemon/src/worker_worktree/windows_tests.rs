@@ -1,6 +1,7 @@
 use super::*;
 use crate::worker_worktree::{
-    LOCAL_GIT, current_baseline, prepare, sync_with_cancel, verify_enrollment_checkout,
+    EnrollmentState, LOCAL_GIT, current_baseline, prepare, sync_with_cancel,
+    verify_enrollment_checkout,
 };
 use std::{
     io::Write,
@@ -108,7 +109,13 @@ fn private_linked_checkout_fast_forwards_and_pins_committed_content() -> io::Res
     assert_eq!(current_baseline(&fixture.repo)?, BASELINE);
     assert_eq!(fixture.prepare()?, fixture.first);
     private_checkout(&fixture.checkout)?;
-    verify_enrollment_checkout(&fixture.repo, BASELINE, &fixture.checkout, BRANCH)?;
+    verify_enrollment_checkout(
+        &fixture.repo,
+        BASELINE,
+        &fixture.checkout,
+        BRANCH,
+        EnrollmentState::Pending,
+    )?;
     let first = fixture.sync(&fixture.first, true)?.snapshot.unwrap();
     assert!(first.matches(
         &canonical_directory(&fixture.checkout)?,

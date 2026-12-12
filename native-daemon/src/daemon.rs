@@ -89,7 +89,7 @@ impl IntoResponse for Failure {
             "network_error" => "Could not reach the API through the local Daemon.",
             "unauthorized" => "An authorized credential is required.",
             "agent_management_rejected" => {
-                "The Runtime rejected the Agent configuration or workspace. Check the local paths, credentials and Agent state."
+                "The Runtime rejected the Agent request without a specific reason. Check existing registrations and verify that the CLI, Daemon and Worker versions match."
             }
             "agent_management_unconfirmed" => {
                 "The Agent operation could not be confirmed. Check its state before retrying."
@@ -97,14 +97,134 @@ impl IntoResponse for Failure {
             "agent_management_unsupported" => {
                 "Local Agent management is not supported in the Windows Daemon preview."
             }
+            "invalid_agent_id" => {
+                "Invalid Agent ID. Start --id with a lowercase letter and use up to 40 lowercase letters, digits, hyphens or underscores."
+            }
+            "invalid_agent_name" => {
+                "Invalid Agent name. Use a printable --name of at most 80 UTF-8 bytes without credentials, or omit it to use the Agent ID."
+            }
+            "invalid_agent_description" => {
+                "Invalid Agent description. Use up to 500 printable characters including a letter, without credentials."
+            }
+            "invalid_agent_adoption" => {
+                "Invalid grant selection. Supply --connection-id and its private --token-file together, or omit both for a new grant."
+            }
+            "agent_harness_unsupported" => {
+                "This Runtime does not support the selected harness. Use --harness jcode on Windows or choose jcode or codex on macOS."
+            }
+            "workspace_read_unsupported" => {
+                "Windows Agents do not support project file access. Omit --workspace-read to continue without file access."
+            }
+            "invalid_agent_harness" => {
+                "The Agent harness is unavailable or misconfigured. Check the executable and use only flags for the selected --harness."
+            }
+            "invalid_codex_env_file" => {
+                "Codex provider settings are invalid. Check --codex-env-file and keep it private and outside the project and Runtime."
+            }
+            "agent_workspace_invalid" => {
+                "The project directory cannot be used. Check the canonical --repo path and directory permissions."
+            }
+            "agent_workspace_conflict" => {
+                "The workspace conflicts with Runtime data or the managed checkout. Check the project location and existing Agent ID before retrying."
+            }
+            "agent_runtime_location_unsafe" => {
+                "SAIRN could not verify that the Runtime folder is outside Git projects. Check the folder and its parents, including the home folder, before retrying."
+            }
+            "agent_worktree_unavailable" => {
+                "SAIRN could not verify the existing workspace's link to its original project. Keep the workspace and check the original Git worktree registration before retrying."
+            }
+            "agent_repo_not_primary" => {
+                "The project is not a primary Git checkout. Select the original repository root, not a subdirectory or linked worktree."
+            }
+            "agent_repo_unsupported" => {
+                "This Git configuration or baseline is unsupported. Choose a full checkout without filters, submodules or custom merge options."
+            }
+            "agent_baseline_invalid" => {
+                "The Git baseline is not a valid local branch. Check out a committed branch or specify its exact local name with --baseline."
+            }
+            "agent_baseline_no_commit" => {
+                "The current Git branch has no commit. Make an initial commit or select a committed local branch with --baseline."
+            }
+            "agent_id_conflict" => {
+                "The Agent ID or connection is reserved. Check existing registrations and choose an unused ID for a different Agent."
+            }
+            "agent_name_mismatch" => {
+                "The Agent name differs from the existing registration. Retry with the original --name, or choose a new --id for a different Agent."
+            }
+            "agent_description_mismatch" => {
+                "This Agent already has a different role. Retry with the original --description."
+            }
+            "agent_topic_mismatch" => {
+                "This Agent ID is already registered for a different Topic. Check the original --topic-id."
+            }
+            "agent_project_mismatch" => {
+                "This Agent ID already uses a different workspace. Retry with the original --repo, or omit it if the Agent started separately."
+            }
+            "agent_baseline_mismatch" => {
+                "This Agent already uses another branch. Use the original --baseline or omit it to keep the existing branch."
+            }
+            "agent_harness_mismatch" => {
+                "This Agent already uses a different runner or provider file. Retry with the original --harness, executable and provider settings."
+            }
+            "agent_access_mismatch" => {
+                "The requested file access differs from the existing Agent's access. Registration cannot change permissions. Use agent access only with the owner's authorization."
+            }
+            "agent_limit_reached" => {
+                "The local Agent limit has been reached. Review existing registrations before adding another Agent."
+            }
+            "invalid_topic_id" => "Invalid Topic ID. Supply the full Topic ID with --topic-id.",
+            "topic_not_open_for_agent" => {
+                "The Topic is closed or inaccessible. Choose an open Topic and check membership and Agent access."
+            }
+            "topic_membership_required" => {
+                "The signed-in Human is not a Topic participant. Join the Topic before registering the Agent."
+            }
+            "agent_not_mentionable" => {
+                "The Agent cannot be mentioned in this Topic. Check Topic access and the Agent connection before retrying."
+            }
+            "agent_authorization_denied" => {
+                "The API denied Agent access. Check the Agent credential, grant permissions and Topic membership."
+            }
+            "agent_grant_mismatch" => {
+                "The grant does not match this Agent. Check the connection, Topic, device and required permissions."
+            }
+            "agent_grant_expired" => "The Agent grant expired. Request a new grant from its owner.",
+            "agent_grant_revoked" => "The Agent grant was revoked. Ask its owner for a new grant.",
+            "connection_not_found" => {
+                "No matching Agent connection was found. Check the signed-in account and connection ID."
+            }
+            "agent_connection_limit" => {
+                "This account has reached its active Agent connection limit. Wait for a connection to expire or ask the owner to revoke an unused one."
+            }
+            "idempotency_conflict" => {
+                "This registration key was already used for a different grant. Check existing connections and retry with the original name, description and Topic."
+            }
+            "agent_creation_conflict" => {
+                "The API reported a conflict creating the Agent grant. Check existing connections before retrying with the original settings."
+            }
+            "subscription_conflict" => {
+                "The Agent inbox subscription is incompatible. Check the event types and any existing webhook before retrying."
+            }
+            "runtime_device_conflict" => {
+                "This Agent is bound to another device. Use the original device or check the binding with the owner."
+            }
+            "runtime_already_online" => {
+                "This Agent is already online elsewhere. Check the active Runtime before attempting another registration."
+            }
+            "device_id_storage_error" => {
+                "The local device ID could not be read or saved. Check private configuration storage permissions and free space."
+            }
             "jcode_model_settings_required" => {
                 "Configure and test the Jcode provider and default model in SAIRN Desktop: Overview → Model configuration."
             }
             "invalid_jcode_env_file" => {
-                "Check --jcode-env-file: use an absolute path to a private provider file outside the workspace and runtime."
+                "Jcode could not use --jcode-env-file. Check the provider settings and HTTPS URL, and use an absolute path to a private file outside the project and Runtime."
             }
             "agent_credential_unavailable" if self.connection_id.is_some() => {
                 "The Agent grant exists but its credential is unavailable. Check the grant before adopting an explicitly issued replacement."
+            }
+            "agent_credential_unavailable" => {
+                "The Agent credential is unavailable or invalid. Check the private token file and its grant outside the project and Runtime."
             }
             "session_changed" => {
                 "The saved Human session changed or is busy. Check the current login before retrying."

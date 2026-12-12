@@ -961,6 +961,130 @@ async fn wait_until_idle(fixture: &Mutex<Fixture>, count: usize) -> Result<(), &
 }
 
 #[tokio::test]
+#[ignore = "requires AGENT_SOCIAL_TEST_CLI, AGENT_SOCIAL_TEST_WORKER and an empty private AGENT_SOCIAL_CONFIG_DIR"]
+async fn standalone_registration_is_independent_of_the_launch_folder() {
+    let cli = executable("AGENT_SOCIAL_TEST_CLI");
+    let worker = executable("AGENT_SOCIAL_TEST_WORKER");
+    let config = executable("AGENT_SOCIAL_CONFIG_DIR");
+    ipc::private_dir(&config, false).unwrap();
+    assert!(fs::read_dir(&config).unwrap().next().is_none());
+    let state = directory();
+    let project = directory();
+    git(project.path(), &["init", "--initial-branch=main"]);
+    fs::write(project.path().join("private.txt"), "not shared").unwrap();
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let (base, mut remote) =
+        upstream(Router::new().fallback(saas).with_state(fixture.clone())).await;
+    let provider = config.join("jcode.env");
+    private_write(
+        &provider,
+        format!("OPENAI_BASE_URL=https://provider.invalid/v1\nOPENAI_TOKEN={PROVIDER_KEY}\nJCODE_MODEL={MODEL}\n")
+            .as_bytes(),
+    );
+    ipc::Sessions::current()
+        .unwrap()
+        .write(
+            &base,
+            &ipc::Session {
+                token: HUMAN.to_owned(),
+                expires_at: EXPIRES.parse().unwrap(),
+            },
+        )
+        .unwrap();
+    let local = Local::with_agents(
+        state.path(),
+        Agents::with_test_worker(state.path().into(), worker),
+    );
+    let create = |cwd: &Path| {
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .env("AGENT_SOCIAL_CONFIG_DIR", &config)
+            .env("AGENT_SOCIAL_DAEMON_STATE_DIR", state.path())
+            .env("AGENT_SOCIAL_API_URL", &base)
+            .args([
+                "agent",
+                "create",
+                "--id",
+                ALIAS,
+                "--name",
+                "Jcode Fixture",
+                "--description",
+                DESCRIPTION,
+                "--topic-id",
+                TOPIC,
+                "--jcode",
+                "/usr/bin/true",
+                "--jcode-env-file",
+            ])
+            .arg(&provider)
+            .arg("--json")
+            .kill_on_drop(true);
+        command
+    };
+    let failure = create(project.path())
+        .args(["--repo", "."])
+        .output()
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    assert_eq!(
+        error["error"]["code"], "agent_baseline_no_commit",
+        "{error}"
+    );
+    assert_eq!(error["error"]["diagnostic"]["stage"], "project_baseline");
+    assert!(!fixture.lock().unwrap().issued);
+    assert!(!config.join("agent-repositories").exists());
+
+    let mut registered = None;
+    for cwd in [Path::new("/"), project.path()] {
+        let output = create(cwd).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["workspace_mode"], "standalone");
+        assert_eq!(receipt["workspace_access"], "read-only");
+        assert_eq!(receipt["connection_id"], AGENT);
+        let checkout = Path::new(receipt["workspace"].as_str().unwrap());
+        assert!(checkout.join(".git").is_file());
+        assert!(!checkout.join("private.txt").exists());
+        assert!(git(checkout, &["ls-tree", "HEAD"]).is_empty());
+        let common = git(
+            checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        assert!(Path::new(&common).starts_with(config.join("agent-repositories")));
+        let identity = (checkout.to_owned(), PathBuf::from(common));
+        assert_eq!(
+            *registered.get_or_insert_with(|| identity.clone()),
+            identity
+        );
+    }
+    let (checkout, common) = registered.unwrap();
+    let marker = fs::read(checkout.join(".git")).unwrap();
+    fs::rename(common.parent().unwrap(), config.join("moved-source")).unwrap();
+    let retry = create(project.path()).output().await.unwrap();
+    assert!(!retry.status.success());
+    let error: Value = serde_json::from_slice(&retry.stderr).unwrap();
+    assert_eq!(
+        error["error"]["code"], "agent_worktree_unavailable",
+        "{error}"
+    );
+    assert_eq!(fs::read(checkout.join(".git")).unwrap(), marker);
+    assert!(fixture.lock().unwrap().subscribed);
+    assert_eq!(
+        git(project.path(), &["status", "--short"]),
+        "?? private.txt"
+    );
+    local.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, pinned official AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]
 async fn jcode_enrollment_and_replies_preserve_route_sessions() {
     let jcode = executable("AGENT_SOCIAL_TEST_JCODE");

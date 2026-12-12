@@ -17,6 +17,7 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 pub(crate) enum SetError {
     State,
     Invalid,
+    Enrollment(agent_social_runtime::EnrollmentRejection),
     Missing,
     Changed,
     SessionExpired,

@@ -1,4 +1,5 @@
 use super::*;
+use agent_social_runtime::{EnrollmentRejection, check_enrollment_support};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -13,6 +14,41 @@ const LAUNCH_SCOPES: [&str; 5] = [
     "topic.read",
 ];
 const INBOX_TYPES: [&str; 2] = ["topic.message.created", "dm.agent.message.created"];
+
+pub(super) fn rejection(reason: EnrollmentRejection) -> Failure {
+    use EnrollmentRejection::*;
+    let (status, code) = match reason {
+        WorkspaceInvalid => (StatusCode::BAD_REQUEST, "agent_workspace_invalid"),
+        WorkspaceConflict => (StatusCode::CONFLICT, "agent_workspace_conflict"),
+        RuntimeLocationUnsafe => (StatusCode::CONFLICT, "agent_runtime_location_unsafe"),
+        WorktreeUnavailable => (StatusCode::CONFLICT, "agent_worktree_unavailable"),
+        WorkspaceReadUnsupported => (StatusCode::BAD_REQUEST, "workspace_read_unsupported"),
+        RepoNotPrimary => (StatusCode::BAD_REQUEST, "agent_repo_not_primary"),
+        RepoUnsupported => (StatusCode::BAD_REQUEST, "agent_repo_unsupported"),
+        BaselineInvalid => (StatusCode::BAD_REQUEST, "agent_baseline_invalid"),
+        BaselineNoCommit => (StatusCode::BAD_REQUEST, "agent_baseline_no_commit"),
+        InvalidName => (StatusCode::BAD_REQUEST, "invalid_agent_name"),
+        InvalidDescription => (StatusCode::BAD_REQUEST, "invalid_agent_description"),
+        HarnessUnsupported => (StatusCode::BAD_REQUEST, "agent_harness_unsupported"),
+        InvalidHarness => (StatusCode::BAD_REQUEST, "invalid_agent_harness"),
+        InvalidCodexEnvFile => (StatusCode::BAD_REQUEST, "invalid_codex_env_file"),
+        IdConflict => (StatusCode::CONFLICT, "agent_id_conflict"),
+        NameMismatch => (StatusCode::CONFLICT, "agent_name_mismatch"),
+        DescriptionMismatch => (StatusCode::CONFLICT, "agent_description_mismatch"),
+        TopicMismatch => (StatusCode::CONFLICT, "agent_topic_mismatch"),
+        ProjectMismatch => (StatusCode::CONFLICT, "agent_project_mismatch"),
+        BaselineMismatch => (StatusCode::CONFLICT, "agent_baseline_mismatch"),
+        HarnessMismatch => (StatusCode::CONFLICT, "agent_harness_mismatch"),
+        AccessMismatch => (StatusCode::CONFLICT, "agent_access_mismatch"),
+        LimitReached => (StatusCode::CONFLICT, "agent_limit_reached"),
+        CredentialUnavailable => return credential_unavailable(),
+        GrantMismatch => return grant_mismatch(),
+        AuthorizationDenied => (StatusCode::FORBIDDEN, "agent_authorization_denied"),
+        TopicNotOpen => (StatusCode::FORBIDDEN, "topic_not_open_for_agent"),
+        SubscriptionConflict => return subscription_conflict(),
+    };
+    Failure::new(status, code)
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -234,10 +270,12 @@ impl Agents {
         }
         let body = read_agent_json::<EnrollmentRequest>(request).await?;
         let options = &body.options;
-        if !valid_alias(&options.id)
-            || (options.connection_id.is_empty() && !options.device_id.is_empty())
-        {
-            return Err(invalid());
+        if !valid_alias(&options.id) {
+            return Err(if action == "create" {
+                Failure::new(StatusCode::BAD_REQUEST, "invalid_agent_id")
+            } else {
+                invalid()
+            });
         }
         if action == "create" {
             let result = timeout(
@@ -251,6 +289,9 @@ impl Agents {
                     let _ = projection.invalidate(profile, None);
                 }
             });
+        }
+        if options.connection_id.is_empty() && !options.device_id.is_empty() {
+            return Err(invalid());
         }
         let _worker_lifecycle = if action == "resume" {
             Some(self.processes.lock().await)
@@ -269,7 +310,7 @@ impl Agents {
                 if grant.revoked_at.is_some()
                     || self.enrollment_blocked(projection, &profile.base, &connection)?
                 {
-                    return Err(resume_revoked());
+                    return Err(grant_revoked());
                 }
                 if grant.expires_at.ok_or_else(unconfirmed)? <= chrono::Utc::now() {
                     return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
@@ -300,7 +341,7 @@ impl Agents {
         if let Some(connection) = resumed
             && self.confirmed_revoked(&profile.base, &connection)
         {
-            return Err(resume_revoked());
+            return Err(grant_revoked());
         }
         Ok(result)
     }
@@ -333,7 +374,7 @@ impl Agents {
             if grant.revoked_at.is_some()
                 || self.enrollment_blocked(projection, &profile.base, &binding.connection_id)?
             {
-                return Err(resume_revoked());
+                return Err(grant_revoked());
             }
             let expires_at = grant.expires_at.ok_or_else(unconfirmed)?;
             if expires_at <= Utc::now() {
@@ -381,34 +422,39 @@ impl Agents {
         let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
         let options = &mut request.options;
         let adopting = !options.connection_id.is_empty();
-        if request.reuse
-            || !request.mode.is_empty()
-            || !request.initial_files.is_empty()
-            || !valid_id(&options.topic_id, "topic_")
-            || !options.device_id.is_empty()
+        if request.reuse || !request.mode.is_empty() || !request.initial_files.is_empty() {
+            return Err(invalid());
+        }
+        if !valid_id(&options.topic_id, "topic_") {
+            return Err(Failure::new(StatusCode::BAD_REQUEST, "invalid_topic_id"));
+        }
+        if !options.device_id.is_empty()
             || adopting == options.credential_file.is_empty()
             || (adopting && !valid_id(&options.connection_id, "agtc_"))
-            || !Path::new(&options.repo).is_absolute()
         {
-            return Err(invalid());
+            return Err(Failure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_agent_adoption",
+            ));
+        }
+        if !Path::new(&options.repo).is_absolute() {
+            return Err(rejection(EnrollmentRejection::WorkspaceInvalid));
         }
         options.name = options.name.trim().to_owned();
         if options.name.is_empty() {
             options.name.clone_from(&options.id);
         }
         options.description = options.description.trim().to_owned();
-        if [&options.name, &options.description]
-            .iter()
-            .any(|text| text.contains(&profile.token))
-        {
-            return Err(invalid());
+        if options.name.contains(&profile.token) {
+            return Err(rejection(EnrollmentRejection::InvalidName));
+        }
+        if options.description.contains(&profile.token) {
+            return Err(rejection(EnrollmentRejection::InvalidDescription));
         }
         if options.harness.is_empty() {
             options.harness = "jcode".into();
         }
-        if cfg!(windows) && (options.harness != "jcode" || options.workspace_read) {
-            return Err(invalid());
-        }
+        check_enrollment_support(&options.harness, options.workspace_read).map_err(rejection)?;
         let (specified_id, specified_file) = (
             std::mem::take(&mut options.connection_id),
             std::mem::take(&mut options.credential_file),
@@ -439,15 +485,18 @@ impl Agents {
         let expected_runtime = self.worker_state_root(projection)?;
         if prepared.id != options.id
             || prepared.state_dir != expected_runtime
-            || prepared.repo != Path::new(&options.repo)
             || prepared.baseline.is_empty()
             || (!prepared.connection_id.is_empty() && !valid_id(&prepared.connection_id, "agtc_"))
             || (prepared.enrollment_pending && prepared.connection_id.is_empty())
-            || (adopting
-                && !prepared.connection_id.is_empty()
-                && prepared.connection_id != specified_id)
         {
-            return Err(invalid());
+            return Err(unconfirmed());
+        }
+        if prepared.repo != Path::new(&options.repo) {
+            return Err(rejection(EnrollmentRejection::WorkspaceInvalid));
+        }
+        if adopting && !prepared.connection_id.is_empty() && prepared.connection_id != specified_id
+        {
+            return Err(grant_mismatch());
         }
 
         session.check()?;
@@ -479,20 +528,20 @@ impl Agents {
         };
         let file = external_credential(&file, &prepared.repo, &prepared.state_dir)?;
         options.credential_file = file.to_str().ok_or_else(credential_unavailable)?.to_owned();
+        let known_id = if adopting {
+            &specified_id
+        } else {
+            &prepared.connection_id
+        };
         options.connection_id = match read_launch_token(&file)? {
             Some(token) => {
-                authenticate_enrollment(remote, profile, &options.topic_id, &token).await?
+                authenticate_enrollment(remote, profile, &options.topic_id, &token, known_id)
+                    .await?
             }
-            None if !adopting && prepared.connection_id.is_empty() => {
+            None if known_id.is_empty() => {
                 issue_grant(remote, &session, options, &file, &key).await?
             }
-            None => {
-                return Err(credential_unavailable_for(if adopting {
-                    &specified_id
-                } else {
-                    &prepared.connection_id
-                }));
-            }
+            None => return Err(credential_unavailable_for(known_id)),
         };
         if (adopting && options.connection_id != specified_id)
             || (!prepared.connection_id.is_empty()
@@ -648,10 +697,15 @@ impl Agents {
         {
             return Err(device_conflict());
         }
-        if !current.matches_options(options, require_binding)
-            || self.enrollment_blocked(projection, &profile.base, &current.grant.id)?
-        {
+        current.grant.check_enrollment(options, require_binding)?;
+        if self.enrollment_blocked(projection, &profile.base, &current.grant.id)? {
             return Err(grant_mismatch());
+        }
+        if current.name != options.name {
+            return Err(rejection(EnrollmentRejection::NameMismatch));
+        }
+        if current.description != options.description {
+            return Err(rejection(EnrollmentRejection::DescriptionMismatch));
         }
         if !same_local_binding
             && current
@@ -728,7 +782,7 @@ fn worker_request(
 async fn check_topic(remote: &reqwest::Client, profile: &Profile, id: &str) -> Result<(), Failure> {
     let path = format!("/v1/topics/{id}");
     let response = upstream(remote, profile, Method::GET, &path, None).await?;
-    let denied = || Failure::new(StatusCode::FORBIDDEN, "topic_not_open_for_agent");
+    let denied = || rejection(EnrollmentRejection::TopicNotOpen);
     if matches!(
         response.status(),
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -736,8 +790,17 @@ async fn check_topic(remote: &reqwest::Client, profile: &Profile, id: &str) -> R
         return Err(denied());
     }
     let topic: EnrollmentTopic = upstream_json(response).await?;
-    if topic.id != id || topic.state != "open" || !topic.participant {
+    if topic.id != id {
+        return Err(unconfirmed());
+    }
+    if topic.state != "open" {
         return Err(denied());
+    }
+    if !topic.participant {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "topic_membership_required",
+        ));
     }
     Ok(())
 }
@@ -777,6 +840,7 @@ async fn authenticate_enrollment(
     profile: &Profile,
     topic: &str,
     token: &str,
+    known_id: &str,
 ) -> Result<String, Failure> {
     let response = remote
         .get(format!("{}{IDENTITY}", profile.base))
@@ -787,10 +851,20 @@ async fn authenticate_enrollment(
         .send()
         .await
         .map_err(|_| unconfirmed())?;
-    if response.status().is_client_error() {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        if !known_id.is_empty()
+            && let Some(grant) = lookup_grant(remote, profile, known_id).await?
+        {
+            grant.check_active()?;
+            return Err(credential_unavailable_for(&grant.id));
+        }
         return Err(credential_unavailable());
     }
-    let identity: Identity = upstream_json(check_enrollment_response(response, "agent")?).await?;
+    let response = check_enrollment_response(response, "agent")?;
+    if response.status() == StatusCode::FORBIDDEN {
+        return Err(rejection(EnrollmentRejection::AuthorizationDenied));
+    }
+    let identity: Identity = upstream_json(response).await?;
     let actor = identity.actor;
     if actor.kind != "agent" || actor.topic_id != topic || !valid_id(&actor.id, "agtc_") {
         return Err(grant_mismatch());
@@ -827,10 +901,13 @@ async fn issue_grant(
             response.status() == StatusCode::OK
         }
         StatusCode::CONFLICT => {
-            return Err(Failure::new(
-                StatusCode::CONFLICT,
-                "agent_creation_conflict",
-            ));
+            let code = match single_header(response.headers(), ipc::ERROR_CODE) {
+                Some("topic_not_open") => return Err(rejection(EnrollmentRejection::TopicNotOpen)),
+                Some("agent_connection_limit") => "agent_connection_limit",
+                Some("idempotency_conflict") => "idempotency_conflict",
+                _ => "agent_creation_conflict",
+            };
+            return Err(Failure::new(StatusCode::CONFLICT, code));
         }
         _ => return Err(unconfirmed()),
     };
@@ -861,7 +938,7 @@ async fn issue_grant(
     let token = token
         .filter(|token| valid_launch_token(token))
         .ok_or_else(unconfirmed)?;
-    if !row.grant.allows_enrollment(options, false) || row.grant.device.is_some() {
+    if row.grant.check_enrollment(options, false).is_err() || row.grant.device.is_some() {
         return Err(unconfirmed());
     }
     session.check()?;
@@ -1108,7 +1185,7 @@ fn managed_binding(
     Ok((binding.api_origin == base && binding.sender_id == owner).then_some(binding))
 }
 
-fn resume_revoked() -> Failure {
+fn grant_revoked() -> Failure {
     Failure::new(StatusCode::FORBIDDEN, "agent_grant_revoked")
 }
 
@@ -1121,16 +1198,31 @@ impl Grant {
                 .all(|scope| self.scopes.iter().any(|owned| owned == scope))
     }
 
-    fn allows_enrollment(&self, options: &EnrollmentOptions, require_binding: bool) -> bool {
-        self.revoked_at.is_none()
-            && self
-                .expires_at
-                .is_some_and(|expires| expires > chrono::Utc::now())
-            && self.matches_scope(&options.topic_id)
-            && self
+    fn check_active(&self) -> Result<(), Failure> {
+        if self.revoked_at.is_some() {
+            return Err(grant_revoked());
+        }
+        if self.expires_at.ok_or_else(unconfirmed)? <= Utc::now() {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_grant_expired"));
+        }
+        Ok(())
+    }
+
+    fn check_enrollment(
+        &self,
+        options: &EnrollmentOptions,
+        require_binding: bool,
+    ) -> Result<(), Failure> {
+        self.check_active()?;
+        if !self.matches_scope(&options.topic_id)
+            || !self
                 .device
                 .as_ref()
                 .map_or(!require_binding, |device| device.id == options.device_id)
+        {
+            return Err(grant_mismatch());
+        }
+        Ok(())
     }
 }
 
@@ -1139,10 +1231,6 @@ impl EnrollmentGrant {
         self.name == options.name
             && self.description == options.description
             && self.grant.matches_scope(&options.topic_id)
-    }
-
-    fn matches_options(&self, options: &EnrollmentOptions, require_binding: bool) -> bool {
-        self.matches_creation(options) && self.grant.allows_enrollment(options, require_binding)
     }
 }
 

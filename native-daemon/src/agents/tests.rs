@@ -160,6 +160,27 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     const ONLINE: usize = 1;
     const FOREIGN_INSTALLATION: usize = 2;
     const NOT_OWNED: usize = 3;
+    const EXPIRED: usize = 4;
+    const REVOKED: usize = 5;
+    const MISSING_EXPIRY: usize = 6;
+    const WRONG_SCOPE: usize = 7;
+    const OTHER_NAME: usize = 8;
+    const OTHER_DESCRIPTION: usize = 9;
+    const CLOSED: usize = 10;
+    const NON_MEMBER: usize = 11;
+    const WRONG_TOPIC: usize = 12;
+    const BAD_SUBSCRIPTION: usize = 13;
+    const THROTTLED: usize = 14;
+    const ACCESS_DENIED: usize = 15;
+    const GRANT_TOPIC_CLOSED: usize = 16;
+    const WRONG_ACTOR: usize = 17;
+    const CONNECTION_LIMIT: usize = 18;
+    const KEY_CONFLICT: usize = 19;
+    const WRONG_STATUS: usize = 20;
+    const UNKNOWN_CONFLICT: usize = 21;
+    const INVALID_TOKEN: usize = 22;
+    const OTHER_REVOKED: usize = 23;
+    const INVALID_REVOCATION: usize = 24;
     let runtime = private_fixture_directory();
     let config = private_fixture_directory();
     let project = private_fixture_directory();
@@ -175,6 +196,7 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         "case \"$body\" in\n",
         "  *'\"action\":\"prepare\"'*)\n",
         "    printf '%s' \"$body\" > \"$1/prepare-input\"\n",
+        "    if test -f \"$1/prepare-error\"; then /bin/cat \"$1/prepare-error\"; exit 2; fi\n",
         "    if test -f \"$1/add-input\"; then /bin/cat \"$1/reuse-plan\"; else /bin/cat \"$1/new-plan\"; fi ;;\n",
         "  *'\"action\":\"add\"'*)\n",
         "    if test -f \"$1/expire-before-publish\"; then\n",
@@ -249,16 +271,53 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
                 "device":bound.load(Ordering::SeqCst).then(|| json!({"id":grant_device})),
                 "runtime":matches!(view, ONLINE | FOREIGN_INSTALLATION).then(|| json!({"status":"online"})),
                 "subscription":subscribed.load(Ordering::SeqCst).then(|| json!({"types":["topic.message.created","dm.agent.message.created"]}))});
+            match view {
+                EXPIRED => grant["expires_at"] = json!("2000-01-01T00:00:00Z"),
+                REVOKED => grant["revoked_at"] = json!(REVOKED_AT),
+                OTHER_REVOKED => {
+                    grant["id"] = json!(FOLLOWER);
+                    grant["revoked_at"] = json!(REVOKED_AT);
+                }
+                INVALID_REVOCATION => grant["revoked_at"] = json!("invalid"),
+                MISSING_EXPIRY => grant["expires_at"] = Value::Null,
+                WRONG_SCOPE => grant["scopes"] = json!(["topic.read"]),
+                OTHER_NAME => grant["name"] = json!("Other"),
+                OTHER_DESCRIPTION => grant["description"] = json!("Other"),
+                BAD_SUBSCRIPTION => grant["subscription"]["types"] = json!([]),
+                _ => (),
+            }
             let mut response = match (verb, route.as_str()) {
+                (Method::GET, IDENTITY) if agent && matches!(view, EXPIRED | REVOKED | INVALID_TOKEN | OTHER_REVOKED | INVALID_REVOCATION) => {
+                    return (StatusCode::UNAUTHORIZED, [(ipc::ERROR_CODE, "unauthorized")]).into_response();
+                }
+                (Method::GET, IDENTITY) if agent && view == THROTTLED => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                (Method::GET, IDENTITY) if agent && view == ACCESS_DENIED => StatusCode::FORBIDDEN.into_response(),
                 (Method::GET, IDENTITY) if agent => Json(json!({"actor":{"type":"agent","id":TARGET,"topic_id":TOPIC}})).into_response(),
                 (Method::GET, IDENTITY) => Json(json!({"actor":{"type":"human","id":OWNER}})).into_response(),
-                (Method::GET, route) if route == topic_path => Json(json!({"id":TOPIC,"state":"open","participant":true})).into_response(),
+                (Method::GET, route) if route == topic_path => Json(json!({
+                    "id":if view == WRONG_TOPIC { "topic_99999999999999999999999999999999" } else { TOPIC },
+                    "state":if view == CLOSED { "closed" } else { "open" },
+                    "participant":view != NON_MEMBER,
+                })).into_response(),
                 (Method::GET, GRANTS) => {
+                    assert!(!agent);
                     let items = if view == NOT_OWNED { vec![] } else { vec![grant] };
                     Json(json!({"items":items,"has_more":false})).into_response()
                 }
                 (Method::POST, GRANTS) => {
                     assert!(!agent);
+                    let conflict = match view {
+                        GRANT_TOPIC_CLOSED => Some("topic_not_open"),
+                        CONNECTION_LIMIT | WRONG_ACTOR => Some("agent_connection_limit"),
+                        KEY_CONFLICT | WRONG_STATUS => Some("idempotency_conflict"),
+                        UNKNOWN_CONFLICT => Some("unrecognized"),
+                        _ => None,
+                    };
+                    if let Some(code) = conflict {
+                        let actor = if view == WRONG_ACTOR { "agent" } else { "human" };
+                        let status = if view == WRONG_STATUS { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT };
+                        return (status, [(ipc::ACTOR, actor), (ipc::ERROR_CODE, code)], TOKEN).into_response();
+                    }
                     let key = key.unwrap();
                     assert!(key.to_str().unwrap().starts_with("launch-"));
                     assert_eq!(create_key.get_or_init(|| key.clone()), &key);
@@ -340,9 +399,63 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         (failure.status, failure.code),
         (StatusCode::BAD_REQUEST, "invalid_json")
     );
-    assert!(!state.join("prepare-input").exists());
-
+    for (field, value, code) in [
+        ("id", "Bad ID", "invalid_agent_id"),
+        ("topicId", "wrong", "invalid_topic_id"),
+        ("repo", "relative", "agent_workspace_invalid"),
+        ("harness", "other", "agent_harness_unsupported"),
+        ("connectionId", TARGET, "invalid_agent_adoption"),
+        ("deviceId", DEVICE, "invalid_agent_adoption"),
+        ("name", "as_h_owner", "invalid_agent_name"),
+        ("description", "as_h_owner", "invalid_agent_description"),
+    ] {
+        let mut invalid = request.clone();
+        invalid["options"][field] = json!(value);
+        let error = invoke(managed_request("create", &invalid))
+            .await
+            .unwrap_err();
+        assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, code));
+    }
     let create = || invoke(managed_request("create", &request));
+    for (view, code) in [
+        (CLOSED, "topic_not_open_for_agent"),
+        (NON_MEMBER, "topic_membership_required"),
+        (WRONG_TOPIC, "agent_management_unconfirmed"),
+    ] {
+        grant_view.store(view, Ordering::SeqCst);
+        assert_eq!(create().await.unwrap_err().code, code);
+    }
+    assert!(!state.join("prepare-input").exists());
+    grant_view.store(AVAILABLE, Ordering::SeqCst);
+    let prepare_error = state.join("prepare-error");
+    write_private_fixture(&prepare_error, br#""baseline_no_commit""#);
+    assert_eq!(create().await.unwrap_err().code, "agent_baseline_no_commit");
+    fs::remove_file(prepare_error).unwrap();
+    for (view, code) in [
+        (GRANT_TOPIC_CLOSED, "topic_not_open_for_agent"),
+        (WRONG_ACTOR, "agent_management_unconfirmed"),
+        (WRONG_STATUS, "agent_management_unconfirmed"),
+        (UNKNOWN_CONFLICT, "agent_creation_conflict"),
+    ] {
+        grant_view.store(view, Ordering::SeqCst);
+        assert_eq!(create().await.unwrap_err().code, code);
+    }
+    for (view, code, hint) in [
+        (CONNECTION_LIMIT, "agent_connection_limit", "expire"),
+        (KEY_CONFLICT, "idempotency_conflict", "original"),
+    ] {
+        grant_view.store(view, Ordering::SeqCst);
+        let response = create().await.unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[ipc::ERROR_CODE], code);
+        let data = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert!(body["error"]["message"].as_str().unwrap().contains(hint));
+        assert!(!body.to_string().contains(TOKEN));
+    }
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+    grant_view.store(AVAILABLE, Ordering::SeqCst);
     let expire_before_publish = state.join("expire-before-publish");
     write_private_fixture(&expire_before_publish, b"");
     let failure = create().await.unwrap_err();
@@ -398,14 +511,44 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     for (view, code) in [
         (FOREIGN_INSTALLATION, "runtime_device_conflict"),
         (NOT_OWNED, "connection_not_found"),
+        (EXPIRED, "agent_grant_expired"),
+        (REVOKED, "agent_grant_revoked"),
+        (INVALID_REVOCATION, "agent_management_unconfirmed"),
+        (OTHER_REVOKED, "agent_credential_unavailable"),
+        (MISSING_EXPIRY, "agent_management_unconfirmed"),
+        (WRONG_SCOPE, "agent_grant_mismatch"),
+        (OTHER_NAME, "agent_name_mismatch"),
+        (OTHER_DESCRIPTION, "agent_description_mismatch"),
+        (BAD_SUBSCRIPTION, "subscription_conflict"),
+        (THROTTLED, "agent_management_unconfirmed"),
+        (ACCESS_DENIED, "agent_authorization_denied"),
     ] {
         grant_view.store(view, Ordering::SeqCst);
         assert_eq!(create().await.unwrap_err().code, code);
     }
-    grant_view.store(ONLINE, Ordering::SeqCst);
+    grant_view.store(INVALID_TOKEN, Ordering::SeqCst);
+    let failure = create().await.unwrap_err();
+    assert_eq!(failure.code, "agent_credential_unavailable");
+    assert_eq!(failure.connection_id.as_deref(), Some(TARGET));
     let add_input = state.join("add-input");
     let binding = state.join("saved-add-input");
     fs::rename(&add_input, &binding).unwrap();
+    grant_view.store(REVOKED, Ordering::SeqCst);
+    let failure = create().await.unwrap_err();
+    assert_eq!(failure.code, "agent_credential_unavailable");
+    assert_eq!(failure.connection_id, None);
+    let mut adoption = request.clone();
+    adoption["options"]["connectionId"] = json!(TARGET);
+    adoption["options"]["credentialFile"] = json!(credential);
+    let failure = invoke(managed_request("create", &adoption))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, "agent_grant_revoked");
+    assert_eq!(
+        ipc::read_private(credential, 1024).unwrap(),
+        format!("{TOKEN}\n").as_bytes()
+    );
+    grant_view.store(ONLINE, Ordering::SeqCst);
     assert_eq!(create().await.unwrap_err().code, "runtime_already_online");
     assert!(!add_input.exists());
     fs::rename(&binding, &add_input).unwrap();

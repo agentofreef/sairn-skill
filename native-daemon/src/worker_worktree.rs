@@ -1,3 +1,4 @@
+use agent_social_runtime::EnrollmentRejection;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -136,16 +137,46 @@ impl GitSnapshot {
     }
 }
 
+#[derive(Debug)]
+struct BaselineBlock(EnrollmentRejection, &'static str);
+
+impl std::fmt::Display for BaselineBlock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "managed worktree operation blocked: {}", self.1)
+    }
+}
+
+impl std::error::Error for BaselineBlock {}
+
+pub(crate) fn baseline_rejection(error: &io::Error) -> Option<EnrollmentRejection> {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<BaselineBlock>())
+        .map(|block| block.0)
+}
+
+fn baseline_block(reason: EnrollmentRejection, detail: &'static str) -> io::Error {
+    io::Error::other(BaselineBlock(reason, detail))
+}
+
 pub(crate) fn current_baseline(repo: &Path) -> io::Result<String> {
     let repo = canonical_repo(repo)?;
     #[cfg(windows)]
     let _repo_guard = directory(&repo)?;
     let _primary = primary_common_dir(LOCAL_GIT, &repo)?;
-    let invalid_head = || blocked("source HEAD must be attached to an exact local branch");
+    let invalid_head = || {
+        baseline_block(
+            EnrollmentRejection::BaselineInvalid,
+            "source HEAD must be attached to an exact local branch",
+        )
+    };
     let read_head = || {
-        LOCAL_GIT
-            .run(&repo, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
-            .map_err(|error| git_error_context(error, invalid_head))
+        let head = LOCAL_GIT.output(&repo, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?;
+        match head.status.code() {
+            Some(0) => Ok(head.stdout),
+            Some(1) => Err(invalid_head()),
+            _ => Err(blocked("cannot read source HEAD")),
+        }
     };
     let head = read_head()?;
     let baseline = std::str::from_utf8(one_line(&head))
@@ -154,7 +185,8 @@ pub(crate) fn current_baseline(repo: &Path) -> io::Result<String> {
         .filter(|name| !name.is_empty())
         .ok_or_else(invalid_head)?;
     let reference = baseline_reference(LOCAL_GIT, &repo, baseline)?;
-    direct_commit(LOCAL_GIT, &repo, &reference)?;
+    direct_commit(LOCAL_GIT, &repo, &reference)
+        .map_err(|error| enrollment_branch_error(&repo, baseline, error))?;
     if read_head()? != head {
         return Err(blocked("source HEAD changed during validation"));
     }
@@ -165,8 +197,28 @@ pub(crate) fn verify_baseline(repo: &Path, baseline: &str) -> io::Result<()> {
     let repo = canonical_repo(repo)?;
     #[cfg(windows)]
     let _repo_guard = directory(&repo)?;
-    let (_primary, _, base) = local_baseline(LOCAL_GIT, &repo, baseline)?;
+    let (_primary, _, base) = local_baseline(LOCAL_GIT, &repo, baseline)
+        .map_err(|error| enrollment_branch_error(&repo, baseline, error))?;
     guard_baseline(LOCAL_GIT, &repo, &base)
+}
+
+fn enrollment_branch_error(repo: &Path, baseline: &str, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotFound
+        || baseline_rejection(&error) != Some(EnrollmentRejection::BaselineInvalid)
+    {
+        return error;
+    }
+    let reference = format!("refs/heads/{baseline}");
+    match LOCAL_GIT.output(repo, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]) {
+        Ok(head) if head.status.success() && one_line(&head.stdout) == reference.as_bytes() => {
+            baseline_block(
+                EnrollmentRejection::BaselineNoCommit,
+                DIRECT_COMMIT_REQUIRED,
+            )
+        }
+        Ok(_) => error,
+        Err(failure) => failure,
+    }
 }
 
 pub(crate) fn prepare(
@@ -295,11 +347,21 @@ pub(crate) fn prepare(
     Ok(base)
 }
 
+pub(crate) fn verify_checkout_parent(parent: &Path) -> io::Result<()> {
+    require_plain_directory(LOCAL_GIT, parent)
+}
+
+pub(crate) enum EnrollmentState {
+    Pending,
+    Registered,
+}
+
 pub(crate) fn verify_enrollment_checkout(
     repo: &Path,
     baseline: &str,
     checkout: &Path,
     branch: &str,
+    state: EnrollmentState,
 ) -> io::Result<()> {
     let git = LOCAL_GIT;
     let (repo, checkout) = workspace_paths(repo, checkout)?;
@@ -324,9 +386,14 @@ pub(crate) fn verify_enrollment_checkout(
     let initial = inspect()?;
     require_index(&initial.git_dir)?;
     guard_git(git, &checkout)?;
-    guard_commit(git, &checkout, &initial.head)?;
-    require_clean_checkout(git, &checkout)?;
-    if !ancestor(git, &checkout, &initial.head, &base)? || !initial.matches(&inspect()?) {
+    if matches!(state, EnrollmentState::Pending) {
+        guard_commit(git, &checkout, &initial.head)?;
+        require_clean_checkout(git, &checkout)?;
+        if !ancestor(git, &checkout, &initial.head, &base)? {
+            return Err(invalid_checkout());
+        }
+    }
+    if !initial.matches(&inspect()?) {
         return Err(invalid_checkout());
     }
     Ok(())
@@ -558,17 +625,22 @@ struct PrimaryGitDir {
 }
 
 fn primary_common_dir(git: Git<'_>, repo: &Path) -> io::Result<PrimaryGitDir> {
+    let not_primary = || {
+        baseline_block(
+            EnrollmentRejection::RepoNotPrimary,
+            "source must be the primary Git checkout",
+        )
+    };
     #[cfg(windows)]
-    let primary = windows::primary_git_dir(repo)?;
-    let source = git_identity(git, repo).map_err(|error| {
-        git_error_context(error, || blocked("source must be the primary Git checkout"))
-    })?;
+    let primary =
+        windows::primary_git_dir(repo).map_err(|error| git_error_context(error, not_primary))?;
+    let source = git_identity(git, repo).map_err(|error| git_error_context(error, not_primary))?;
     if source.top != repo || source.common != source.git_dir {
-        return Err(blocked("source must be the primary Git checkout"));
+        return Err(not_primary());
     }
     #[cfg(windows)]
     if source.common != primary.path {
-        return Err(blocked("source must be the primary Git checkout"));
+        return Err(not_primary());
     }
     if canonical_directory(&source.common)? != source.common {
         return Err(blocked("source Git directory is not canonical"));
@@ -582,9 +654,15 @@ fn primary_common_dir(git: Git<'_>, repo: &Path) -> io::Result<PrimaryGitDir> {
 
 fn baseline_reference(git: Git<'_>, path: &Path, baseline: &str) -> io::Result<String> {
     let reference = format!("refs/heads/{baseline}");
-    git.run(path, &["check-ref-format", &reference])
-        .map_err(|error| git_error_context(error, || blocked("invalid baseline branch")))?;
-    Ok(reference)
+    let check = git.output(path, &["check-ref-format", &reference])?;
+    match check.status.code() {
+        Some(0) => Ok(reference),
+        Some(1) => Err(baseline_block(
+            EnrollmentRejection::BaselineInvalid,
+            "invalid baseline branch",
+        )),
+        _ => Err(blocked("cannot validate baseline branch")),
+    }
 }
 
 fn require_new_branch(git: Git<'_>, repo: &Path, reference: &str) -> io::Result<()> {
@@ -720,10 +798,12 @@ fn require_plain_directory(git: Git<'_>, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) const MANAGED_SLUG_LIMIT: usize = 63;
+
 fn managed_branch(branch: &str) -> bool {
     branch.strip_prefix("agent-social/").is_some_and(|slug| {
         !slug.is_empty()
-            && slug.len() <= 63
+            && slug.len() <= MANAGED_SLUG_LIMIT
             && slug.bytes().all(|byte| {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
             })
@@ -971,6 +1051,8 @@ fn verify_registration(
         .ok_or_else(invalid_checkout)
 }
 
+const DIRECT_COMMIT_REQUIRED: &str = "branch must name an exact, direct local commit";
+
 fn direct_commit(git: Git<'_>, path: &Path, reference: &str) -> io::Result<String> {
     let output = git.run(
         path,
@@ -993,7 +1075,15 @@ fn direct_commit(git: Git<'_>, path: &Path, reference: &str) -> io::Result<Strin
             return Ok(oid.to_owned());
         }
     }
-    Err(blocked("branch must name an exact, direct local commit"))
+    let kind = if output.is_empty() {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    };
+    Err(io::Error::new(
+        kind,
+        BaselineBlock(EnrollmentRejection::BaselineInvalid, DIRECT_COMMIT_REQUIRED),
+    ))
 }
 
 fn ancestor(git: Git<'_>, path: &Path, ancestor: &str, head: &str) -> io::Result<bool> {
@@ -1058,15 +1148,16 @@ fn guard_git(git: Git<'_>, path: &Path) -> io::Result<()> {
             prohibited,
         ],
     )?;
-    if output.status.code() != Some(1) {
+    if output.status.success() {
         #[cfg(windows)]
-        return Err(blocked(
-            "managed checkout does not support filters, configured hooks, partial clones, or branch merge options",
-        ));
+        let reason = "managed checkout does not support filters, configured hooks, partial clones, or branch merge options";
         #[cfg(unix)]
-        return Err(blocked(
-            "managed checkout does not support filters, partial clones, or branch merge options",
-        ));
+        let reason =
+            "managed checkout does not support filters, partial clones, or branch merge options";
+        return Err(baseline_block(EnrollmentRejection::RepoUnsupported, reason));
+    }
+    if output.status.code() != Some(1) {
+        return Err(blocked("cannot check source Git configuration"));
     }
     Ok(())
 }
@@ -1082,7 +1173,10 @@ fn guard_commit(git: Git<'_>, path: &Path, base: &str) -> io::Result<()> {
         .split(|byte| *byte == b'\n')
         .any(|mode| mode == b"160000")
     {
-        return Err(blocked("managed checkout does not support submodules"));
+        return Err(baseline_block(
+            EnrollmentRejection::RepoUnsupported,
+            "managed checkout does not support submodules",
+        ));
     }
     Ok(())
 }

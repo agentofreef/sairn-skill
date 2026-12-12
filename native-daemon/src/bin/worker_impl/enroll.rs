@@ -1,12 +1,13 @@
 use super::{
     codex, jcode,
-    management::{self, SetError},
+    management::{self, SetError, SetError::Enrollment},
     registry,
     state::State,
-    worker_remote::RemoteClient,
-    worker_worktree,
+    worker_remote::{RemoteClient, RemoteError},
+    worker_worktree::{self, EnrollmentState},
 };
 use agent_social_local_ipc as ipc;
+use agent_social_runtime::{EnrollmentRejection as Rejection, check_enrollment_support};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -59,21 +60,31 @@ struct Options {
 }
 
 fn private_credential(path: &Path, repo: &Path, directory: &Path) -> Result<String, SetError> {
+    let unavailable = || Enrollment(Rejection::CredentialUnavailable);
     if !path.is_absolute() {
-        return Err(SetError::Invalid);
+        return Err(unavailable());
     }
-    let parent = path.parent().ok_or(SetError::Invalid)?;
+    let parent = path.parent().ok_or_else(unavailable)?;
     let resolved = parent
         .canonicalize()
-        .map_err(|_| SetError::Invalid)?
-        .join(path.file_name().ok_or(SetError::Invalid)?);
+        .map_err(|_| unavailable())?
+        .join(path.file_name().ok_or_else(unavailable)?);
     if [repo, directory]
         .into_iter()
         .any(|root| path.starts_with(root) || resolved.starts_with(root))
     {
-        return Err(SetError::Invalid);
+        return Err(unavailable());
     }
-    registry::credential(&resolved, None).ok_or(SetError::Invalid)
+    registry::credential(&resolved, None).ok_or_else(unavailable)
+}
+
+fn remote_error(error: RemoteError) -> SetError {
+    match error {
+        RemoteError::Unauthorized => Enrollment(Rejection::AuthorizationDenied),
+        RemoteError::RouteUnavailable => Enrollment(Rejection::TopicNotOpen),
+        RemoteError::InboxMismatch => Enrollment(Rejection::SubscriptionConflict),
+        _ => SetError::State,
+    }
 }
 
 pub(crate) fn manage(
@@ -129,39 +140,51 @@ pub(crate) fn manage(
             && (!registry::valid_id(&options.connection_id, "agtc_")
                 || !registry::valid_id(&options.device_id, "dev_")))
         || (!exact && !options.device_id.is_empty())
-        || !options.claude.is_empty()
-        || !options.claude_env_file.is_empty()
-        || !options.context_file.is_empty()
-        || !options.repo.is_absolute()
-        || (cfg!(windows)
-            && (options.workspace_read || !matches!(options.harness.as_str(), "" | "jcode")))
     {
         return Err(SetError::Invalid);
+    }
+    check_enrollment_support(&options.harness, options.workspace_read).map_err(Enrollment)?;
+    if !options.claude.is_empty()
+        || !options.claude_env_file.is_empty()
+        || !options.context_file.is_empty()
+    {
+        return Err(Enrollment(Rejection::InvalidHarness));
     }
     let alias = &options.id;
     let name = options.name.trim();
     let name = if name.is_empty() { alias } else { name };
     let introduction = options.description.trim();
-    if !registry::valid_settings(
-        &json!({"name":name, "introduction":introduction, "newMessages":"topic-policy",
-            "replyPolicy":"automatic", "lazyLoading":false, "contextMessages":0}),
-    ) {
-        return Err(SetError::Invalid);
+    if !registry::valid_name(name) {
+        return Err(Enrollment(Rejection::InvalidName));
+    }
+    if !registry::valid_introduction(introduction) {
+        return Err(Enrollment(Rejection::InvalidDescription));
+    }
+    if !options.repo.is_absolute() {
+        return Err(Enrollment(Rejection::WorkspaceInvalid));
     }
 
     let state = State::open(directory).map_err(|_| SetError::State)?;
     let directory = directory.canonicalize().map_err(|_| SetError::State)?;
-    let repo = options.repo.canonicalize().map_err(|_| SetError::Invalid)?;
-    if !repo.is_dir() || directory.starts_with(&repo) || repo.starts_with(&directory) {
-        return Err(SetError::Invalid);
+    let repo = options
+        .repo
+        .canonicalize()
+        .map_err(|_| Enrollment(Rejection::WorkspaceInvalid))?;
+    if !repo.is_dir() {
+        return Err(Enrollment(Rejection::WorkspaceInvalid));
     }
+    if directory.starts_with(&repo) || repo.starts_with(&directory) {
+        return Err(Enrollment(Rejection::WorkspaceConflict));
+    }
+    worker_worktree::verify_checkout_parent(&directory)
+        .map_err(|_| Enrollment(Rejection::RuntimeLocationUnsafe))?;
     let (harness, provider) = match options.harness.as_str() {
         "" | "jcode"
             if options.codex.as_os_str().is_empty()
                 && options.codex_env_file.as_os_str().is_empty() =>
         {
             if !options.jcode.is_absolute() {
-                return Err(SetError::Invalid);
+                return Err(Enrollment(Rejection::InvalidHarness));
             }
             // On macOS the launcher path is kept, not its target: Jcode's own installer links
             // ~/.local/bin/jcode to the current build, and the Worker resolves it on every turn.
@@ -169,7 +192,7 @@ pub(crate) fn manage(
                 options.jcode = options
                     .jcode
                     .canonicalize()
-                    .map_err(|_| SetError::Invalid)?;
+                    .map_err(|_| Enrollment(Rejection::InvalidHarness))?;
             }
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -190,7 +213,10 @@ pub(crate) fn manage(
                             SetError::InvalidJcodeEnvFile
                         }
                     }
-                    _ => SetError::Invalid,
+                    #[cfg(not(target_os = "macos"))]
+                    codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
+                    codex::TurnError::TimedOut => SetError::State,
+                    _ => Enrollment(Rejection::InvalidHarness),
                 })?;
             (
                 "jcode",
@@ -202,13 +228,19 @@ pub(crate) fn manage(
                 && options.jcode_env_file.as_os_str().is_empty() =>
         {
             codex::validate_setup(&options.codex, &options.codex_env_file, &directory, &repo)
-                .map_err(|_| SetError::Invalid)?;
+                .map_err(|error| match error {
+                    codex::TurnError::InvalidProvider => Enrollment(Rejection::InvalidCodexEnvFile),
+                    #[cfg(not(target_os = "macos"))]
+                    codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
+                    codex::TurnError::TimedOut => SetError::State,
+                    _ => Enrollment(Rejection::InvalidHarness),
+                })?;
             (
                 "codex",
                 json!({"codex":options.codex,"codexEnvFile":options.codex_env_file}),
             )
         }
-        _ => return Err(SetError::Invalid),
+        _ => return Err(Enrollment(Rejection::InvalidHarness)),
     };
     let token = if exact || !options.credential_file.as_os_str().is_empty() {
         Some(private_credential(
@@ -233,13 +265,16 @@ pub(crate) fn manage(
                     &options.topic_id,
                 )
                 .await
-                .map_err(|_| SetError::State)?;
+                .map_err(|error| match error {
+                    RemoteError::IdentityMismatch => Enrollment(Rejection::GrantMismatch),
+                    _ => remote_error(error),
+                })?;
                 client
                     .check_enrollment_topic()
                     .await
-                    .map_err(|_| SetError::State)?;
+                    .map_err(remote_error)?;
                 if add && request.reuse {
-                    client.checkpoint().await.map_err(|_| SetError::State)?;
+                    client.checkpoint().await.map_err(remote_error)?;
                 }
                 Ok(())
             })?;
@@ -252,10 +287,7 @@ pub(crate) fn manage(
     let marker =
         CString::new(format!("managed-{alias}.enrollment.json")).map_err(|_| SetError::Invalid)?;
     let pending = if registered.is_none() {
-        state
-            .read(&marker)
-            .map_err(|_| SetError::State)?
-            .filter(|value| !value.is_null())
+        pending_enrollment(&state, &marker, alias)?
     } else {
         None
     };
@@ -266,7 +298,7 @@ pub(crate) fn manage(
     if !registry::new_binding(&directory, alias, reserved_connection)
         .map_err(|_| SetError::State)?
     {
-        return Err(SetError::Invalid);
+        return Err(Enrollment(Rejection::IdConflict));
     }
     if let Some(token) = &token
         && &private_credential(&options.credential_file, &repo, &directory)? != token
@@ -279,7 +311,7 @@ pub(crate) fn manage(
         .strip_prefix("refs/heads/")
         .unwrap_or(&options.baseline);
     if !options.baseline.is_empty() && requested.is_empty() {
-        return Err(SetError::Invalid);
+        return Err(Enrollment(Rejection::BaselineInvalid));
     }
     let checkout = directory.join(format!("worktree-{alias}"));
     let access = if options.workspace_read {
@@ -288,41 +320,71 @@ pub(crate) fn manage(
         "read-only"
     };
     if let Some(record) = existing {
-        let baseline = record["baseline"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or(SetError::Invalid)?;
         if !request.reuse
             || record["id"] != alias.as_str()
             || record["apiOrigin"] != base
             || record["senderId"] != owner
-            || record["topicId"] != options.topic_id
-            || record["name"] != name
-            || record["description"] != introduction
-            || record["repo"] != json!(repo)
-            || record["harness"] != harness
-            || (!requested.is_empty() && requested != baseline)
+        {
+            return Err(Enrollment(Rejection::IdConflict));
+        }
+        if record["name"] != name {
+            return Err(Enrollment(Rejection::NameMismatch));
+        }
+        if record["topicId"] != options.topic_id {
+            return Err(Enrollment(Rejection::TopicMismatch));
+        }
+        if record["description"] != introduction {
+            return Err(Enrollment(Rejection::DescriptionMismatch));
+        }
+        if record["repo"] != json!(repo) {
+            return Err(Enrollment(Rejection::ProjectMismatch));
+        }
+        let baseline = record["baseline"]
+            .as_str()
+            .filter(|value| registry::valid_baseline(value))
+            .ok_or(Enrollment(Rejection::BaselineInvalid))?;
+        if !requested.is_empty() && requested != baseline {
+            return Err(Enrollment(Rejection::BaselineMismatch));
+        }
+        if record["harness"] != harness
             || provider
                 .as_object()
                 .is_none_or(|fields| fields.iter().any(|(key, value)| record[key] != *value))
-            || record["workspaceRead"].as_bool().unwrap_or(false) != options.workspace_read
+        {
+            return Err(Enrollment(Rejection::HarnessMismatch));
+        }
+        if record["workspaceRead"].as_bool().unwrap_or(false) != options.workspace_read
             || record["workspaceFull"] == true
             || !matches!(
                 record["workspaceAccess"].as_str(),
                 None | Some("" | "read-only")
             )
-            || (exact
-                && (record["connectionId"] != options.connection_id
-                    || record["deviceId"] != options.device_id
-                    || record["credentialFile"] != json!(options.credential_file)))
         {
-            return Err(SetError::Invalid);
+            return Err(Enrollment(Rejection::AccessMismatch));
         }
-        let present = private_checkout(&checkout)?;
-        if registered.is_some() && !present {
-            return Err(SetError::Invalid);
+        if exact
+            && (record["connectionId"] != options.connection_id
+                || record["deviceId"] != options.device_id
+                || record["credentialFile"] != json!(options.credential_file))
+        {
+            return Err(Enrollment(Rejection::GrantMismatch));
         }
         worker_worktree::verify_baseline(&repo, baseline).map_err(baseline_error)?;
+        let present = private_checkout(&checkout)?;
+        if registered.is_some() {
+            let unavailable = || Enrollment(Rejection::WorktreeUnavailable);
+            if !present {
+                return Err(unavailable());
+            }
+            worker_worktree::verify_enrollment_checkout(
+                &repo,
+                baseline,
+                &checkout,
+                record["branch"].as_str().ok_or_else(unavailable)?,
+                EnrollmentState::Registered,
+            )
+            .map_err(|_| unavailable())?;
+        }
         if let Some(deadline) = request.publish_before {
             if let Some(pending) = pending.as_ref() {
                 complete_enrollment(
@@ -344,23 +406,30 @@ pub(crate) fn manage(
             "enrollmentPending":pending.is_some()}),
         );
     }
-    if configs.len() >= registry::MAX_AGENTS
-        || (exact
-            && configs
-                .iter()
-                .any(|record| record["connectionId"] == options.connection_id))
-        || !fs::symlink_metadata(&checkout).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    if configs.len() >= registry::MAX_AGENTS {
+        return Err(Enrollment(Rejection::LimitReached));
+    }
+    if exact
+        && configs
+            .iter()
+            .any(|record| record["connectionId"] == options.connection_id)
     {
-        return Err(SetError::Invalid);
+        return Err(Enrollment(Rejection::IdConflict));
+    }
+    if private_checkout(&checkout)? {
+        return Err(Enrollment(Rejection::WorkspaceConflict));
     }
     let baseline = if requested.is_empty() {
         worker_worktree::current_baseline(&repo).map_err(baseline_error)?
     } else {
         requested.to_owned()
     };
+    if !registry::valid_baseline(&baseline) {
+        return Err(Enrollment(Rejection::BaselineInvalid));
+    }
     worker_worktree::verify_baseline(&repo, &baseline).map_err(baseline_error)?;
     if let Some(deadline) = request.publish_before {
-        let branch = format!("agent-social/{alias}-{}", Uuid::new_v4().simple());
+        let branch = registry::enrollment_branch(alias, &Uuid::new_v4().simple().to_string());
         let mut record = json!({"id":alias, "name":name, "description":introduction, "repo":repo,
             "baseline":baseline, "branch":branch, "apiOrigin":base, "senderId":owner, "topicId":options.topic_id,
             "connectionId":options.connection_id, "deviceId":options.device_id, "credentialFile":options.credential_file,
@@ -379,6 +448,26 @@ pub(crate) fn manage(
     Ok(json!({"id":alias, "repo":repo, "baseline":baseline, "stateDir":directory}))
 }
 
+fn pending_enrollment(
+    state: &State,
+    marker: &CStr,
+    alias: &str,
+) -> Result<Option<Value>, SetError> {
+    let mut pending = state
+        .read(marker)
+        .map_err(|_| SetError::State)?
+        .filter(|value| !value.is_null());
+    if let Some(record) = pending.as_mut()
+        && let Some(nonce) = record["branch"]
+            .as_str()
+            .and_then(|branch| branch.strip_prefix(&format!("agent-social/{alias}-")))
+        && registry::valid_id(nonce, "")
+    {
+        record["branch"] = json!(registry::enrollment_branch(alias, nonce));
+    }
+    Ok(pending)
+}
+
 fn private_checkout(path: &Path) -> Result<bool, SetError> {
     match fs::symlink_metadata(path) {
         Ok(info) if info.is_dir() => {
@@ -386,10 +475,13 @@ fn private_checkout(path: &Path) -> Result<bool, SetError> {
             let private = ipc::private(&info);
             #[cfg(windows)]
             let private = ipc::windows::hold_private_dir(path).is_ok();
-            private.then_some(true).ok_or(SetError::Invalid)
+            private
+                .then_some(true)
+                .ok_or(Enrollment(Rejection::WorkspaceConflict))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        _ => Err(SetError::Invalid),
+        Err(_) => Err(Enrollment(Rejection::WorkspaceInvalid)),
+        Ok(_) => Err(Enrollment(Rejection::WorkspaceConflict)),
     }
 }
 
@@ -410,14 +502,20 @@ fn complete_enrollment(
     let branch = record["branch"].as_str().ok_or(SetError::Invalid)?;
     let present = private_checkout(checkout)?;
     if present && !pending {
-        return Err(SetError::Invalid);
+        return Err(Enrollment(Rejection::WorkspaceConflict));
     }
     if !pending {
         state.write(marker, record).map_err(|_| SetError::State)?;
     }
     if present {
-        worker_worktree::verify_enrollment_checkout(repo, baseline, checkout, branch)
-            .map_err(|_| SetError::State)?;
+        worker_worktree::verify_enrollment_checkout(
+            repo,
+            baseline,
+            checkout,
+            branch,
+            EnrollmentState::Pending,
+        )
+        .map_err(|_| SetError::State)?;
     } else {
         worker_worktree::prepare(repo, baseline, checkout, branch).map_err(|_| SetError::State)?;
     }
@@ -453,7 +551,7 @@ fn configured(
 fn baseline_error(error: std::io::Error) -> SetError {
     match error.kind() {
         ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::InvalidData => SetError::State,
-        _ => SetError::Invalid,
+        _ => worker_worktree::baseline_rejection(&error).map_or(SetError::Invalid, Enrollment),
     }
 }
 
@@ -587,9 +685,223 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn preflight_distinguishes_project_branch_and_workspace_failures_without_writes() {
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("runtime");
+        let repo = root.join("project");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let provider = root.join("provider.env");
+        fs::write(&provider, "OPENAI_API_KEY=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1\nOPENAI_MODEL=fixture").unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o600)).unwrap();
+        let prepare = |project: &Path, baseline: &str| {
+            let request = json!({"action":"prepare","options":{
+                "id":"calendar","repo":project,"baseline":baseline,
+                "topicId":"topic_0123456789abcdef0123456789abcdef",
+                "harness":"codex","codex":"/usr/bin/true","codexEnvFile":provider}});
+            manage(
+                &directory,
+                "https://social.invalid",
+                "usr_0123456789abcdef0123456789abcdef",
+                request.to_string().as_bytes(),
+            )
+        };
+        assert_eq!(
+            prepare(&repo, ""),
+            Err(Enrollment(Rejection::WorkspaceInvalid))
+        );
+        assert_eq!(
+            prepare(&root, ""),
+            Err(Enrollment(Rejection::WorkspaceConflict))
+        );
+        fs::DirBuilder::new().mode(0o700).create(&repo).unwrap();
+        assert_eq!(
+            prepare(&repo, ""),
+            Err(Enrollment(Rejection::RepoNotPrimary))
+        );
+        assert!(!repo.join(".git").exists());
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .current_dir(&repo)
+                .args(["init", "-q", "--template=", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for baseline in ["", "main", "refs/heads/main"] {
+            assert_eq!(
+                prepare(&repo, baseline),
+                Err(Enrollment(Rejection::BaselineNoCommit))
+            );
+        }
+        for baseline in ["missing", "bad..name", "refs/heads/"] {
+            assert_eq!(
+                prepare(&repo, baseline),
+                Err(Enrollment(Rejection::BaselineInvalid))
+            );
+        }
+        let checkout = directory.join("worktree-calendar");
+        fs::write(&checkout, b"keep").unwrap();
+        assert_eq!(
+            prepare(&repo, ""),
+            Err(Enrollment(Rejection::WorkspaceConflict))
+        );
+        assert_eq!(fs::read(checkout).unwrap(), b"keep");
+        fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(
+            prepare(&repo, ""),
+            Err(Enrollment(Rejection::RuntimeLocationUnsafe))
+        );
+        assert!(!directory.join("managed-agents.json").exists());
+        assert!(!directory.join("managed-calendar.enrollment.json").exists());
+    }
+
+    #[test]
+    fn enrollment_reports_only_definite_remote_rejections() {
+        for (error, expected) in [
+            (RemoteError::Unauthorized, Rejection::AuthorizationDenied),
+            (RemoteError::RouteUnavailable, Rejection::TopicNotOpen),
+            (RemoteError::InboxMismatch, Rejection::SubscriptionConflict),
+        ] {
+            assert_eq!(remote_error(error), Enrollment(expected));
+        }
+        for error in [
+            RemoteError::Transport,
+            RemoteError::InvalidResponse,
+            RemoteError::UnconfirmedWrite,
+            RemoteError::IdentityMismatch,
+        ] {
+            assert_eq!(remote_error(error), SetError::State);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preflight_requires_registrable_explicit_and_current_branches() {
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("runtime");
+        let repo = root.join("project");
+        for folder in [&directory, &repo] {
+            fs::DirBuilder::new().mode(0o700).create(folder).unwrap();
+        }
+        committed_repo(&repo);
+        let provider = root.join("provider.env");
+        fs::write(&provider, "OPENAI_API_KEY=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1\nOPENAI_MODEL=fixture").unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o600)).unwrap();
+        let prepare = |baseline: &str| {
+            let request = json!({"action":"prepare","options":{
+                "id":"calendar","repo":repo,"baseline":baseline,
+                "topicId":"topic_0123456789abcdef0123456789abcdef",
+                "harness":"codex","codex":"/usr/bin/true","codexEnvFile":provider}});
+            manage(
+                &directory,
+                "https://social.invalid",
+                "usr_0123456789abcdef0123456789abcdef",
+                request.to_string().as_bytes(),
+            )
+        };
+        let limit = format!("topic/{}", "x".repeat(249));
+        for branch in [
+            limit.clone(),
+            format!("{limit}x"),
+            "topic/hidden\u{200b}ref".into(),
+        ] {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .current_dir(&repo)
+                    .args(["checkout", "-qb", &branch])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            for requested in [
+                String::new(),
+                branch.clone(),
+                format!("refs/heads/{branch}"),
+            ] {
+                if branch == limit {
+                    assert_eq!(prepare(&requested).unwrap()["baseline"], branch);
+                } else {
+                    assert_eq!(
+                        prepare(&requested),
+                        Err(Enrollment(Rejection::BaselineInvalid))
+                    );
+                }
+            }
+        }
+        assert!(!directory.join("managed-agents.json").exists());
+        assert!(!directory.join("managed-calendar.enrollment.json").exists());
+        assert!(!directory.join("worktree-calendar").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn long_alias_retries_an_oversized_pending_branch_with_the_original_nonce() {
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("runtime");
+        let repo = root.join("project");
+        for folder in [&directory, &repo] {
+            fs::DirBuilder::new().mode(0o700).create(folder).unwrap();
+        }
+        committed_repo(&repo);
+        let state = State::open(&directory).unwrap();
+        let alias = "a".repeat(40);
+        let checkout = directory.join(format!("worktree-{alias}"));
+        let marker = CString::new(format!("managed-{alias}.enrollment.json")).unwrap();
+        let nonce = "a123c56789ab4def8123456789abcdef";
+        let record = json!({"id":alias,"name":alias,"repo":repo,"baseline":"main",
+            "branch":format!("agent-social/{alias}-{nonce}"),"apiOrigin":"https://social.invalid",
+            "senderId":"usr_0123456789abcdef0123456789abcdef","topicId":"topic_0123456789abcdef0123456789abcdef",
+            "connectionId":"agtc_0123456789abcdef0123456789abcdef","credentialFile":root.join("agent.token"),
+            "harness":"codex","codex":"/usr/bin/true","codexEnvFile":root.join("provider.env")});
+        state.write(&marker, &record).unwrap();
+        let pending = pending_enrollment(&state, &marker, &alias)
+            .unwrap()
+            .unwrap();
+        let branch = registry::enrollment_branch(&alias, nonce);
+        assert_eq!(pending["branch"], branch);
+        assert!(branch.ends_with(nonce));
+        assert_eq!(state.read(&marker).unwrap(), Some(record));
+        assert_eq!(
+            complete_enrollment(
+                &state,
+                &checkout,
+                &marker,
+                &[],
+                &pending,
+                true,
+                DateTime::<Utc>::UNIX_EPOCH
+            ),
+            Err(SetError::SessionExpired)
+        );
+        assert!(checkout.join(".git").is_file());
+        let retry = pending_enrollment(&state, &marker, &alias)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry, pending);
+        let authorized = "9999-12-31T23:59:59Z".parse().unwrap();
+        complete_enrollment(&state, &checkout, &marker, &[], &retry, true, authorized).unwrap();
+        assert_eq!(registry::configs(&directory).unwrap(), vec![pending]);
+        assert_eq!(state.read(&marker).unwrap(), Some(Value::Null));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn jcode_preflight_accepts_any_build_through_a_launcher_link() {
         let provider = "OPENAI_TOKEN=fixture-key\nOPENAI_BASE_URL=https://provider.invalid/v1";
-        let result = preflight("jcode", Path::new("/usr/bin/true"), "https://social.invalid", provider);
+        let result = preflight(
+            "jcode",
+            Path::new("/usr/bin/true"),
+            "https://social.invalid",
+            provider,
+        );
         assert_eq!(result.unwrap()["baseline"], "main");
         // Jcode's own installer: ~/.local/bin/jcode -> builds/stable/jcode -> builds/versions/<v>/jcode.
         let jcode = tempfile::tempdir().unwrap();
@@ -600,8 +912,14 @@ mod tests {
         fs::copy("/usr/bin/true", versions.join("jcode")).unwrap();
         fs::set_permissions(versions.join("jcode"), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&versions, root.join("builds/stable")).unwrap();
-        std::os::unix::fs::symlink(root.join("builds/stable/jcode"), root.join("bin/jcode")).unwrap();
-        let result = preflight("jcode", &root.join("bin/jcode"), "https://social.invalid", provider);
+        std::os::unix::fs::symlink(root.join("builds/stable/jcode"), root.join("bin/jcode"))
+            .unwrap();
+        let result = preflight(
+            "jcode",
+            &root.join("bin/jcode"),
+            "https://social.invalid",
+            provider,
+        );
         assert_eq!(result.unwrap()["baseline"], "main");
     }
 
@@ -653,10 +971,37 @@ mod tests {
         let mut prepare = json!({"action":"prepare","reuse":true,"options":{
             "id":"calendar","description":"Answer questions","repo":repo,"topicId":topic,"workspaceRead":true,
             "harness":"codex","codex":"/usr/bin/true","codexEnvFile":provider}});
+        for (field, value, reason) in [
+            ("name", json!("Different name"), Rejection::NameMismatch),
+            ("name", json!("x".repeat(81)), Rejection::InvalidName),
+            ("description", json!("123"), Rejection::InvalidDescription),
+            ("harness", json!("other"), Rejection::HarnessUnsupported),
+            ("codex", json!("relative"), Rejection::InvalidHarness),
+            (
+                "topicId",
+                json!("topic_1123456789abcdef0123456789abcdef"),
+                Rejection::TopicMismatch,
+            ),
+            (
+                "repo",
+                json!(root.join("project/.git")),
+                Rejection::ProjectMismatch,
+            ),
+            ("baseline", json!("other"), Rejection::BaselineMismatch),
+            ("workspaceRead", json!(false), Rejection::AccessMismatch),
+        ] {
+            let mut changed = prepare.clone();
+            changed["options"][field] = value;
+            assert_eq!(
+                manage(&directory, origin, owner, changed.to_string().as_bytes()),
+                Err(Enrollment(reason))
+            );
+        }
+        assert_eq!(state.read(marker).unwrap().as_ref(), Some(&record));
         prepare["options"]["description"] = json!("Different job");
         assert_eq!(
             manage(&directory, origin, owner, prepare.to_string().as_bytes()),
-            Err(SetError::Invalid)
+            Err(Enrollment(Rejection::DescriptionMismatch))
         );
         prepare["options"]["description"] = json!("Answer questions");
         let plan = manage(&directory, origin, owner, prepare.to_string().as_bytes()).unwrap();
@@ -703,6 +1048,20 @@ mod tests {
         assert_eq!(fs::read(checkout.join(".git")).unwrap(), git_marker);
         assert_eq!(registry::configs(&directory).unwrap(), vec![record]);
         assert_eq!(state.read(marker).unwrap(), Some(Value::Null));
+        prepare["options"]["name"] = json!("New name");
+        assert_eq!(
+            manage(&directory, origin, owner, prepare.to_string().as_bytes()),
+            Err(Enrollment(Rejection::NameMismatch))
+        );
+        assert_eq!(
+            manage(
+                &directory,
+                origin,
+                "usr_11111111111111111111111111111111",
+                prepare.to_string().as_bytes()
+            ),
+            Err(Enrollment(Rejection::IdConflict))
+        );
     }
 
     #[test]

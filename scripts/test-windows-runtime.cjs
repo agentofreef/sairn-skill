@@ -58,10 +58,10 @@ async function waitFor(label, condition, failures, timeout = 30000) {
 
 async function main() {
   assert.equal(process.platform, 'win32');
-  const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch] = process.argv.slice(2);
+  const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch, mode = 'project'] = process.argv.slice(2);
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
-  assert.ok(binArg && jcodeArg && version && machine && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
-    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64]');
+  assert.ok(binArg && jcodeArg && version && machine && ['project', 'standalone'].includes(mode) && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
+    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64] [project|standalone]');
   const bin = resolve(binArg);
   const cliPath = join(bin, 'sairn.exe');
   const daemonPath = join(bin, 'agent-social-runtime.exe');
@@ -322,16 +322,27 @@ async function main() {
     await projectGit('add', 'known.txt');
     await projectGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '-m', 'Fixture baseline');
     await writeFile(join(repo, 'untouched.txt'), 'uncommitted host canary');
-    const args = ['agent', 'create', '--id', alias, '--topic-id', topic, '--repo', repo, '--baseline', 'main', '--description', description,
+    const args = ['agent', 'create', '--id', alias, '--topic-id', topic, '--description', description,
       '--jcode', jcode, '--jcode-env-file', provider];
-    await assert.rejects(cli([...args, '--workspace-read']), error => JSON.parse(error.stderr).error.code === 'agent_management_rejected');
+    const projectArgs = [...args, '--repo', repo, '--baseline', 'main'];
+    await assert.rejects(cli([...projectArgs, '--workspace-read']), error => JSON.parse(error.stderr).error.code === 'workspace_read_unsupported');
+    assert.equal((await cli(['agent', 'workspace'])).workspace_mode, 'standalone');
     assert.ok(!status.issued);
-    const enrolled = await cli(args);
+    const enrolled = await cli(mode === 'project' ? projectArgs : args);
     assert.ok(enrolled.registered && enrolled.subscribed && enrolled.agent_dm);
     assert.equal(enrolled.connection_id, agent);
+    assert.equal(enrolled.workspace_mode, mode);
     assert.equal(enrolled.workspace_access, 'read-only');
+    await assert.rejects(cli(mode === 'project' ? args : projectArgs), error => {
+      const failure = JSON.parse(error.stderr).error;
+      return failure.code === 'agent_project_mismatch' && failure.diagnostic.workspace_mode === (mode === 'project' ? 'standalone' : 'project');
+    });
     assert.equal(await realpath(dirname(enrolled.workspace)), await realpath(state));
-    assert.equal(await readFile(join(enrolled.workspace, 'known.txt'), 'utf8'), 'committed baseline');
+    if (mode === 'project') {
+      assert.equal(await readFile(join(enrolled.workspace, 'known.txt'), 'utf8'), 'committed baseline');
+    } else {
+      await assert.rejects(access(join(enrolled.workspace, 'known.txt')), { code: 'ENOENT' });
+    }
     await assert.rejects(access(join(enrolled.workspace, 'untouched.txt')), { code: 'ENOENT' });
     await waitFor('Worker heartbeat', () => status.online, failures);
     const initialWorkers = await workers(daemon);
