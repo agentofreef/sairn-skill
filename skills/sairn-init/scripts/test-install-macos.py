@@ -663,6 +663,24 @@ class InstallerTest(unittest.TestCase):
                 else:
                     installer.confirm_update_path(self.home, '/bin/zsh', paths)
 
+    def test_a_legacy_agent_social_alias_of_the_installed_cli_is_the_same_installation(self):
+        paths = installer.update_paths(self.home, self.state / 'runtime-releases' / VERSION / installer.RUNTIME)
+        paths['sairn'].parent.mkdir(parents=True)
+        paths['sairn'].write_bytes(b'installed cli')
+        alias = paths['sairn'].with_name('agent-social')
+        alias.symlink_to('sairn')
+        legacy = self.root / 'agent-social'
+        legacy.write_bytes(b'another cli')
+        sairn = str(paths['sairn'])
+        for found, message in ((alias, None), (legacy, 'sairn resolves to a different installation')):
+            with self.subTest(found=found), patch.object(installer, 'login_shell', return_value=([], (sairn, ''))), \
+                    patch.object(installer.shutil, 'which', side_effect=lambda name: str(found) if name == 'agent-social' else sairn):
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        installer.confirm_update_path(self.home, '/bin/zsh', paths)
+                else:
+                    installer.confirm_update_path(self.home, '/bin/zsh', paths)
+
     def test_update_tools_never_run_jcode(self):
         program = self.state / 'runtime-releases' / VERSION / installer.RUNTIME
         baseline = (program, {'version': VERSION, 'pid': None})

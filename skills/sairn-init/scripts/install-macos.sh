@@ -507,6 +507,11 @@ def login_shell(home, shell):
     return fields['SAIRN_INIT_PATH'].split(os.pathsep), (fields['SAIRN_INIT_CLI'], fields['SAIRN_INIT_JCODE'])
 
 
+def same_cli(found, cli):
+    """A sairn found on PATH, or the legacy agent-social name, is this CLI also through a link to it."""
+    return Path(found) == cli or Path(found).resolve() == cli.resolve()
+
+
 def ensure_cli(home, shell, runtime, args, env, version):
     bindir = home / '.local/bin'
     destination = bindir / 'sairn'
@@ -514,7 +519,7 @@ def ensure_cli(home, shell, runtime, args, env, version):
     login_path, (command, _) = login_shell(home, shell)
     for candidate in (command, shutil.which('sairn'), shutil.which('agent-social')):
         if candidate:
-            require(Path(candidate) == destination, 'sairn resolves outside ~/.local/bin; review the existing install separately')
+            require(same_cli(candidate, destination), 'sairn resolves outside ~/.local/bin; review the existing install separately')
     absent = home_path(home, destination, stat.S_ISREG, optional=True) is None
     if not absent:
         identical(destination, runtime / 'sairn')
@@ -770,7 +775,7 @@ def verify_update_job(helper, state, identity, env):
 def confirm_update_path(home, shell, paths):
     _, (command, _) = login_shell(home, shell)
     for candidate in (command, shutil.which('sairn'), shutil.which('agent-social')):
-        require(not candidate or Path(candidate) == paths['sairn'], 'sairn resolves to a different installation')
+        require(not candidate or same_cli(candidate, paths['sairn']), 'sairn resolves to a different installation')
     require(command == str(paths['sairn']), 'CLI did not resolve to ~/.local/bin in the login shell')
 
 
