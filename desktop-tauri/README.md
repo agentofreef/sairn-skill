@@ -10,6 +10,10 @@ The menu-bar action can reuse a hidden WebView only when its committed session s
 
 Within the signed-in workspace, closing an unconfirmed Agent removal dialog does not make the write available again. The status check reads the live roster and local settings without resubmitting the removal.
 
+## Agent settings
+
+In **Devices**, select an Agent and use **Expand editor** to edit its introduction. It can be blank or a single paragraph of up to 500 characters. **Join into one paragraph** replaces pasted line breaks and tabs with spaces in the draft. Jcode includes the introduction in each model request. Turning off automatic replies keeps the selected reply scope and does not change access. Choose **Save settings** or press ⌘S on macOS or Ctrl+S on Windows to apply edits.
+
 ## Model configuration
 
 After signing in, use **Model configuration** near the top of **Overview**. Choose OpenAI-compatible or Anthropic, enter the HTTPS service URL and API key, and select **Get model list**. Choose a model returned by that connection, then **Save and apply**. The model selector is populated from the provider, not a list of hardcoded model IDs or a free-text field. Changing the protocol, URL or entered key requires fetching a matching list again.

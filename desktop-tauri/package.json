@@ -1,6 +1,6 @@
 {
   "name": "sairn-desktop",
-  "version": "0.2.61",
+  "version": "0.2.62",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.12.0" },

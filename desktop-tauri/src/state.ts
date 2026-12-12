@@ -15,7 +15,7 @@ export type Draft = {
 type Directory = 'topics' | 'dms' | 'contacts' | 'devices';
 type InboxSource = Pick<InboxItem, 'topic' | 'id'> & { state: 'loading' | 'ready' | 'missing' | 'retry'; message?: Message };
 export type View = {
-  phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean;
+  phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean; online: boolean;
   account?: Account; topics: Room[]; dms: Room[]; contacts: Contact[]; devices: Agent[];
   loaded: Partial<Record<Directory, true>>; unread: number | null; preparations: Preparation[]; settings?: SettingsRoster;
   localModel: { report?: LocalModelReport; pending?: LocalModelRequest['op'] | 'list_local_models'; notice?: string };
@@ -29,7 +29,7 @@ export type View = {
 
 export const emptyDraft: Draft = { text: '', phase: 'ready' };
 const noAccount = (version = '', phase: View['phase'] = 'boot'): View => ({
-  phase, version, page: 'home', syncing: false, topics: [], dms: [], contacts: [], devices: [], loaded: {}, unread: null,
+  phase, version, page: 'home', syncing: false, online: false, topics: [], dms: [], contacts: [], devices: [], loaded: {}, unread: null,
   inbox: { cursors: [] }, inboxSource: undefined, localModel: {},
   preparations: [], selected: {}, histories: {}, drafts: {}, topicViews: {}, topicDrafts: {}, denied: new Set(), removed: new Set(), hidden: new Set(), unconfirmedRemovals: new Set(), loginBusy: false,
 });
@@ -208,17 +208,19 @@ export class Desktop {
     const task = (async () => {
       if (!this.view.account) await this.load(scope);
       if (this.scope !== scope) return;
+      let online = false;
       try {
         const result = record(await this.call(scope, { op: 'sync' }));
-        if (this.scope === scope && this.roomsRequireOnline && typeof result.synced_at === 'string' && Number.isFinite(Date.parse(result.synced_at))) {
-          this.saveDenials(scope.revision, this.view.denied, true);
-        }
+        online = typeof result.synced_at === 'string' && Number.isFinite(Date.parse(result.synced_at));
       } catch (error) {
         if (this.scope === scope && (explicit || !this.view.account)) {
           const notice = this.errorNotice(error);
           this.set({ notice: notice === 'localUnavailable' && this.view.account ? 'refreshFailed' : notice });
         }
       }
+      if (this.scope !== scope) return;
+      if (online && this.roomsRequireOnline) this.saveDenials(scope.revision, this.view.denied, true);
+      if (online !== this.view.online) this.set({ online });
       await this.load(scope, explicit);
     })().finally(() => {
       if (this.scope === scope && this.view.syncing) this.set({ syncing: false });

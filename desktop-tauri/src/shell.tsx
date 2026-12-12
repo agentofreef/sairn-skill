@@ -4,15 +4,17 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Icon } from '@astryxdesign/core/Icon';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import { Layout, LayoutContent } from '@astryxdesign/core/Layout';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import { TopNav } from '@astryxdesign/core/TopNav';
 import {
   ArrowPathIcon, ArrowRightEndOnRectangleIcon, ArrowTopRightOnSquareIcon, ChatBubbleLeftRightIcon,
-  BellIcon, CheckIcon, ClipboardDocumentIcon, CloudArrowDownIcon, ComputerDesktopIcon, InboxIcon, LanguageIcon, RectangleStackIcon,
+  BellIcon, CheckIcon, ClipboardDocumentIcon, ComputerDesktopIcon, InboxIcon, LanguageIcon, RectangleStackIcon,
   UserGroupIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { CloudIcon } from '@heroicons/react/24/solid';
 import { Conversations } from './conversation';
 import { Contacts, Devices, type LeaveDevice } from './directory';
 import { Inbox } from './inbox';
@@ -171,7 +173,7 @@ export function Shell({ desktop }: { desktop: Desktop }) {
   const inboxPending = view.inbox.data?.pendingCount ?? 0;
   const inboxCount = new Intl.NumberFormat(locale).format(inboxPending);
   const inboxLabel = inboxPending ? `${t('inbox')} · ${t(inboxPending === 1 ? 'inboxPendingOne' : 'inboxPending').replace('{count}', inboxCount)}` : t('inbox');
-  const refreshLabel = t(view.syncing ? 'refreshing' : 'sync');
+  const refreshLabel = `${t(view.syncing ? 'refreshing' : 'sync')} · ${t(view.online ? 'online' : 'offline')}`;
   return <AppShell contentPadding={0} variant="surface"
     banner={workspace && view.notice && <HStack className="workspace-notice" paddingInline={4}><Notice>{t(view.notice)}</Notice></HStack>}
     topNav={workspace && <TopNav label={t('nav')} className="desktop-toolbar"
@@ -182,17 +184,21 @@ export function Shell({ desktop }: { desktop: Desktop }) {
           <BellIcon aria-hidden="true" title={t('hasUnreadConversations')} />
         </HStack>}
       </li>
-      <li data-selected={view.page === 'inbox'}>
-        <Button label={inboxLabel} variant="ghost" icon={<Icon icon={InboxIcon} />} aria-current={view.page === 'inbox' ? 'page' : undefined}
-          onClick={event => choose('inbox', event.currentTarget)} endContent={<HStack as="span" className="inbox-nav-count" justify="center" aria-hidden="true">
-            {inboxPending > 0 && <Badge label={inboxPending > 99 ? '99+' : inboxCount} />}
-          </HStack>}>{t('inbox')}</Button>
-      </li>
       {pages.map(([page, symbol]) => <li key={page} data-selected={page === view.page}>
         <Action label={t(page)} icon={symbol} current={view.page === page} onClick={event => choose(page, event.currentTarget)} />
       </li>)}
     </HStack>}
-    endContent={<Action labeled label={refreshLabel} icon={CloudArrowDownIcon} busy={view.syncing} onClick={() => void desktop.refresh(true)} />} />}
+    endContent={<HStack as="ul" className="top-links" gap={1} align="center">
+      <li data-selected={view.page === 'inbox'}>
+        <Button label={inboxLabel} variant="ghost" icon={<Icon icon={InboxIcon} />} aria-current={view.page === 'inbox' ? 'page' : undefined}
+          onClick={event => choose('inbox', event.currentTarget)}
+          endContent={inboxPending > 0 ? <Badge label={inboxPending > 99 ? '99+' : inboxCount} /> : undefined}>{t('inbox')}</Button>
+      </li>
+      <li>
+        <IconButton variant="ghost" label={refreshLabel} icon={<Icon icon={CloudIcon} color={view.online ? 'success' : 'secondary'} />}
+          aria-busy={view.syncing} isDisabled={view.syncing} onClick={() => void desktop.refresh(true)} />
+      </li>
+    </HStack>} />}
   >
     {view.phase === 'signout' || view.phase === 'boot' ? <SessionRecovery {...panel} /> : !workspace ? <Login {...panel} /> : view.page === 'home' ? <OverviewWorkspace {...panel} /> :
       view.page === 'inbox' ? <Inbox desktop={desktop} inbox={view.inbox} t={t} locale={locale} /> :

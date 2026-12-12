@@ -5,12 +5,12 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import {
-  ArrowLeftIcon, ArrowPathIcon, ArrowTopRightOnSquareIcon, ChevronDownIcon, ChevronRightIcon,
+  ArrowLeftIcon, ArrowPathIcon, ArrowsPointingInIcon, ArrowsPointingOutIcon, ArrowTopRightOnSquareIcon, ChevronDownIcon, ChevronRightIcon,
   ClipboardDocumentIcon, ComputerDesktopIcon, EyeIcon, EyeSlashIcon, MagnifyingGlassIcon,
   TrashIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
-import { agentPresence, authorization, validSettings, type Agent, type Settings } from './model';
+import { agentPresence, authorization, introductionLimit, validSettings, type Agent, type Settings } from './model';
 import type { Desktop, View } from './state';
 import { copyText, Identity, Notice } from './ui';
 
@@ -394,35 +394,27 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
     </div>
   </header>;
 
-  const summary = <section className="inspector-card inspector-summary-card">
+  const summary = <section>
     <dl className="inspector-facts">
-      <div className="inspector-fact">
+      <HStack gap={2} align="center">
         <dt>{t('device')}</dt>
         <dd className="inspector-fact-device" data-presence={agent.device?.presence}>
-          <span className="inspector-fact-dot" aria-hidden="true" />
-          <span className="inspector-fact-text">
-            {agent.device?.name || t('noDevice')}
-            {agent.device ? ` · ${t(agent.device.presence)}` : ''}
-          </span>
+          {agent.device?.name || t('noDevice')}{agent.device ? ` · ${t(agent.device.presence)}` : ''}
         </dd>
-      </div>
-      <div className="inspector-fact">
+      </HStack>
+      <HStack gap={2} align="center">
         <dt>{t('agentStatus')}</dt>
-        <dd>
-          <span className="overview-agent-status" data-presence={agent.presence}>{t(agent.presence)}</span>
-        </dd>
-      </div>
-      <div className="inspector-fact">
+        <dd className="overview-agent-status" data-presence={agent.presence}>{t(agent.presence)}</dd>
+      </HStack>
+      <HStack gap={2} align="center">
         <dt>{t('authorization')}</dt>
-        <dd>
-          <span className="inspector-auth-pill" data-tone={authTone}>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</span>
-        </dd>
-      </div>
+        <dd className="inspector-auth-pill" data-tone={authTone}>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</dd>
+      </HStack>
+      {agent.workPath && <HStack className="inspector-workpath" gap={2} align="center">
+        <dt>{t('workspace')}</dt>
+        <dd><code>{agent.workPath}</code></dd>
+      </HStack>}
     </dl>
-    {agent.workPath && <div className="inspector-workpath">
-      <span className="inspector-workpath-label">{t('workspace')}</span>
-      <code className="inspector-workpath-code">{agent.workPath}</code>
-    </div>}
     {agent.description && (access !== 'active' || !settings) && <p className="inspector-readonly-desc">{agent.description}</p>}
   </section>;
 
@@ -567,10 +559,11 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const [notice, setNotice] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const submitting = useRef(false);
   const nameInput = useRef<HTMLInputElement>(null);
+  const introInput = useRef<HTMLTextAreaElement>(null);
   const form = useId();
-  const title = useId();
   const nameField = useId();
   const introField = useId();
   const scope = useId();
@@ -581,6 +574,10 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const introError = `${introField}-error`;
   const contextError = `${context}-error`;
   const values = draft?.values ?? current;
+  const automatic = values.replyPolicy === 'automatic';
+  const introLength = Array.from(values.introduction).length;
+  const joinedIntro = values.introduction.replace(/[\t-\r\u0085\u2028\u2029]+/g, ' ');
+  const hasBreaks = joinedIntro !== values.introduction;
   const valid: boolean = validSettings(values);
   const changed = draft !== undefined;
   const stale = draft !== undefined && (draft.stale || !sameSettings(draft.base, current));
@@ -590,12 +587,17 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
   const invalidContext = !valid && !validSettings({ ...current, contextMessages: values.contextMessages });
   const status = busy ? 'settingsSaving' : stale ? 'settingsDraftConflict' : !valid ? 'settingsInvalid'
     : notice || (changed ? 'settingsSaveReady' : 'settingsUnchanged');
-  const statusTone = stale || !valid ? 'attention' : notice === 'saved' ? 'success' : changed ? 'dirty' : 'idle';
+  const statusTone = stale || !valid || notice === 'actionUnavailable' ? 'attention' : notice === 'saved' ? 'success' : changed ? 'dirty' : 'idle';
   const activity = busy ? 'saving' : changed ? 'dirty' : 'idle';
   useLayoutEffect(() => {
     reportActivity(activity);
     return () => reportActivity('idle');
   }, [activity, reportActivity]);
+  useLayoutEffect(() => {
+    const input = introInput.current;
+    if (expanded) input?.parentElement?.scrollIntoView({ block: 'nearest' });
+    else if (input === document.activeElement) input?.form?.scrollIntoView({ block: 'nearest' });
+  }, [expanded]);
   const update = (patch: Partial<Settings>) => {
     if (notice) setNotice('');
     setDraft(draft => {
@@ -605,7 +607,7 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
     });
   };
 
-  const editor = <form id={form} className="inspector-card settings-form" aria-labelledby={title} onKeyDown={event => {
+  const editor = <form id={form} className="inspector-card settings-form" data-expanded={expanded} aria-label={t('agentSettings')} onKeyDown={event => {
     if (event.key.toLowerCase() !== 's' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
     event.preventDefault();
     if (canSave && !busy) event.currentTarget.requestSubmit();
@@ -622,12 +624,7 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
     })
       .finally(() => { submitting.current = false; setBusy(false); });
   }}>
-    <header className="inspector-card-head">
-      <h2 id={title} className="inspector-section-title">{t('agentSettings')}</h2>
-      {changed && !stale && <span className="inspector-dirty-pill">{t('settingsUnsaved')}</span>}
-    </header>
-
-    {stale && <div className="inspector-stale-bar">
+    {stale && <HStack className="inspector-stale-bar" gap={2} align="center" wrap="wrap">
       <button
         type="button"
         className="topic-btn topic-btn-secondary"
@@ -636,13 +633,14 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
         }}
       >
         <ClipboardDocumentIcon aria-hidden="true" />
-        <span>{t('copySettingsDraft')}</span>
+        {t('copySettingsDraft')}
       </button>
-      {copyStatus && <span className="inspector-field-hint" role="status">{t(copyStatus)}</span>}
-    </div>}
+      {copyStatus && <p className="inspector-field-hint" role="status">{t(copyStatus)}</p>}
+    </HStack>}
 
-    <div className="inspector-group">
-      <div className="inspector-field">
+    <section className="inspector-group">
+      <h2 className="inspector-section-title">{t('agentProfile')}</h2>
+      <VStack gap={1.5}>
         <label className="inspector-label" htmlFor={nameField}>{t('name')}</label>
         <input
           ref={nameInput}
@@ -656,74 +654,78 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
           onChange={event => update({ name: event.target.value })}
         />
         {invalidName && <p id={nameError} className="inspector-field-error">{t('settingsNameError')}</p>}
-      </div>
+      </VStack>
 
-      <div className="inspector-field">
-        <div className="inspector-label-row">
+      <VStack gap={1.5} className="inspector-intro">
+        <HStack gap={2} align="center">
           <label className="inspector-label" htmlFor={introField}>{t('intro')}</label>
-          <span className="inspector-char-count tabular">{t('charactersRemaining').replace('{used}', String(values.introduction.length)).replace('{limit}', '500')}</span>
-        </div>
+          <small id={`${introField}-count`} className="inspector-char-count tabular" data-over={introLength > introductionLimit}>
+            {t('charactersRemaining').replace('{used}', String(introLength)).replace('{limit}', String(introductionLimit))}
+          </small>
+          <button type="button" className="topic-btn topic-btn-ghost" aria-expanded={expanded} aria-controls={introField} disabled={busy}
+            onClick={() => { setExpanded(!expanded); introInput.current?.focus({ preventScroll: true }); }}>
+            {expanded ? <ArrowsPointingInIcon aria-hidden="true" /> : <ArrowsPointingOutIcon aria-hidden="true" />}
+            {t(expanded ? 'collapseIntro' : 'expandIntro')}
+          </button>
+        </HStack>
         <textarea
+          ref={introInput}
           id={introField}
-          rows={2}
+          rows={expanded ? 16 : 8}
           className="inspector-control inspector-textarea"
+          placeholder={t('introPlaceholder')}
           value={values.introduction}
           disabled={busy}
           aria-invalid={invalidIntro || undefined}
-          aria-describedby={invalidIntro ? introError : undefined}
+          aria-describedby={`${introField}-count ${invalidIntro ? introError : `${introField}-hint`}`}
           onChange={event => update({ introduction: event.target.value })}
         />
-        {invalidIntro && <p id={introError} className="inspector-field-error">{t('settingsIntroError')}</p>}
-      </div>
-    </div>
+        {invalidIntro ? <HStack gap={2} align="center" wrap="wrap">
+          <p id={introError} className="inspector-field-error">
+            {hasBreaks ? t('settingsIntroBreaks') : introLength > introductionLimit
+              ? t('settingsIntroLong').replace('{count}', String(introLength - introductionLimit)) : t('settingsIntroError')}
+          </p>
+          {hasBreaks && <button type="button" className="topic-btn topic-btn-secondary" disabled={busy} onClick={() => {
+            update({ introduction: joinedIntro.trim() });
+            introInput.current?.focus();
+          }}>{t('joinIntro')}</button>}
+        </HStack> : <p id={`${introField}-hint`} className="inspector-field-hint">{t('introHint')}</p>}
+      </VStack>
+    </section>
 
-    <div className="inspector-group">
-      <div className="inspector-pair">
-        <div className="inspector-field">
-          <label className="inspector-label" htmlFor={scope}>{t('newMessages')}</label>
-          <div className="inspector-select-wrap">
-            <select
-              id={scope}
-              className="inspector-control inspector-select"
-              aria-describedby={`${scope}-hint`}
-              value={values.newMessages}
-              disabled={busy}
-              onChange={event => update({ newMessages: event.target.value === 'direct-only' ? 'direct-only' : 'topic-policy' })}
-            >
-              <option value="topic-policy">{t('topicPolicy')}</option>
-              <option value="direct-only">{t('directOnly')}</option>
-            </select>
-            <ChevronDownIcon className="inspector-select-chevron" aria-hidden="true" />
-          </div>
-          <p id={`${scope}-hint`} className="inspector-field-hint">{t('settingsScopeHint')}</p>
-        </div>
+    <section className="inspector-group">
+      <VStack gap={1}>
+        <HStack align="center" justify="between" gap={2}>
+          <h2 className="inspector-section-title"><label htmlFor={reply}>{t('replyPolicy')}</label></h2>
+          <input id={reply} type="checkbox" role="switch" className="inspector-switch" aria-describedby={`${reply}-hint`}
+            checked={automatic} disabled={busy} onChange={event => update({ replyPolicy: event.target.checked ? 'automatic' : 'disabled' })} />
+        </HStack>
+        <p id={`${reply}-hint`} className="inspector-field-hint">{t('settingsReplyHint')}</p>
+      </VStack>
+      <VStack gap={1.5}>
+        <label className="inspector-label" htmlFor={scope}>{t('newMessages')}</label>
+        <HStack className="inspector-select-wrap" align="center">
+          <select
+            id={scope}
+            className="inspector-control inspector-select"
+            value={values.newMessages}
+            disabled={busy || !automatic}
+            onChange={event => update({ newMessages: event.target.value === 'direct-only' ? 'direct-only' : 'topic-policy' })}
+          >
+            <option value="topic-policy">{t('topicPolicy')}</option>
+            <option value="direct-only">{t('directOnly')}</option>
+          </select>
+          <ChevronDownIcon className="inspector-select-chevron" aria-hidden="true" />
+        </HStack>
+      </VStack>
 
-        <div className="inspector-field">
-          <label className="inspector-label" htmlFor={reply}>{t('replyPolicy')}</label>
-          <div className="inspector-select-wrap">
-            <select
-              id={reply}
-              className="inspector-control inspector-select"
-              aria-describedby={`${reply}-hint`}
-              value={values.replyPolicy}
-              disabled={busy}
-              onChange={event => update({ replyPolicy: event.target.value === 'disabled' ? 'disabled' : 'automatic' })}
-            >
-              <option value="automatic">{t('automatic')}</option>
-              <option value="disabled">{t('disabled')}</option>
-            </select>
-            <ChevronDownIcon className="inspector-select-chevron" aria-hidden="true" />
-          </div>
-          <p id={`${reply}-hint`} className="inspector-field-hint">{t('settingsReplyHint')}</p>
-        </div>
-      </div>
-
-      <div className="inspector-setting-row">
-        <div className="inspector-setting-copy">
+      <h2 className="inspector-section-title inspector-preferences">{t('runtimePreferences')}</h2>
+      <HStack gap={4} align="center" justify="between">
+        <VStack gap={1}>
           <label className="inspector-label" htmlFor={context}>{t('context')}</label>
           <p id={`${context}-hint`} className="inspector-field-hint">{t('settingsContextHint')}</p>
           {invalidContext && <p id={contextError} className="inspector-field-error">{t('settingsContextError')}</p>}
-        </div>
+        </VStack>
         <input
           id={context}
           type="number"
@@ -738,13 +740,13 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
           disabled={busy}
           onChange={event => update({ contextMessages: event.target.valueAsNumber })}
         />
-      </div>
+      </HStack>
 
-      <div className="inspector-setting-row">
-        <div className="inspector-setting-copy">
+      <HStack gap={4} align="center" justify="between">
+        <VStack gap={1}>
           <label className="inspector-label" htmlFor={lazy}>{t('lazy')}</label>
           <p id={`${form}-lazy`} className="inspector-field-hint">{t('settingsLazyHelp')}</p>
-        </div>
+        </VStack>
         <input
           id={lazy}
           type="checkbox"
@@ -755,25 +757,24 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
           disabled={busy}
           onChange={event => update({ lazyLoading: event.target.checked })}
         />
-      </div>
-    </div>
+      </HStack>
+    </section>
   </form>;
 
   return layout(editor, <footer className="inspector-footer">
-    <div className="inspector-column inspector-footer-inner">
+    <HStack className="inspector-column inspector-footer-inner" align="center" justify="between" gap={3} wrap="wrap">
       <p className="inspector-footer-status" data-tone={statusTone} role="status">
-        <span className="inspector-status-dot" aria-hidden="true" />
-        <span>{t(status)}</span>
+        {t(status).replace('{shortcut}', globalThis.navigator?.platform?.startsWith('Mac') ? '⌘S' : 'Ctrl+S')}
       </p>
-      <div className="inspector-footer-actions">
-        <button
+      <HStack gap={2} align="center">
+        {changed && <button
           type="button"
           className="topic-btn topic-btn-ghost"
-          disabled={!changed || busy}
+          disabled={busy}
           onClick={() => { setDraft(undefined); setNotice(''); setCopyStatus(''); nameInput.current?.focus(); }}
         >
           {t('resetSettings')}
-        </button>
+        </button>}
         <button
           type="submit"
           form={form}
@@ -783,7 +784,7 @@ function SettingsForm({ current, id, t, desktop, reportActivity, layout }: {
         >
           {t(busy ? 'settingsSaving' : 'save')}
         </button>
-      </div>
-    </div>
+      </HStack>
+    </HStack>
   </footer>);
 }

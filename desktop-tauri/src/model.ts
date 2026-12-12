@@ -189,11 +189,13 @@ export function agentPresence(agent: Agent | undefined, fallback: Presence = 'un
   return access === 'active' ? agent.presence : access === 'unknown' ? 'unknown' : 'offline';
 }
 
+export const introductionLimit = 500;
+
 export function validSettings(value: unknown): value is Settings {
   const row = record(value);
   return typeof row.name === 'string' && row.name.trim().length > 0 && new TextEncoder().encode(row.name).length <= 80 &&
-    !/\p{Cc}/u.test(row.name) && typeof row.introduction === 'string' && Array.from(row.introduction).length <= 500 &&
-    !/\p{Cc}/u.test(row.introduction) && (row.introduction === '' || /\p{Alphabetic}/u.test(row.introduction)) &&
+    !/\p{Cc}/u.test(row.name) && typeof row.introduction === 'string' && Array.from(row.introduction).length <= introductionLimit &&
+    !/[\p{Cc}\u2028\u2029]/u.test(row.introduction) && (row.introduction === '' || /\p{Alphabetic}/u.test(row.introduction)) &&
     (row.newMessages === 'topic-policy' || row.newMessages === 'direct-only') && (row.replyPolicy === 'automatic' || row.replyPolicy === 'disabled') &&
     typeof row.lazyLoading === 'boolean' && typeof row.contextMessages === 'number' &&
     Number.isInteger(row.contextMessages) && row.contextMessages >= 0 && row.contextMessages <= 50;

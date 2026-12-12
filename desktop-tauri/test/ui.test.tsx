@@ -6,7 +6,7 @@ import { Conversations, lastVisibleSequence } from '../src/conversation';
 import { Contacts, Devices } from '../src/directory';
 import { LocalModel } from '../src/local-model';
 import { translator } from '../src/locale';
-import { message, room as decodeRoom, type Agent, type LocalModelReport, type Message, type Room } from '../src/model';
+import { message, room as decodeRoom, type Agent, type LocalModelReport, type Message, type Room, type Settings } from '../src/model';
 import { Desktop } from '../src/state';
 import { OverviewWorkspace } from '../src/overview';
 import { lastVisibleInViewport, TopicsWorkspace } from '../src/topic';
@@ -398,14 +398,14 @@ test('OverviewWorkspace shows honest dashes before directories finish loading', 
   assert.match(rendered, /aria-busy="true"/);
 });
 
-test('Devices inspector renders multiline introduction textarea, switch control, compact context input, and Graphite footer', () => {
+function renderDeviceInspector(overrides: Partial<Settings> = {}) {
   const agent: Agent = {
     id: 'agtc_cfg', name: 'Incident Research Agent', description: '',
     device: { name: 'MacBook-Pro.local', presence: 'online' },
     presence: 'online', expires: Date.now() + 86_400_000, revoked: false, hidden: false,
     workPath: '/Users/example/workspace',
   };
-  const rendered = renderToStaticMarkup(createElement(Devices, {
+  return renderToStaticMarkup(createElement(Devices, {
     desktop, t, locale,
     view: {
       ...desktop.get(),
@@ -422,17 +422,64 @@ test('Devices inspector renders multiline introduction textarea, switch control,
             replyPolicy: 'automatic',
             lazyLoading: true,
             contextMessages: 8,
+            ...overrides,
           },
         },
       },
     },
   }));
+}
+
+test('Devices inspector renders multiline introduction textarea, switch control, compact context input, and Graphite footer', () => {
+  const rendered = renderDeviceInspector();
   assert.match(rendered, /<h1 class="inspector-title"[^>]*>Incident Research Agent<\/h1>/);
   assert.match(rendered, /<textarea[^>]*class="inspector-control inspector-textarea"[^>]*>You are an incident response research Agent/);
   assert.match(rendered, /<input[^>]*type="checkbox"[^>]*role="switch"[^>]*checked=""/);
   assert.match(rendered, /<input[^>]*type="number"[^>]*class="inspector-control inspector-number tabular"[^>]*value="8"/);
   assert.match(rendered, /\/Users\/example\/workspace/);
   assert.match(rendered, /class="topic-btn topic-btn-primary"[^>]*aria-keyshortcuts="Meta\+S Control\+S"/);
+});
+
+test('Devices inspector counts Unicode code points and links the introduction counter and expand button', () => {
+  const rendered = renderDeviceInspector({ introduction: '字'.repeat(499) + '😀' });
+  const textarea = rendered.match(/<textarea\b[^>]*>/)?.[0] ?? '';
+  const counterId = rendered.match(/<[^>]* id="([^"]+)"[^>]*>\s*500 \/ 500\b/)?.[1];
+  assert.ok(counterId, 'expected a 500 / 500 counter with an id');
+  assert.match(textarea, /rows="8"/);
+  assert.doesNotMatch(textarea, /maxlength=|aria-invalid="true"/i);
+  assert.ok(textarea.match(/aria-describedby="([^"]+)"/)?.[1].split(/\s+/).includes(counterId));
+  const textareaId = textarea.match(/ id="([^"]+)"/)?.[1];
+  assert.ok(textareaId);
+  const expand = rendered.match(/<button\b[^>]*aria-expanded="false"[^>]*>.*?<\/button>/gs)
+    ?.find(button => button.includes(`aria-controls="${textareaId}"`));
+  assert.ok(expand);
+  assert.match(expand, /aria-label="[^"]+"|>\s*[^<\s]/);
+});
+
+test('Devices inspector flags line breaks and offers to join the introduction into one paragraph', () => {
+  for (const separator of ['\n', '\t', '\u2028', '\u2029', '\r\n\u2028\t']) {
+    const rendered = renderDeviceInspector({ introduction: `First line${separator}Second line` });
+    assert.match(rendered, /<textarea\b[^>]*aria-invalid="true"/);
+    assert.match(rendered, /Join into one paragraph<\/button>/);
+  }
+});
+
+test('Devices inspector turns off automatic replies without resetting scope or disabling lazy loading', () => {
+  for (const replyPolicy of ['automatic', 'disabled'] as const) {
+    const rendered = renderDeviceInspector({ replyPolicy, newMessages: 'direct-only' });
+    const controls = rendered.match(/<input\b[^>]*role="switch"[^>]*>|<select\b[^>]*>.*?<\/select>/gs) ?? [];
+    assert.equal(controls.length, 3);
+    const [reply, scope, lazy] = controls;
+    assert.match(reply, /type="checkbox"/);
+    assert.doesNotMatch(reply, / disabled/);
+    assert.equal(reply.includes('checked=""'), replyPolicy === 'automatic');
+    assert.match(scope, /<select\b/);
+    assert.equal(/<select\b[^>]* disabled/.test(scope), replyPolicy === 'disabled');
+    assert.match(scope.match(/<option\b[^>]*selected=""[^>]*>/)?.[0] ?? '', /value="direct-only"/);
+    assert.match(lazy, /type="checkbox"/);
+    assert.match(lazy, /checked=""/);
+    assert.doesNotMatch(lazy, / disabled/);
+  }
 });
 
 test('Contacts renders unified Graphite Mono directory container with filter tabs and search', () => {

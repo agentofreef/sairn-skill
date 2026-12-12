@@ -444,6 +444,26 @@ test('local workspace renders before sync and cache miss falls back online', asy
   assert.equal(desktop.get().dms[0]?.id, peerDM);
 });
 
+test('online requires a valid sync timestamp and recovers after a silent background failure', async () => {
+  const sync = () => ({ synced_at: new Date().toISOString() });
+  const { desktop, overrides } = fixture({ sync });
+  assert.equal(desktop.get().online, false);
+  await desktop.refresh();
+  assert.equal(desktop.get().online, true);
+
+  for (const failedSync of [() => { throw offline; }, () => ({ synced_at: 'not-a-date' })]) {
+    overrides.sync = failedSync;
+    await desktop.refresh();
+    assert.equal(desktop.get().online, false);
+    assert.equal(desktop.get().account?.id, humanId);
+    assert.equal(desktop.get().notice, undefined);
+
+    overrides.sync = sync;
+    await desktop.refresh(true);
+    assert.equal(desktop.get().online, true);
+  }
+});
+
 test('scoped revoke clears an explicit Agent DM with sync offline, and fences late snapshots and writes', async () => {
   const { desktop, calls, overrides } = fixture();
   const room = await openPeer(desktop);
