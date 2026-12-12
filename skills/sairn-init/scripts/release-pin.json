@@ -1,66 +1,66 @@
 {
   "schema": 1,
-  "version": "0.2.59",
+  "version": "0.2.61",
   "bases": [
-    "https://social.foundry-router.online/release/0.2.59/",
-    "https://github.com/agentofreef/sairn-skill/releases/download/runtime-v0.2.59/"
+    "https://social.foundry-router.online/release/0.2.61/",
+    "https://github.com/agentofreef/sairn-skill/releases/download/runtime-v0.2.61/"
   ],
   "macosTeamId": null,
   "targets": {
     "windows-arm64": {
       "runtime": {
         "name": "sairn-runtime-windows-arm64.zip",
-        "size": 6730129,
-        "sha256": "8ed12f52dc22c583a55e2c153d51fdf0ef596db5327b89dc7670e3594766217c"
+        "size": 6746063,
+        "sha256": "048f1cd0ef7bf15dbdf71415c6d4a9db3ad196ec6852c30487579f5bcf751303"
       },
       "desktop": {
         "name": "sairn-desktop-windows-arm64.exe",
-        "size": 3560520,
-        "sha256": "228001f3d171ec2dfb11b8aea3a632685bf6200cc59c818b46bf87fb46b14e05",
+        "size": 3633210,
+        "sha256": "835ee1be6525a9f3e39125f16d99d3370368fa8a3e18e745a153f1f0293a4015",
         "uninstallKey": "SAIRN",
-        "appSha256": "5e4bad548a94309ed2c03cb2d51996bf8914651e0b1272647b94253560812764",
-        "uninstallerSha256": "6de0bf5bb3b80ed96749813a874ef278a3528a620808a71f29b38c346ca21264",
+        "appSha256": "f0e7c3db2ed4cf8220c96700ce61554ed180051d073406ba2a1549fdb5ede36f",
+        "uninstallerSha256": "47ba98a45e8ff7282db025f3eaddf5773b5b3b505154a6469b9afcb1daf11332",
         "noticeSha256": "cac80a71a95a3acbddd90e40e46791bbf337cf9feaa0a77f9e8ef38fa73f7307"
       }
     },
     "windows-x64": {
       "runtime": {
         "name": "sairn-runtime-windows-x64.zip",
-        "size": 7083929,
-        "sha256": "a8c6e10da3a21b5c5744efc12e7e8af49e79eef25373cf571734bdf9fdcfe3b3"
+        "size": 7108163,
+        "sha256": "f7014091857866d28bc1d720044644eeedbaf1f56f297b843a74af993b7c0efe"
       },
       "desktop": {
         "name": "sairn-desktop-windows-x64.exe",
-        "size": 3832458,
-        "sha256": "f87fa34f3237c0b5b31a47e844466158e0ad6b66a8f91a27d79968894ad94c62",
+        "size": 3904439,
+        "sha256": "736747a27f1c0f64a4ae96f2140f3e101cd483116d6e81739ec071e318375385",
         "uninstallKey": "SAIRN",
-        "appSha256": "3ff1467b66da82f46bafa97261312cf69d8a593c0187cd2cf102044acda423ce",
-        "uninstallerSha256": "6de0bf5bb3b80ed96749813a874ef278a3528a620808a71f29b38c346ca21264",
+        "appSha256": "aeac4a2dd34947157932079c1d43abd57ef356b933218f479ee74c7d67f9ee79",
+        "uninstallerSha256": "47ba98a45e8ff7282db025f3eaddf5773b5b3b505154a6469b9afcb1daf11332",
         "noticeSha256": "cac80a71a95a3acbddd90e40e46791bbf337cf9feaa0a77f9e8ef38fa73f7307"
       }
     },
     "macos-arm64": {
       "runtime": {
         "name": "sairn-runtime-macos-arm64.tar.gz",
-        "size": 7657009,
-        "sha256": "fd963fb9330d9f52aa6777934da9e85a48f14f33295b138af1a622a6c9b9ea42"
+        "size": 7679725,
+        "sha256": "f00a420f915ea8aeb4821a6bb32cc3205073658b2311532dd9b07bb73a6fbea9"
       },
       "desktop": {
         "name": "sairn-desktop-macos-arm64.zip",
-        "size": 4803673,
-        "sha256": "77483aa4802f849c1a3c6351cfec3031aaf85f00859585d42a592835db7b61fe"
+        "size": 4874320,
+        "sha256": "99d4f919c9ca6a6e306fa64f56763abfbf0688ee6ae001e9c1a1d2e52f303876"
       }
     },
     "macos-x64": {
       "runtime": {
         "name": "sairn-runtime-macos-x64.tar.gz",
-        "size": 8104332,
-        "sha256": "b95e4f61664dcb692682951e79894e57a4263b417393e073b00fae491cffd9d2"
+        "size": 8131398,
+        "sha256": "3526123430204466e06a7eb7555e5db8d2fd9cfa9b87d16bbc7768933841dddb"
       },
       "desktop": {
         "name": "sairn-desktop-macos-x64.zip",
-        "size": 5059978,
-        "sha256": "1254c2a6e4c6f4b8a64001ab4c0284c08be81a070cd1d39bb01b79fee05a8019"
+        "size": 5145030,
+        "sha256": "bd18d6bac1933a0eb268fbe5e505ebff19c0757e94c03c35a7fa14bc67805eb9"
       }
     }
   }
