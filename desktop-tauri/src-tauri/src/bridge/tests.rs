@@ -7,8 +7,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
 use std::thread::JoinHandle;
 
 #[cfg(unix)]
@@ -262,6 +260,90 @@ fn inspector_only_falls_back_to_plain_settings_when_the_local_route_is_missing()
         }
         server.join().unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_open_only_resolves_the_registered_directory_of_this_runtime() {
+    let fixture = fixture();
+    let root = fixture.path().join("Local 测试");
+    std::fs::create_dir(&root).unwrap();
+    let client = Client::at(&root, ORIGIN);
+    let target = WorkspaceOpen {
+        id: AGENT.into(),
+        device_id: format!("dev_{}", "a".repeat(32)),
+        alias: "research-agent".into(),
+        expected_revision: "9007199254740993".into(),
+    };
+    let directory = root.canonicalize().unwrap().join("worktree-research-agent");
+    let inspector = json!({"workspaces":{(AGENT):{
+        "deviceId":target.device_id, "alias":target.alias, "revision":target.expected_revision,
+        "available":true, "path":directory,
+    }}});
+    assert!(target.directory(&client, &inspector).is_err());
+    std::fs::create_dir(&directory).unwrap();
+    assert_eq!(target.directory(&client, &inspector).unwrap(), directory);
+    for (field, wrong) in [
+        ("deviceId", json!("dev_other")),
+        ("alias", json!("other")),
+        ("revision", json!("9007199254740992")),
+        ("available", json!(false)),
+        (
+            "path",
+            json!(fixture.path().join("worktree-research-agent")),
+        ),
+    ] {
+        let mut changed = inspector.clone();
+        changed["workspaces"][AGENT][field] = wrong;
+        assert!(target.directory(&client, &changed).is_err());
+    }
+    std::fs::remove_dir(&directory).unwrap();
+    std::os::unix::fs::symlink(fixture.path(), &directory).unwrap();
+    assert!(target.directory(&client, &inspector).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_open_rechecks_the_inspector_without_accepting_a_webview_path() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let open = json!({"op":"open_workspace", "id":AGENT, "revision":desktop.session_revision().unwrap(),
+        "alias":"research-agent", "device_id":format!("dev_{}", "a".repeat(32)), "expected_revision":"12"});
+    let mut unexpected = open.clone();
+    unexpected["path"] = json!("/not-a-worktree");
+    assert!(serde_json::from_value::<Request>(unexpected).is_err());
+    let runtime = runtime();
+    for (field, value) in [
+        ("alias", json!("../example")),
+        ("device_id", json!(USER)),
+        ("id", json!(USER)),
+        ("snapshot", json!(true)),
+        ("expected_revision", json!("01")),
+    ] {
+        let mut invalid = open.clone();
+        invalid[field] = value;
+        assert_eq!(
+            runtime
+                .block_on(desktop.handle(request(invalid)))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+    let server = serve_once(fixture.path(), |headers, body| {
+        assert!(headers.starts_with("GET /local/v1/agents/inspector HTTP/1.1\r\n"));
+        assert!(body.is_empty());
+        Some(json!({"workspaces":{}}))
+    });
+    assert_eq!(
+        runtime
+            .block_on(desktop.handle(request(open)))
+            .unwrap_err()
+            .code,
+        "workspace_changed"
+    );
+    server.join().unwrap();
 }
 
 #[cfg(unix)]

@@ -2665,13 +2665,58 @@ html, body, #root {
   min-inline-size: 0;
 }
 
+.inspector-workpath code strong {
+  display: inline-block;
+  max-inline-size: 100%;
+  vertical-align: top;
+  color: var(--sairn-ink);
+  font-weight: 600;
+}
+
+.inspector-workpath .inspector-field-hint { color: var(--sairn-ink-secondary); }
+
 .workspace-path {
   padding: var(--spacing-1-5) var(--spacing-2);
   border-radius: var(--sairn-radius-md);
   background: var(--sairn-surface-subtle);
 }
 
-.workspace-path code { flex: 1 1 16rem; }
+.workspace-path > code,
+.workspace-open {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.workspace-open {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  min-block-size: var(--spacing-8);
+  padding: var(--spacing-1);
+  border-radius: var(--sairn-radius-sm);
+  color: var(--sairn-ink-secondary);
+  text-align: start;
+  cursor: pointer;
+}
+
+.workspace-open svg {
+  flex: none;
+  inline-size: var(--spacing-5);
+  block-size: var(--spacing-5);
+}
+
+.workspace-open:is(:hover, :focus-visible):not(:disabled) :is(code, strong) {
+  color: var(--sairn-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.workspace-open:focus-visible {
+  outline: 0.125rem solid var(--sairn-ring);
+  outline-offset: 0.125rem;
+}
+
+.workspace-open:disabled { cursor: default; }
 
 .inspector-readonly-desc {
   margin: var(--spacing-3) 0 0;
@@ -2786,6 +2831,7 @@ html, body, #root {
 
 .settings-form[data-expanded="false"] .inspector-textarea {
   field-sizing: content;
+  min-block-size: calc(4lh + var(--spacing-6));
   max-block-size: min(calc(11lh + var(--spacing-6)), 40vh);
 }
 

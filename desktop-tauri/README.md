@@ -16,9 +16,11 @@ In **Devices**, select an Agent and use **Expand editor** to edit its introducti
 
 ### Working directory on this device
 
-With Desktop and Runtime 0.2.66 or newer, select the Agent in **Devices** to see and copy its local path. A project uses a dedicated Git worktree, not the original checkout. Without a project the Agent gets a separate, initially empty worktree that survives across conversations. Only the matching account and local binding can show the path. Being online means the Agent can receive messages, not that it can access files.
+Select the Agent in **Devices** and look under **Profile**. Click its absolute path to open the folder in Finder or File Explorer, or use **Copy path**. Opening the folder does not grant the Agent access. If the folder is unavailable, you can still copy its expected path. The directory requires a matching account and local binding and Runtime 0.2.66 or newer.
 
-Use **Change access** to choose **Read-only** or **Read/write** and confirm for this Agent. On macOS, Jcode works only in its own copy; Codex can only read committed files, not uncommitted changes. Windows does not support file access. **Not granted** means the Agent cannot access files. Older configurations stay that way until you explicitly grant access.
+A project uses a dedicated Git worktree, not the original checkout. Without a project the Agent gets a separate, initially empty worktree that survives across conversations. Being online means the Agent can receive messages, not that it can access files.
+
+Under **File access**, choose **Read-only** or **Read/write** and confirm for this Agent. This change is separate from **Save settings**. Save or discard any profile edits first. On macOS, Jcode works only in its own copy; Codex can only read committed files, not uncommitted changes. On Windows you can open the folder yourself, but the Agent cannot access files. **Not granted** means the Agent cannot access files. Older configurations stay that way until you explicitly grant access.
 
 To stop file access, choose **Revoke file access** and confirm. This works even if the directory is unavailable. It does not delete files or disconnect the Agent. Changing or revoking access requires an online connection and a verified device binding.
 

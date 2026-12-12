@@ -503,14 +503,16 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
     </Dialog>
   </>;
 
+  const workspace = <WorkspacePanel desktop={desktop} view={view} agent={agent} name={name} translate={t}
+    editing={settingsActivity === 'dirty'} blocked={saving || pendingAction !== undefined}
+    pending={pendingAction === 'workspace_access'} onPending={busy => setPendingAction(busy ? 'workspace_access' : undefined)} />;
+
   const layout = (editor?: ReactNode, footer?: ReactNode) => <div className="inspector-shell">
     {header}
     <main className="inspector-scroll">
       <article className="inspector-column inspector-body">
         {summary}
-        <WorkspacePanel desktop={desktop} view={view} agent={agent} name={name} translate={t}
-          editing={settingsActivity === 'dirty'} blocked={saving || pendingAction !== undefined}
-          pending={pendingAction === 'workspace_access'} onPending={busy => setPendingAction(busy ? 'workspace_access' : undefined)} />
+        {!editor && <VStack className="inspector-card" padding={4}>{workspace}</VStack>}
         {editor ?? (agent.revoked || access === 'expired' ? <section className="inspector-card">
           <div className="inspector-action-row">
             <div className="inspector-action-copy">
@@ -543,7 +545,7 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
     {footer}
   </div>;
 
-  return access === 'active' && settings ? <SettingsForm current={settings} id={agent.id} desktop={desktop} t={t}
+  return access === 'active' && settings ? <SettingsForm current={settings} id={agent.id} desktop={desktop} t={t} workspace={workspace}
     locked={pendingAction !== undefined} reportActivity={setSettingsActivity} layout={layout} /> : layout();
 }
 
@@ -552,8 +554,9 @@ function sameSettings(left: Settings, right: Settings) {
     left.replyPolicy === right.replyPolicy && left.lazyLoading === right.lazyLoading && left.contextMessages === right.contextMessages;
 }
 
-function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout }: {
+function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout, workspace }: {
   current: Settings; id: string; t: Translate; desktop: Desktop; locked: boolean; reportActivity: (activity: SettingsActivity) => void;
+  workspace: ReactNode;
   layout: (editor: ReactNode, footer: ReactNode) => ReactNode;
 }) {
   const [draft, setDraft] = useState<{ base: Settings; values: Settings; stale?: boolean }>();
@@ -673,7 +676,7 @@ function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout 
         <textarea
           ref={introInput}
           id={introField}
-          rows={expanded ? 16 : 8}
+          rows={expanded ? 16 : 4}
           className="inspector-control inspector-textarea"
           placeholder={t('introPlaceholder')}
           value={values.introduction}
@@ -693,6 +696,7 @@ function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout 
           }}>{t('joinIntro')}</button>}
         </HStack> : <p id={`${introField}-hint`} className="inspector-field-hint">{t('introHint')}</p>}
       </VStack>
+      {workspace}
     </section>
 
     <section className="inspector-group">

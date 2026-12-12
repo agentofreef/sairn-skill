@@ -493,23 +493,26 @@ function renderDeviceInspector(overrides: Partial<Settings> = {}, options: {
   }));
 }
 
-test('only an active Agent on the matching local device shows the path, copying and a separate access action', () => {
+test('the matching active Agent shows its openable path and file access inside Profile after the introduction', () => {
   const rendered = renderDeviceInspector();
   assert.match(rendered, /Working directory on this device/);
   assert.match(rendered, /Project copy · Jcode/);
+  assert.match(rendered, /<button type="button"[^>]*aria-label="Open folder: \/Users\/example\/workspace"/);
   assert.match(rendered, /Copy path/);
   assert.match(rendered, /File access: Not granted/);
   assert.doesNotMatch(rendered, /Revoke file access|Conversations only|File access: Read-only/);
   assert.match(rendered, /as the owner in a direct message to this Agent or in its linked Topic/);
   assert.match(rendered, /Others in that Topic may see replies, including file contents/);
-  assert.ok(rendered.indexOf('Change access') > 0 && rendered.indexOf('Change access') < rendered.indexOf('<form'));
+  const profile = rendered.slice(rendered.indexOf('</textarea>'), rendered.indexOf('</form>'));
+  assert.match(profile, /Open folder:[\s\S]*role="radiogroup"[\s\S]*Automatic replies/);
+  assert.doesNotMatch(rendered, /Change access/);
   for (const options of [
     { agent: { revoked: true } }, { agent: { expires: 0 } }, { agent: { expires: NaN } }, { agent: { device: undefined } },
     { workspace: { deviceId: `dev_${'8'.repeat(32)}` } }, { view: { account: undefined } }, { view: { workspaceLoadFailed: true } },
     { view: { unconfirmedRemovals: new Set([inspectorId]) } }, { workspace: null },
   ]) {
     const protectedView = renderDeviceInspector({}, options);
-    assert.doesNotMatch(protectedView, /\/Users\/example|Copy path|Change access|Revoke file access/);
+    assert.doesNotMatch(protectedView, /\/Users\/example|Open folder|Copy path|role="radio"|Revoke file access/);
   }
   assert.match(renderDeviceInspector({}, { workspace: null }), /Update the local SAIRN Runtime/);
   assert.match(renderDeviceInspector({}, { agent: { device: undefined } }), /no verified device binding/);
@@ -520,18 +523,21 @@ test('the inspector distinguishes unsupported file access, offline status and Co
   const offline = renderDeviceInspector({}, { view: { synced: false } });
   assert.match(offline, /Offline. Showing the local configuration/);
   assert.match(offline, /Copy path/);
-  assert.doesNotMatch(offline, /Change access/);
-  const textOnly = renderDeviceInspector({}, { workspace: { capability: 'none', mode: 'standalone' } });
+  assert.match(offline, /Open folder/);
+  assert.doesNotMatch(offline, /role="radio"|Allow read-only access|Revoke file access/);
+  const textOnly = renderDeviceInspector({}, { workspace: { path: 'C:\\Users\\Demo User\\worktree-example', capability: 'none', mode: 'standalone' } });
   assert.match(textOnly, /Separate workspace · Jcode/);
+  assert.match(textOnly, /Open folder: C:\\Users\\Demo User\\worktree-example/);
   assert.match(textOnly, /Windows is not supported/);
-  assert.doesNotMatch(textOnly, /Change access|Revoke file access/);
+  assert.doesNotMatch(textOnly, /role="radio"|Allow read-only access|Revoke file access/);
   const readOnly = renderDeviceInspector({}, { workspace: { harness: 'codex', capability: 'read' } });
   assert.match(readOnly, /Codex can only read committed files in this copy, not uncommitted changes/);
-  assert.match(readOnly, /Change access/);
+  assert.match(readOnly, /Allow read-only access/);
+  assert.doesNotMatch(readOnly, /Read\/write/);
   const granted = renderDeviceInspector({}, { workspace: { harness: 'codex', access: 'workspace-read' } });
   assert.match(granted, /Configured file access: Read-only/);
   assert.match(granted, /Revoke file access/);
-  assert.doesNotMatch(granted, /Change access|Read\/write/);
+  assert.doesNotMatch(granted, /role="radio"|Allow read-only access|Read\/write/);
   const codex = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { harness: 'codex', capability: 'read' } });
   assert.match(codex, /Codex 只能读取此副本中已提交的文件，不含未提交的更改/);
   assert.doesNotMatch(codex, /允许读写|撤销文件访问/);
@@ -540,23 +546,27 @@ test('the inspector distinguishes unsupported file access, offline status and Co
 test('only read-only and read/write are file permission levels; revocation has its own action', () => {
   const ungranted = renderDeviceInspector({}, { locale: 'zh-CN' });
   assert.match(ungranted, /文件权限: 未授权/);
+  assert.equal(ungranted.match(/role="radio"/g)?.length, 2);
+  assert.doesNotMatch(ungranted, /aria-checked="true"/);
   assert.doesNotMatch(ungranted, /仅对话|撤销文件访问|文件权限: 只读/);
   const read = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { access: 'workspace-read' } });
-  assert.match(read, /文件权限: 只读/);
-  assert.match(read, /更改权限/);
+  assert.match(read, /role="radio" aria-checked="true" data-value="workspace-read"/);
+  assert.match(read, /role="radio" aria-checked="false" data-value="workspace-full"/);
   assert.match(read, /撤销文件访问/);
   const localized = renderDeviceInspector({}, { locale: 'zh-CN', workspace: { access: 'workspace-full' } });
+  assert.match(localized, /打开文件夹: \/Users\/example\/workspace/);
   assert.match(localized, /复制路径/);
-  assert.match(localized, /文件权限: 读写/);
+  assert.match(localized, /role="radio" aria-checked="true" data-value="workspace-full"/);
+  assert.match(localized, /role="radio" aria-checked="false" data-value="workspace-read"/);
   assert.match(localized, /撤销文件访问/);
   assert.match(localized, /私聊或其绑定话题/);
   assert.match(localized, /话题中的其他人也可能看到回复/);
   assert.match(localized, /Jcode 可在此副本中读取、新建、修改或删除文件。/);
   assert.match(localized, /权限仅限此副本，不包括原项目或其他目录/);
   assert.doesNotMatch(localized, /本机工具|执行命令/);
-  assert.match(localized, /更改权限/);
+  assert.doesNotMatch(localized, /更改权限/);
   const fullAccess = renderDeviceInspector({}, { workspace: { access: 'workspace-full' } });
-  assert.match(fullAccess, /File access: Read\/write/);
+  assert.match(fullAccess, /Read-only[\s\S]*Read\/write/);
   assert.match(fullAccess, /Revoke file access/);
   assert.match(fullAccess, /Jcode can read, create, modify or delete files in this copy\./);
   assert.match(fullAccess, /does not include the original project or other directories/);
@@ -570,15 +580,15 @@ test('a verified unavailable directory remains copyable but never offers more ac
   assert.match(unavailable, /cannot grant or increase file access/);
   assert.match(unavailable, /\/Users\/example\/workspace/);
   assert.match(unavailable, /Copy path/);
-  assert.doesNotMatch(unavailable, /Change access|Revoke file access/);
+  assert.doesNotMatch(unavailable, /Open folder|role="radio"|Allow read-only access|Revoke file access/);
   for (const restriction of [workspace, { capability: 'none' }] as const) {
     const restricted = { ...restriction, access: 'workspace-read' } as const;
     const rendered = renderDeviceInspector({}, { workspace: restricted });
     assert.match(rendered, /Configured file access: Read-only/);
     assert.match(rendered, /Revoke file access/);
-    assert.doesNotMatch(rendered, /Change access/);
+    assert.doesNotMatch(rendered, /role="radio"|Allow read-only access/);
     const offline = renderDeviceInspector({}, { workspace: restricted, view: { synced: false } });
-    assert.doesNotMatch(offline, /Change access|Revoke file access/);
+    assert.doesNotMatch(offline, /role="radio"|Revoke file access/);
   }
   for (const options of [
     { workspace, agent: { revoked: true } }, { workspace, view: { account: undefined } },
@@ -588,7 +598,7 @@ test('a verified unavailable directory remains copyable but never offers more ac
   ]) assert.doesNotMatch(renderDeviceInspector({}, options), /\/Users\/example|Copy path|Revoke file access/);
   const cold = renderDeviceInspector({}, { workspace, view: { synced: false, workspaceBindings: new Map() } });
   assert.match(cold, /Connect and refresh device status/);
-  assert.doesNotMatch(cold, /\/Users\/example|Copy path|Change access|Revoke file access/);
+  assert.doesNotMatch(cold, /\/Users\/example|Copy path|Open folder|role="radio"|Revoke file access/);
 });
 
 test('Devices inspector renders multiline introduction textarea, switch control, compact context input, and Graphite footer', () => {
@@ -606,7 +616,7 @@ test('Devices inspector counts Unicode code points and links the introduction co
   const textarea = rendered.match(/<textarea\b[^>]*>/)?.[0] ?? '';
   const counterId = rendered.match(/<[^>]* id="([^"]+)"[^>]*>\s*500 \/ 500\b/)?.[1];
   assert.ok(counterId, 'expected a 500 / 500 counter with an id');
-  assert.match(textarea, /rows="8"/);
+  assert.match(textarea, /rows="4"/);
   assert.doesNotMatch(textarea, /maxlength=|aria-invalid="true"/i);
   assert.ok(textarea.match(/aria-describedby="([^"]+)"/)?.[1].split(/\s+/).includes(counterId));
   const textareaId = textarea.match(/ id="([^"]+)"/)?.[1];

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use crate::client::{
 };
 
 const SETTINGS: &str = "/local/v1/agents";
+const INSPECTOR: &str = "/local/v1/agents/inspector";
 type Result<T = Value> = std::result::Result<T, ClientError>;
 
 #[derive(Deserialize)]
@@ -112,6 +114,7 @@ enum Operation {
         connection: ManualProvider,
     },
     Settings,
+    OpenWorkspace(WorkspaceOpen),
     WorkspaceAccess(WorkspaceChange),
     SaveSettings {
         id: String,
@@ -126,6 +129,72 @@ enum Operation {
     },
 }
 
+fn workspace_revision(id: &str, alias: &str, expected: &str) -> Result<u64> {
+    checked_id(id, "agtc_")?;
+    let revision = expected.parse::<u64>().map_err(|_| invalid())?;
+    if revision.to_string() != expected
+        || alias.len() > 40
+        || !alias.starts_with(|letter: char| letter.is_ascii_lowercase())
+        || !alias
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+    {
+        return Err(invalid());
+    }
+    Ok(revision)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOpen {
+    id: String,
+    device_id: String,
+    alias: String,
+    expected_revision: String,
+}
+
+impl WorkspaceOpen {
+    fn directory(&self, client: &Client, inspector: &Value) -> Result<PathBuf> {
+        let workspace = &inspector["workspaces"][&self.id];
+        if workspace["deviceId"] != self.device_id
+            || workspace["alias"] != self.alias
+            || workspace["revision"] != self.expected_revision
+        {
+            return Err(ClientError::new(409, "workspace_changed"));
+        }
+        let unavailable = || ClientError::new(409, "agent_worktree_unavailable");
+        let root = client.runtime_directory().ok_or_else(unavailable)?;
+        let directory = root.join(format!("worktree-{}", self.alias));
+        if workspace["available"] != true
+            || workspace["path"].as_str().map(Path::new) != Some(directory.as_path())
+            || !directory.symlink_metadata().is_ok_and(|info| info.is_dir())
+        {
+            return Err(unavailable());
+        }
+        Ok(directory)
+    }
+}
+
+fn open_worktree(directory: &Path) -> bool {
+    #[cfg(windows)]
+    return agent_social_local_ipc::windows::hold_ntfs_dir(directory)
+        .is_ok_and(|held| held.open_in_explorer());
+    #[cfg(unix)]
+    {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut finder = std::process::Command::new("/usr/bin/open");
+            finder.args(["-b", "com.apple.finder", "--"]);
+            finder
+        } else {
+            std::process::Command::new("/usr/bin/xdg-open")
+        };
+        command
+            .arg(directory)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceChange {
@@ -137,24 +206,11 @@ struct WorkspaceChange {
 
 impl WorkspaceChange {
     fn payload(&self) -> Result {
-        checked_id(&self.id, "agtc_")?;
-        let revision = self
-            .expected_revision
-            .parse::<u64>()
-            .map_err(|_| invalid())?;
-        if revision.to_string() != self.expected_revision
-            || self.alias.len() > 40
-            || !self
-                .alias
-                .starts_with(|letter: char| letter.is_ascii_lowercase())
-            || !self.alias.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
-            })
-            || !matches!(
-                self.mode.as_str(),
-                "read-only" | "workspace-read" | "workspace-full"
-            )
-        {
+        let revision = workspace_revision(&self.id, &self.alias, &self.expected_revision)?;
+        if !matches!(
+            self.mode.as_str(),
+            "read-only" | "workspace-read" | "workspace-full"
+        ) {
             return Err(invalid());
         }
         Ok(json!({
@@ -804,16 +860,32 @@ impl Desktop {
                     .await?,
                 connection.key.as_deref(),
             ),
-            Settings => {
-                match client
-                    .request("GET", "/local/v1/agents/inspector", false, None)
-                    .await
-                {
-                    Err(error) if error.status == 404 && error.code == "not_found" => {
-                        client.request("GET", SETTINGS, false, None).await
-                    }
-                    result => result,
+            Settings => match client.request("GET", INSPECTOR, false, None).await {
+                Err(error) if error.status == 404 && error.code == "not_found" => {
+                    client.request("GET", SETTINGS, false, None).await
                 }
+                result => result,
+            },
+            OpenWorkspace(target) => {
+                if snapshot {
+                    return Err(invalid());
+                }
+                workspace_revision(&target.id, &target.alias, &target.expected_revision)?;
+                checked_id(&target.device_id, "dev_")?;
+                let inspector = client.request("GET", INSPECTOR, false, None).await?;
+                let local = self.client.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let directory = target.directory(&local, &inspector)?;
+                    if local.session_revision()?.as_ref() != Some(&revision) {
+                        return Err(changed());
+                    }
+                    if !open_worktree(&directory) {
+                        return Err(ClientError::new(503, "folder_unavailable"));
+                    }
+                    Ok(Value::Null)
+                })
+                .await
+                .map_err(|_| ClientError::new(503, "folder_unavailable"))?
             }
             WorkspaceAccess(change) => {
                 if snapshot {

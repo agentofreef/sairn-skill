@@ -93,6 +93,40 @@ async function workspaceFixture(local = workspace) {
   return { ...client, current, expected };
 }
 
+test('opening a folder sends the current binding, never a path or a grant', async () => {
+  const { desktop, calls, expected, overrides } = await workspaceFixture();
+  overrides.open_workspace = () => null;
+  assert.equal(await desktop.openWorkspace(agentId, expected), '');
+  assert.deepEqual(calls.filter(request => request.op === 'open_workspace' || request.op === 'workspace_access'), [
+    { op: 'open_workspace', revision, id: agentId, device_id: workspace.deviceId, alias: workspace.alias, expected_revision: workspace.revision },
+  ]);
+  overrides.open_workspace = () => { throw { status: 503, code: 'folder_unavailable' }; };
+  assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceOpenFailed');
+  overrides.open_workspace = () => { throw { status: 409, code: 'workspace_changed' }; };
+  assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceVerifyOnline');
+  assert.equal(desktop.selectedWorkspace(agentId), undefined);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /worktree-local_agent/);
+});
+
+test('if a folder disappeared since the last refresh, keep copying and revocation but stop offering grants', async () => {
+  const { desktop, current, expected, overrides } = await workspaceFixture(updatedWorkspace);
+  overrides.open_workspace = () => { throw { status: 409, code: 'agent_worktree_unavailable' }; };
+  assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceUnavailable');
+  assert.deepEqual(current(), { ...updatedWorkspace, available: false });
+  assert.deepEqual(workspaceModes(current()!), []);
+});
+
+test('missing, stale and deselected workspaces never dispatch an open request', async () => {
+  const { desktop, calls, current, expected } = await workspaceFixture({ ...workspace, available: false });
+  assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceUnavailable');
+  assert.equal(await desktop.openWorkspace(agentId, { ...expected, available: true }), 'workspaceChanged');
+  await desktop.refresh();
+  assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceChanged');
+  desktop.selectDevice();
+  assert.equal(await desktop.openWorkspace(agentId, current()!), 'workspaceChanged');
+  assert.equal(calls.some(request => request.op === 'open_workspace'), false);
+});
+
 test('only the local inspector supplies workspace data, independent of legacy settings and cloud work_path', () => {
   assert.doesNotMatch(JSON.stringify(agent(localAgent)), /untrusted|workPath/);
   assert.equal(agent({ ...localAgent, revoked_at: true }), undefined);

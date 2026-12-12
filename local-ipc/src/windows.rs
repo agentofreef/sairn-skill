@@ -349,6 +349,12 @@ pub struct HeldNtfsDir {
 }
 
 impl HeldNtfsDir {
+    pub fn open_in_explorer(&self) -> bool {
+        self.path
+            .to_str()
+            .is_some_and(|path| shell_open(path.strip_prefix(r"\\?\").unwrap_or(path)))
+    }
+
     pub fn identity(&self) -> (u64, u64) {
         let (volume, upper, lower) = self.id;
         (
@@ -854,12 +860,18 @@ async fn open_private_pipe(name: &str, owner: &User) -> io::Result<OwnedHandle> 
 }
 
 pub(super) fn open_browser(url: &str) -> bool {
-    let Ok(url) = wide(url) else { return false };
+    shell_open(url)
+}
+
+fn shell_open(target: &str) -> bool {
+    let Ok(target) = wide(target) else {
+        return false;
+    };
     unsafe {
         ShellExecuteW(
             null_mut(),
             windows_sys::w!("open"),
-            url.as_ptr(),
+            target.as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,

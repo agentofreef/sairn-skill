@@ -1023,12 +1023,41 @@ export class Desktop {
     }
   }
 
+  selectedWorkspace(id: string) {
+    if (this.view.page !== 'devices' || this.view.selected.device !== id) return;
+    const agent = this.view.devices.find(row => row.id === id);
+    if (agent) return localWorkspace(this.view, agent);
+  }
+
+  async openWorkspace(id: string, expected: AgentWorkspace): Promise<string> {
+    const scope = this.scope;
+    if (!scope || !expected || this.deviceWrite || this.selectedWorkspace(id) !== expected) return 'workspaceChanged';
+    if (!expected.available) return 'workspaceUnavailable';
+    try {
+      await this.call(scope, { op: 'open_workspace', id, device_id: expected.deviceId, alias: expected.alias, expected_revision: expected.revision });
+      return '';
+    } catch (error) {
+      const detail = failure(error);
+      if (this.scope !== scope) return 'workspaceChanged';
+      if (detail.code === 'workspace_changed' || accessDenied(detail)) {
+        this.denyWorkspace(id);
+        return 'workspaceVerifyOnline';
+      }
+      if (detail.code === 'agent_worktree_unavailable') {
+        const settings = this.view.settings;
+        if (settings && this.selectedWorkspace(id) === expected) {
+          this.setRoster({ settings: { ...settings, workspaces: { ...settings.workspaces, [id]: { ...expected, available: false } } } });
+        }
+        return 'workspaceUnavailable';
+      }
+      return 'workspaceOpenFailed';
+    }
+  }
+
   async changeWorkspaceAccess(id: string, expected: AgentWorkspace, mode: WorkspaceAccess): Promise<string> {
     const scope = this.scope;
     const selection = this.selection;
-    const agent = this.view.devices.find(row => row.id === id);
-    if (!scope || !agent || !expected || this.deviceWrite || this.view.page !== 'devices' || this.view.selected.device !== id ||
-        localWorkspace(this.view, agent) !== expected || mode === expected.access ||
+    if (!scope || !expected || this.deviceWrite || this.selectedWorkspace(id) !== expected || mode === expected.access ||
         (mode !== 'read-only' && !workspaceModes(expected).includes(mode))) return 'workspaceChanged';
     if (!isOnline(this.view)) return 'workspaceOffline';
     this.deviceWrite = true;

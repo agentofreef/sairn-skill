@@ -1,15 +1,15 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Icon } from '@astryxdesign/core/Icon';
-import { RadioList, RadioListItem } from '@astryxdesign/core/RadioList';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
-import { ArrowPathIcon, ClipboardDocumentIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, CheckIcon, ClipboardDocumentIcon, FolderOpenIcon } from '@heroicons/react/24/outline';
 import type { Translate } from './locale';
 import { authorization, workspaceModes, type Agent, type AgentWorkspace, type WorkspaceAccess, type WorkspacePermission } from './model';
 import { isOnline, localWorkspace, type Desktop, type View } from './state';
-import { copyText, Notice } from './ui';
+import { Action, copyText, Notice } from './ui';
 
 type Props = {
   desktop: Desktop; view: View; agent: Agent; name: string; translate: Translate;
@@ -25,9 +25,32 @@ function unavailableReason(view: View, agent: Agent) {
   return view.settings.workspaces ? 'workspaceNotLocal' : 'workspaceLegacy';
 }
 
+function FolderPath({ path }: { path: string }) {
+  const start = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
+  return <code dir="ltr">{path.slice(0, start)}<strong>{path.slice(start)}</strong></code>;
+}
+
 export function WorkspacePanel({ desktop, view, agent, name, translate, editing, blocked, pending, onPending }: Props) {
   const workspace = localWorkspace(view, agent);
   const [feedback, setFeedback] = useState<{ key: string; revision?: string }>();
+  const [opening, setOpening] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const wasPending = useRef(false);
+  useEffect(() => {
+    const current = panel.current;
+    if (wasPending.current && !pending && current && document.activeElement === document.body) {
+      const next = current.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]')
+        ?? current.querySelector<HTMLElement>('[role="radio"], .workspace-access button:enabled')
+        ?? current.querySelector<HTMLElement>('button:enabled');
+      next?.focus({ preventScroll: true });
+    }
+    wasPending.current = pending;
+  }, [pending]);
+  useEffect(() => {
+    if (feedback?.key !== 'copied') return;
+    const reset = window.setTimeout(() => setFeedback(undefined), 2000);
+    return () => window.clearTimeout(reset);
+  }, [feedback]);
   const choices = workspace ? workspaceModes(workspace) : [];
   const canManage = workspace && (choices.length > 0 || workspace.access !== 'read-only');
   const reason = !workspace ? unavailableReason(view, agent) : !isOnline(view) ? 'workspaceOffline'
@@ -36,24 +59,32 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
     : !choices.length ? 'workspaceNoTools' : workspace.harness === 'codex' ? 'workspaceCodex'
     : !choices.includes('workspace-full') ? 'workspaceReadTools' : '';
   const result = feedback && (!feedback.revision || feedback.revision === workspace?.revision) ? feedback.key : '';
-  const notice = result === 'workspaceAccessUnavailable' && restriction === 'workspaceUnavailable' ? 'workspaceAccessNotIncreased' : result;
+  const notice = result === 'copied' || result === restriction || result === reason ? ''
+    : result === 'workspaceAccessUnavailable' && restriction === 'workspaceUnavailable' ? 'workspaceAccessNotIncreased' : result;
+  const pathNotice = ['copyFailed', 'workspaceOpenFailed', 'workspaceUnavailable'].includes(notice);
   const refresh = restriction === 'workspaceUnavailable' || ['workspaceLoadFailed', 'workspaceOffline', 'workspaceVerifyOnline'].includes(reason) ||
     (reason === 'workspaceVerify' && !agent.revoked && authorization(agent) !== 'expired') ||
-    ['workspaceUnconfirmed', 'workspaceRejected', 'workspaceChanged', 'workspaceAccessUnavailable'].includes(notice);
+    ['workspaceUnconfirmed', 'workspaceRejected', 'workspaceChanged', 'workspaceAccessUnavailable', 'workspaceUnavailable', 'workspaceOpenFailed'].includes(notice);
 
-  const selectedWorkspace = () => {
-    const snapshot = desktop.get();
-    const selected = snapshot.devices.find(row => row.id === snapshot.selected.device);
-    if (snapshot.page === 'devices' && selected?.id === agent.id) return localWorkspace(snapshot, selected);
+  const open = async () => {
+    if (!workspace || blocked || opening) return;
+    setOpening(true);
+    setFeedback(undefined);
+    try {
+      const issue = await desktop.openWorkspace(agent.id, workspace);
+      if (issue) setFeedback({ key: issue, revision: workspace.revision });
+    } finally {
+      setOpening(false);
+    }
   };
 
   const change = async (mode: WorkspaceAccess) => {
-    if (!workspace || blocked || reason) return;
+    if (!workspace || blocked || opening || reason) return;
     onPending(true);
     setFeedback(undefined);
     try {
       const issue = await desktop.changeWorkspaceAccess(agent.id, workspace, mode);
-      const fresh = selectedWorkspace();
+      const fresh = desktop.selectedWorkspace(agent.id);
       setFeedback(!issue && fresh?.access === mode ? { key: mode === 'read-only' ? 'workspaceRevoked' : 'workspaceSaved', revision: fresh.revision }
         : { key: issue || 'workspaceUnconfirmed' });
     } finally {
@@ -61,79 +92,95 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
     }
   };
 
-  return <VStack as="section" className="inspector-card inspector-workpath" padding={4} gap={2} aria-label={translate('localWorkspace')}>
+  return <VStack as="section" ref={panel} className="inspector-workpath" gap={2} aria-label={translate('localWorkspace')}>
     <HStack align="center" justify="between" wrap="wrap" gap={2}>
-      <h2 className="inspector-section-title">{translate('localWorkspace')}</h2>
-      {workspace && <Text size="sm" color="secondary">{translate(workspace.mode === 'project' ? 'workspaceProject' : 'workspaceStandalone')} · {workspace.harness === 'jcode' ? 'Jcode' : 'Codex'}</Text>}
+      <h3 className="inspector-label">{translate('localWorkspace')}</h3>
+      {workspace && <Text size="sm" color="secondary" role="status">
+        {opening ? translate('openingWorkspace') : result === 'copied' ? translate('copied')
+          : `${translate(workspace.mode === 'project' ? 'workspaceProject' : 'workspaceStandalone')} · ${workspace.harness === 'jcode' ? 'Jcode' : 'Codex'}`}
+      </Text>}
     </HStack>
     {workspace && <>
-      <HStack className="workspace-path" gap={2} align="center" wrap="wrap">
-        <code dir="ltr">{workspace.path}</code>
-        <Button size="sm" variant="ghost" label={translate('copyWorkspacePath')} icon={<Icon icon={ClipboardDocumentIcon} />}
+      <HStack className="workspace-path" gap={1} align="center">
+        {workspace.available ? <button type="button" className="workspace-open" title={translate('openWorkspace')}
+          aria-label={`${translate('openWorkspace')}: ${workspace.path}`} aria-busy={opening} disabled={blocked || opening} onClick={open}>
+          <FolderOpenIcon aria-hidden="true" />
+          <FolderPath path={workspace.path} />
+        </button> : <code dir="ltr">{workspace.path}</code>}
+        <Action type="button" label={translate('copyWorkspacePath')} icon={result === 'copied' ? CheckIcon : ClipboardDocumentIcon}
           onClick={() => {
-            if (selectedWorkspace() !== workspace) return;
+            if (desktop.selectedWorkspace(agent.id) !== workspace) return;
             void copyText(workspace.path).then(copied => {
-              if (selectedWorkspace() === workspace) setFeedback({ key: copied ? 'copied' : 'copyFailed', revision: workspace.revision });
+              if (desktop.selectedWorkspace(agent.id) === workspace) setFeedback({ key: copied ? 'copied' : 'copyFailed', revision: workspace.revision });
             });
           }} />
       </HStack>
-      {restriction && <Text as="p" size="sm" color="secondary">{translate(restriction)}</Text>}
-      <HStack align="center" justify="between" wrap="wrap" gap={2}>
-        <Text size="sm" weight="medium">{translate(restriction || reason === 'workspaceOffline' ? 'workspaceConfigured' : 'workspaceAccess')}: {translate(workspace.access === 'read-only' ? 'workspaceNotGranted' : `workspace_${workspace.access}`)}</Text>
-        {!reason && canManage && <AccessDialog key={JSON.stringify(workspace)} workspace={workspace} choices={choices}
-          name={name} translate={translate} disabled={blocked} change={change} />}
-      </HStack>
-      {!restriction && workspace.access === 'workspace-full' && <p className="inspector-field-hint">{translate('workspaceHint_workspace-full')}</p>}
+      <Notice>{pathNotice && translate(notice)}</Notice>
+      <AccessControls key={JSON.stringify([workspace, reason])} workspace={workspace} choices={choices}
+        name={name} translate={translate} configured={Boolean(restriction) || reason === 'workspaceOffline'}
+        offline={reason === 'workspaceOffline'} disabled={blocked || opening || editing} change={change} />
+      <Notice>{pending ? translate('deviceActionPending') : !pathNotice && notice && translate(notice)}</Notice>
+      {restriction ? <p className="inspector-field-hint">{translate(restriction)}</p>
+        : workspace.access !== 'read-only' && <p className="inspector-field-hint">{translate(`workspaceHint_${workspace.access}`)}</p>}
       {canManage && <p className="inspector-field-hint">{translate('workspaceScope')}</p>}
     </>}
     {reason && <Text as="p" size="sm" color="secondary">{translate(reason)}</Text>}
-    <Notice>{pending ? translate('deviceActionPending') : notice && translate(notice)}</Notice>
+    {!workspace && notice && <Notice>{translate(notice)}</Notice>}
     {refresh && !view.unconfirmedRemovals.has(agent.id) && <HStack>
-      <Button size="sm" label={translate('refreshDeviceStatus')} icon={<Icon icon={ArrowPathIcon} />}
+      <Button type="button" size="sm" label={translate('refreshDeviceStatus')} icon={<Icon icon={ArrowPathIcon} />}
         isDisabled={blocked || view.syncing} onClick={() => { setFeedback(undefined); void desktop.refresh(true); }} />
     </HStack>}
   </VStack>;
 }
 
-function AccessDialog({ workspace, choices, name, translate, disabled, change }: {
-  workspace: AgentWorkspace; choices: WorkspacePermission[]; name: string; translate: Translate; disabled: boolean; change: (mode: WorkspaceAccess) => void;
+function AccessControls({ workspace, choices, name, translate, disabled, configured, offline, change }: {
+  workspace: AgentWorkspace; choices: WorkspacePermission[]; name: string; translate: Translate;
+  disabled: boolean; configured: boolean; offline: boolean; change: (mode: WorkspaceAccess) => void;
 }) {
-  const [action, setAction] = useState<WorkspacePermission | 'choose' | 'revoke'>();
+  const [target, setTarget] = useState<WorkspaceAccess>();
   const description = useId();
-  const revoking = action === 'revoke';
-  const mode = choices.find(choice => choice === action);
-  const target = revoking ? 'read-only' : mode;
-  const confirm = revoking ? 'workspaceConfirmRevoke' : mode === 'workspace-full' ? 'workspaceConfirmWrite'
-    : mode === 'workspace-read' ? 'workspaceConfirmRead' : 'workspaceConfirm';
+  const revoking = target === 'read-only';
+  const granted = workspace.access !== 'read-only';
+  const label = translate(configured ? 'workspaceConfigured' : 'workspaceAccess');
+  const status = translate(granted ? `workspace_${workspace.access}` : 'workspaceNotGranted');
+  if (offline || (!choices.length && !granted)) return <p className="inspector-label">{label}: {status}</p>;
+  const segmented = choices.length === 2;
+  const confirm = revoking ? 'workspaceConfirmRevoke' : target === 'workspace-full' ? 'workspaceConfirmWrite' : 'workspaceConfirmRead';
   return <>
-    <HStack align="center" wrap="wrap" gap={2}>
-      {choices.some(choice => choice !== workspace.access) && <Button size="sm" label={translate('changeWorkspaceAccess')} isDisabled={disabled}
-        onClick={() => setAction(choices.find(choice => choice === workspace.access) ?? 'choose')} />}
-      {workspace.access !== 'read-only' && <Button size="sm" variant="ghost" label={translate('workspaceRevoke')} isDisabled={disabled}
-        onClick={() => setAction('revoke')} />}
+    <HStack className="workspace-access" align="center" justify="between" wrap="wrap" gap={2} paddingBlockStart={1}>
+      <HStack align="center" wrap="wrap" gap={3}>
+        <p className="inspector-label">{segmented && granted ? label : `${label}: ${status}`}</p>
+        {segmented && <SegmentedControl label={label} value={workspace.access} isDisabled={disabled}
+          onChange={value => setTarget(choices.find(choice => choice === value))}>
+          {choices.map(choice => <SegmentedControlItem key={choice} value={choice} label={translate(`workspace_${choice}`)}
+            icon={choice === workspace.access ? <Icon icon={CheckIcon} /> : undefined} />)}
+        </SegmentedControl>}
+        {choices.length === 1 && choices[0] !== workspace.access &&
+          <Button type="button" size="sm" label={translate('workspaceConfirmRead')} isDisabled={disabled} onClick={() => setTarget(choices[0])} />}
+      </HStack>
+      {granted && <Button type="button" size="sm" variant="ghost" label={translate('workspaceRevoke')} isDisabled={disabled}
+        onClick={() => setTarget('read-only')} />}
     </HStack>
-    <Dialog isOpen={action !== undefined} aria-describedby={description} onOpenChange={open => { if (!open) setAction(undefined); }}>
+    <Dialog width="32rem" isOpen={target !== undefined && !disabled} aria-describedby={target ? description : undefined}
+      onOpenChange={open => { if (!open) setTarget(undefined); }}>
       <DialogHeader title={translate(revoking ? 'workspaceRevokeTitle' : 'workspaceAccessTitle').replace('{agent}', name)} />
-      <VStack className="inspector-workpath" gap={3}>
-        <code dir="ltr">{workspace.path}</code>
-        {!revoking && <RadioList label={translate('workspaceAccess')} value={mode ?? ''} onChange={value => setAction(choices.find(choice => choice === value) ?? 'choose')}>
-          {choices.map(choice => <RadioListItem key={choice} value={choice} label={translate(`workspace_${choice}`)} />)}
-        </RadioList>}
+      {target && <VStack className="inspector-workpath" gap={3} paddingInline={4}>
+        <FolderPath path={workspace.path} />
         <VStack id={description} gap={2}>
           {revoking ? <Text as="p" size="sm">{translate('workspaceRevokeHint')}</Text> : <>
-            {mode && <Text as="p" size="sm">{translate(workspace.harness === 'codex' ? 'workspaceCodex' : `workspaceHint_${mode}`)}</Text>}
+            <Text as="p" size="sm">{translate(workspace.harness === 'codex' ? 'workspaceCodex' : `workspaceHint_${target}`)}</Text>
             <Text as="p" size="sm" color="secondary">{translate('workspaceScope')}</Text>
           </>}
         </VStack>
         <HStack justify="end" wrap="wrap" gap={2}>
-          <Button label={translate('cancel')} onClick={() => setAction(undefined)} />
-          <Button label={translate(confirm)} variant={revoking ? 'destructive' : 'primary'}
-            isDisabled={disabled || !target || target === workspace.access} onClick={() => {
-              if (!disabled && target && target !== workspace.access) change(target);
-              setAction(undefined);
+          <Button type="button" label={translate('cancel')} onClick={() => setTarget(undefined)} />
+          <Button type="button" label={translate(confirm)} variant={revoking ? 'destructive' : 'primary'}
+            isDisabled={disabled || target === workspace.access} onClick={() => {
+              if (!disabled && target !== workspace.access) change(target);
+              setTarget(undefined);
             }} />
         </HStack>
-      </VStack>
+      </VStack>}
     </Dialog>
   </>;
 }

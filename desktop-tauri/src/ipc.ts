@@ -32,6 +32,7 @@ export type ProtectedRequest = (ReadRequest & { snapshot?: boolean })
   | { op: 'mentions'; id: string; query: string }
   | { op: 'read'; id: string; sequence: number }
   | { op: 'save_settings'; id: string; settings: Settings; expected: Settings }
+  | { op: 'open_workspace'; id: string; device_id: string; alias: string; expected_revision: string }
   | { op: 'workspace_access'; id: string; alias: string; expected_revision: string; mode: WorkspaceAccess }
   | { op: 'hide_agent' | 'remove_agent'; id: string }
   | { op: 'start_dm'; agent_id: string };

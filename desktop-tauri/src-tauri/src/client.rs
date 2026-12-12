@@ -93,6 +93,10 @@ impl Client {
             .ok_or_else(|| ClientError::new(400, "invalid_config"))
     }
 
+    pub(crate) fn runtime_directory(&self) -> Option<PathBuf> {
+        self.directory.as_ref()?.canonicalize().ok()
+    }
+
     fn session(&self) -> Option<ipc::Session> {
         self.sessions.as_ref()?.read(self.base.as_deref()?)
     }
