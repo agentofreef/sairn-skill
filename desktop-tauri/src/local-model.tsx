@@ -62,15 +62,36 @@ const needsRefresh = (notice?: string) => notice === 'localModelLoadFailed' || n
 
 type Props = { desktop: Desktop; view: View; t: Translate };
 
-export function LocalModel({ desktop, view, t }: Props) {
+// One cell of the Overview summary strip: the effective model and its status. It opens the full form.
+export function ModelConfigurationCell({ desktop, view, t, onOpen }: Props & { onOpen: () => void }) {
+  const { report, notice } = view.localModel;
+  const missing = report === undefined;
+  useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
+  const model = report?.provider?.model;
+  const tone = !report || report.status === 'unverified' ? 'neutral' : report.status === 'connected' ? 'success' : 'attention';
+  return <button type="button" className="overview-summary-cell" data-cell="model" onClick={onOpen}>
+    <span className="overview-summary-head">
+      <span className="overview-summary-label">{t('localModel')}</span>
+      <span className="overview-summary-dot" data-tone={tone} aria-hidden="true" />
+    </span>
+    <span className="overview-summary-main">
+      <strong className="overview-summary-value overview-summary-model" title={model ?? undefined}>{report ? model ?? t('localModelNotSet') : '—'}</strong>
+      <span className="overview-summary-sub">{report ? t(`localModelStatus_${report.status}`) : t(notice ?? 'localModelLoading')}</span>
+    </span>
+  </button>;
+}
+
+// The full form. `bare` drops the panel frame and heading when a dialog supplies them.
+export function LocalModel({ desktop, view, t, bare = false }: Props & { bare?: boolean }) {
   const { report, pending, notice } = view.localModel;
   const title = useId();
   const missing = report === undefined;
   useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
   const provider = report?.provider ?? report?.manual;
 
-  return <VStack as="section" className="overview-panel model-configuration" gap={4} padding={4} aria-labelledby={title}>
-    <Heading level={2} id={title}>{t('localModel')}</Heading>
+  return <VStack as="section" className={bare ? 'model-configuration' : 'overview-panel model-configuration'} gap={4} padding={4}
+    aria-labelledby={bare ? undefined : title}>
+    {!bare && <Heading level={2} id={title}>{t('localModel')}</Heading>}
     <Text as="p" color="secondary">{t('localModelIntro')}</Text>
     {report ? <dl className="device-facts">
       <dt>{t('localModelEffective')}</dt><dd>{report.provider?.model ?? t('localModelNotSet')}</dd>

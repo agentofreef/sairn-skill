@@ -1604,7 +1604,7 @@ html, body, #root {
 
 .overview-summary-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border: 1px solid var(--sairn-border);
   border-radius: var(--sairn-radius-lg);
   background: var(--sairn-surface-card);
@@ -1629,6 +1629,18 @@ html, body, #root {
 
 .overview-summary-cell + .overview-summary-cell {
   border-inline-start: 1px solid var(--sairn-border);
+}
+
+.overview-summary-cell { min-inline-size: 0; }
+.overview-summary-cell[data-cell="model"] .overview-summary-main { inline-size: 100%; }
+/* A model name is text, not a count: smaller, one line, cut with an ellipsis (full name in the tooltip). */
+.overview-summary-value.overview-summary-model {
+  max-inline-size: 100%;
+  overflow: hidden;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .overview-summary-cell:hover { background: var(--sairn-surface-subtle); }
@@ -2984,8 +2996,12 @@ html, body, #root {
 
 @media (max-width: 40rem) {
   .overview-container { padding: 14px 16px 28px; gap: 14px; }
+  .overview-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-summary-cell:nth-child(odd) { border-inline-start: 0; }
+  .overview-summary-cell:nth-child(n + 3) { border-block-start: 1px solid var(--sairn-border); }
   .overview-summary-cell { padding: 9px 10px; gap: 2px; }
   .overview-summary-value { font-size: 1.0625rem; }
+  .overview-summary-value.overview-summary-model { font-size: 0.875rem; }
   .overview-summary-sub { display: none; }
   .directory-container { padding: 14px 16px 28px; gap: 14px; }
   .directory-toolbar { justify-content: flex-start; }

@@ -17,12 +17,34 @@ const desktop = new Desktop(async () => { throw new Error('Unexpected IPC from s
 const locale = 'en';
 const t = translator(locale);
 
-test('Overview places inline model configuration before summaries and Devices has no duplicate entry', () => {
-  const view = { ...desktop.get(), phase: 'workspace', page: 'home' } as const;
+const overviewModelCell = (report?: LocalModelReport) => {
+  const view = { ...desktop.get(), phase: 'workspace', page: 'home', localModel: report ? { report } : {} } as const;
   const rendered = renderToStaticMarkup(createElement(OverviewWorkspace, { desktop, t, locale, view, chooseLocale() {} }));
-  assert.ok(rendered.indexOf('Model configuration') > rendered.indexOf('overview-title'));
-  assert.ok(rendered.indexOf('Model configuration') < rendered.indexOf('overview-summary-strip'));
+  const strip = rendered.slice(rendered.indexOf('overview-summary-strip'), rendered.indexOf('overview-grid'));
+  return { view, rendered, strip, cell: strip.match(/<button[^>]*data-cell="model"[^>]*>.*?<\/button>/s)?.[0] ?? '' };
+};
+
+test('Overview shows model configuration as one Dashboard summary cell, not an inline form', () => {
+  const provider = { source: 'desktop', format: 'anthropic', base_url: 'https://provider.invalid', model: 'claude-fixture-model' } as const;
+  const { view, rendered, strip, cell } = overviewModelCell({ env_file: '/private/jcode.env', default_model: null, manual: provider, provider, status: 'connected' });
+  assert.equal((strip.match(/class="overview-summary-cell"/g) ?? []).length, 4);
+  assert.match(cell, /Model configuration/);
+  assert.match(cell, /claude-fixture-model/);
+  assert.match(cell, /Last request succeeded/);
+  assert.match(cell, /data-tone="success"/);
+  assert.doesNotMatch(rendered, /Get model list|type="password"|Set the default model and provider/);
   assert.doesNotMatch(renderToStaticMarkup(createElement(Devices, { desktop, t, locale, view })), /Local model|Model configuration/);
+});
+
+test('the model summary cell flags a missing model and stays honest while loading', () => {
+  const { cell } = overviewModelCell({ env_file: '/private/jcode.env', default_model: null, manual: null, provider: null, status: 'model_missing' });
+  assert.match(cell, /Not set/);
+  assert.match(cell, /No model configured/);
+  assert.match(cell, /data-tone="attention"/);
+  const loading = overviewModelCell().cell;
+  assert.match(loading, /Model configuration/);
+  assert.match(loading, /—/);
+  assert.match(loading, /data-tone="neutral"/);
 });
 
 test('inline model configuration keeps the saved model visible, masks keys and requires catalog selection', () => {

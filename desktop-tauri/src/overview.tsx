@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import {
   ArrowRightOnRectangleIcon,
   BellIcon,
@@ -14,7 +15,7 @@ import {
   RectangleStackIcon,
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
-import { LocalModel } from './local-model';
+import { LocalModel, ModelConfigurationCell } from './local-model';
 import { agentPresence, authorization, type Agent, type Presence, type Room } from './model';
 import type { Desktop, View } from './state';
 import { displayRoom, Identity } from './ui';
@@ -86,6 +87,7 @@ function RoomGlyph({ room }: { room: Room }) {
 
 export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: OverviewProps) {
   const [filter, setFilter] = useState<FeedFilter>('all');
+  const [modelOpen, setModelOpen] = useState(false);
 
   const visibleTopics = useMemo(
     () => view.topics.filter(room => !view.denied.has(room.id)).sort((a, b) => b.activity - a.activity),
@@ -214,8 +216,6 @@ export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: Ov
           </section>
         </header>
 
-        <LocalModel desktop={desktop} view={view} t={t} />
-
         <section className="overview-summary-strip" aria-label={t('home')}>
           <button
             type="button"
@@ -287,7 +287,14 @@ export function OverviewWorkspace({ desktop, view, t, locale, chooseLocale }: Ov
               </span>
             </span>
           </button>
+
+          <ModelConfigurationCell desktop={desktop} view={view} t={t} onOpen={() => setModelOpen(true)} />
         </section>
+
+        <Dialog isOpen={modelOpen} onOpenChange={setModelOpen} purpose="form" width={560}>
+          <DialogHeader title={t('localModel')} onOpenChange={setModelOpen} />
+          {modelOpen && <LocalModel desktop={desktop} view={view} t={t} bare />}
+        </Dialog>
 
         <section className="overview-grid">
           <section className="overview-panel overview-feed-panel">
