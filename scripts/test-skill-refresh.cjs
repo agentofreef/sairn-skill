@@ -91,7 +91,7 @@ function fixtureHash(name, version) {
   return digest.digest('hex');
 }
 
-function copyFixture(context, { global = false, shared = false, ref = null } = {}) {
+function copyFixture(context, { global = false, shared = false, ref = null, stale = '.claude' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(join(os.tmpdir(), 'sairn refresh ')));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = global ? root : join(root, 'unrelated-home');
@@ -112,7 +112,7 @@ function copyFixture(context, { global = false, shared = false, ref = null } = {
       fs.writeFileSync(join(dir, 'SKILL.md'), '# hi\n');
       if (name === 'sairn-init') {
         fs.mkdirSync(join(dir, 'scripts'));
-        fs.writeFileSync(join(dir, 'scripts', 'release-pin.json'), pinJson(agent === '.agents' ? '0.2.67' : '0.2.66'));
+        fs.writeFileSync(join(dir, 'scripts', 'release-pin.json'), pinJson(agent === stale ? '0.2.66' : '0.2.67'));
       }
     }
   }
@@ -132,9 +132,10 @@ function copyFixture(context, { global = false, shared = false, ref = null } = {
     writeLock();
     return { status: 0, stdout: JSON.stringify(installed) };
   };
+  const history = { ['d'.repeat(40)]: { 'sairn-init': fixtureHash('sairn-init', '0.2.66') } };
   const start = (runner = run, dir = scriptDir) => refreshStage({ env: {}, run: runner },
-    { scriptDir: dir, home, execPath: node, exists: () => true });
-  return { root, home, folder, lock, writeLock, scriptDir, calls, run, start };
+    { scriptDir: dir, home, execPath: node, exists: () => true, history });
+  return { root, home, folder, lock, writeLock, scriptDir, calls, run, start, history };
 }
 
 test('a project refresh repairs the Claude copy even when the shared Skill and lock are current', context => {
@@ -146,6 +147,111 @@ test('a project refresh repairs the Claude copy even when the shared Skill and l
   assert.deepEqual(target.args.slice(1), ['--yes', 'skills@1.10.1', 'add', 'agentofreef/sairn-skill', '--agent', 'claude-code', '--skill', 'sairn', 'sairn-init', '-y', '--json']);
   assert.equal(JSON.parse(fs.readFileSync(join(fixture.scriptDir, 'release-pin.json'))).version, '0.2.67');
   assert.equal(fixture.calls.some(call => call.args.includes('sairn-update') || call.args.includes('sairn-artifact')), false);
+});
+
+test('either installer can refresh a verified older copy without changing the branch or scope', context => {
+  const agents = ['.agents', '.claude'];
+  for (const stale of agents) for (const active of agents) for (const ref of [null, 'release-test']) {
+    const fixture = copyFixture(context, { shared: true, stale, ref });
+    const scripts = agent => join(fixture.folder('sairn-init', agent), 'scripts');
+    const stage = fixture.start(fixture.run, scripts(active));
+    assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1', `stale=${stale}, active=${active}, ref=${ref}`);
+    assert.equal(fixture.calls.length, 2);
+    for (const call of fixture.calls) {
+      assert.equal(call.options.cwd, fixture.root);
+      assert.equal(call.args[4], 'agentofreef/sairn-skill' + (ref ? `#${ref}` : ''));
+      assert.deepEqual(call.args.slice(7), ['--skill', 'sairn', 'sairn-init', '-y', '--json']);
+    }
+    for (const agent of agents) assert.equal(fs.readFileSync(join(scripts(agent), 'release-pin.json'), 'utf8'), pinJson('0.2.67'));
+  }
+});
+
+test('an edited installer never authorizes a write, even if it is running or has a known older pin', context => {
+  for (const edited of ['.agents', '.claude']) for (const active of ['.agents', '.claude']) {
+    const fixture = copyFixture(context, { shared: true });
+    const file = join(fixture.folder('sairn-init', edited), 'SKILL.md');
+    fs.writeFileSync(file, 'local installer notes');
+    const stage = fixture.start(fixture.run, join(fixture.folder('sairn-init', active), 'scripts'));
+    assert.equal(stage.report?.Reason, 'copy-source');
+    assert.equal(stage.report.Agent, edited === '.agents' ? 'codex' : 'claude-code');
+    assert.equal(stage.report.Skill, 'sairn-init');
+    assert.ok(stage.report.Detail.includes(`${edited}/skills/sairn-init`));
+    assert.equal(fixture.calls.length, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'local installer notes');
+  }
+});
+
+test('a lower pin alone is not sufficient to replace a copy', context => {
+  const fixture = copyFixture(context, { shared: true });
+  const scriptDir = join(fixture.folder('sairn-init', '.agents'), 'scripts');
+  const stage = refreshStage({ run: fixture.run }, { scriptDir, home: fixture.home, execPath: node, exists: () => true });
+  assert.equal(stage.report?.Reason, 'copy-source');
+  assert.equal(fixture.calls.length, 0);
+});
+
+test('a sibling must match the lock or the verified snapshot of its older installer', context => {
+  for (const ref of [null, 'candidate']) for (const sameSnapshot of [true, false]) {
+    const fixture = copyFixture(context, { shared: true, ref });
+    const file = join(fixture.folder('sairn'), 'SKILL.md');
+    fs.writeFileSync(file, 'legacy');
+    const hash = createHash('sha256').update('SKILL.md\x006\x00legacy').digest('hex');
+    fixture.history['d'.repeat(40)].sairn = sameSnapshot ? hash : 'a'.repeat(64);
+    fixture.history['e'.repeat(40)] = { 'sairn-init': 'f'.repeat(64), sairn: hash };
+    const stage = fixture.start((...args) => {
+      fs.writeFileSync(file, '# hi\n');
+      return fixture.run(...args);
+    }, join(fixture.folder('sairn-init', '.agents'), 'scripts'));
+    if (sameSnapshot) assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1');
+    else {
+      assert.equal(stage.report?.Skill, 'sairn');
+      assert.equal(fixture.calls.length, 0);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'legacy');
+    }
+  }
+});
+
+test('a global Git lock verifies both versions locally and reports an edited installer before its older siblings', context => {
+  for (const edited of [false, true]) {
+    const fixture = copyFixture(context, { shared: true, global: true, ref: 'candidate' });
+    const commit = 'a'.repeat(40);
+    fixture.history[commit] = {};
+    for (const [name, entry] of Object.entries(fixture.lock.skills)) {
+      fixture.history[commit][name] = entry.skillFolderHash;
+      entry.skillFolderHash = 'b'.repeat(40);
+      entry.commit = commit;
+    }
+    fixture.writeLock();
+    const sibling = join(fixture.folder('sairn'), 'SKILL.md');
+    fs.writeFileSync(sibling, 'legacy');
+    fixture.history['d'.repeat(40)].sairn = createHash('sha256').update('SKILL.md\x006\x00legacy').digest('hex');
+    if (edited) fs.appendFileSync(join(fixture.folder('sairn-init'), 'SKILL.md'), 'local edits');
+    const stage = fixture.start((file, args, options) => {
+      assert.equal(options.cwd, fixture.home);
+      assert.ok(args.includes('--global'));
+      fs.writeFileSync(sibling, '# hi\n');
+      return fixture.run(file, args, options);
+    }, join(fixture.folder('sairn-init', '.agents'), 'scripts'));
+    if (edited) {
+      assert.equal(stage.report?.Skill, 'sairn-init');
+      assert.equal(stage.report.Agent, 'claude-code');
+      assert.equal(fixture.calls.length, 0);
+      assert.equal(fs.readFileSync(sibling, 'utf8'), 'legacy');
+    } else {
+      assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1');
+      assert.equal(fixture.calls.length, 2);
+    }
+  }
+});
+
+test('the shared entry can refresh a verified older global Claude copy without adding optional Skills', context => {
+  const fixture = copyFixture(context, { shared: true, global: true, ref: 'candidate' });
+  const stage = fixture.start(fixture.run, join(fixture.folder('sairn-init', '.agents'), 'scripts'));
+  assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1');
+  assert.equal(fixture.calls.length, 2);
+  for (const { args, options } of fixture.calls) {
+    assert.equal(options.cwd, fixture.home);
+    assert.deepEqual(args.slice(7), ['--skill', 'sairn', 'sairn-init', '--global', '-y', '--json']);
+  }
 });
 
 test('global Claude-only installs retain the explicit release ref and do not add a shared copy', context => {

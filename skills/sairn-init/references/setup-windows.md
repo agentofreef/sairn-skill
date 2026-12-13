@@ -46,7 +46,9 @@ After refreshing, the helper compares the version in the refreshed release pin w
 
 ### Repair an older Claude Code copy
 
-A standalone `.claude/skills` folder is not a link to `.agents/skills`. Older updaters can refresh the shared copy and leave Claude Code running the old updater. The new helper targets existing copies in the original scope, checks the files written, and respects the recorded source and branch. It does not add missing optional Skills.
+A standalone `.claude/skills` folder is not a link to `.agents/skills`. Older updaters can refresh the shared copy and leave Claude Code running the old updater. The new helper checks both independent copies before writing. It can refresh a known, unmodified older copy on either side, preserving the recorded scope and branch without adding optional Skills. A version number alone is not enough to verify a copy.
+
+If the updater cannot verify a Skill, report the folder it names. Preserve local edits and confirm the original source before retrying. Do not delete the lock or force a reinstall over an edited copy. An older updater without these checks may still need the one-time repair below.
 
 If **only Skill refresh failed** and you confirmed the old standalone copy came from the official default branch, you can restore the updater once. In the original project root (the folder containing `skills-lock.json`), run the following for an installation with the two original Skills:
 

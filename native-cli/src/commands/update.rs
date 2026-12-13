@@ -335,6 +335,24 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
         } else if body["Reason"] == "copy-reference" {
             "Could not verify the official SAIRN Skill source for the installed version. Check the connection and the recorded version. The installed Skills and suite were not replaced."
         } else if body["Reason"] == "copy-source" {
+            if let (
+                Some(agent @ ("claude-code" | "codex")),
+                Some(skill @ ("sairn-init" | "sairn" | "sairn-update" | "sairn-artifact")),
+            ) = (body["Agent"].as_str(), body["Skill"].as_str())
+            {
+                let folder = if agent == "claude-code" {
+                    ".claude"
+                } else {
+                    ".agents"
+                };
+                return Err(Error::new(
+                    7,
+                    "skill_refresh_failed",
+                    format!(
+                        "Could not verify {folder}/skills/{skill}. Back up any local edits and check the original Skill source before retrying. The suite was not replaced."
+                    ),
+                ));
+            }
             "Could not match the Claude Code and shared copies to one SAIRN installation. Check for local changes, conflicting project and global locks, or a different source. The suite was not replaced."
         } else if let (Some(local), Some(remote)) = (
             body["LocalPinVersion"]
@@ -582,6 +600,18 @@ mod tests {
     fn reports_copy_mismatches_without_repeating_installer_output() {
         for (fields, reason) in [
             (json!({"Reason":"copy-source"}), "Claude Code"),
+            (
+                json!({"Reason":"copy-source","Agent":"claude-code","Skill":"sairn-init"}),
+                ".claude/skills/sairn-init",
+            ),
+            (
+                json!({"Reason":"copy-source","Agent":"codex","Skill":"sairn"}),
+                ".agents/skills/sairn",
+            ),
+            (
+                json!({"Reason":"copy-source","Agent":"codex","Skill":"../secret"}),
+                "Claude Code",
+            ),
             (
                 json!({"Reason":"copy-reference"}),
                 "official SAIRN Skill source",

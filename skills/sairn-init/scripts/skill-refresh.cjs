@@ -13,6 +13,7 @@ const { createHash } = require('node:crypto');
 const { samePath } = require('./windows-host.cjs');
 const { readPin } = require('./release-pin.cjs');
 const { curl, pick, proxyVariables } = require('./windows-release.cjs');
+const skillHistory = require('./skill-history.json');
 
 const skillsCli = 'skills@1.10.1';
 const repository = 'agentofreef/sairn-skill';
@@ -56,49 +57,61 @@ function officialEntry(entry, name) {
     (entry.ref == null || (typeof entry.ref === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(entry.ref)));
 }
 
-function previousSource(scriptDir, other) {
+function installerCopy(dir) {
+  const installer = path.join(dir, 'sairn-init');
+  if (!standalone(installer)) return {};
+  const hash = installedHash(installer);
+  if (!hash) return {};
   try {
-    const local = readPin(path.join(scriptDir, 'release-pin.json'));
-    const shared = readPin(path.join(other, 'sairn-init', 'scripts', 'release-pin.json'));
-    if (newer(shared.version, local.version)) return `source-v${local.version}`;
-  } catch {}
-  return null;
+    return { hash, version: readPin(path.join(installer, 'scripts', 'release-pin.json')).version };
+  } catch { return { hash }; }
 }
 
-function copyPlan(scriptDir, scope, home = os.homedir(), references = []) {
+function copyPlan(scriptDir, scope, home = os.homedir(), history = skillHistory) {
   const root = path.resolve(scriptDir, '../../../..');
   const claude = path.join(root, '.claude', 'skills');
   const shared = path.join(root, '.agents', 'skills');
   const active = path.dirname(path.dirname(scriptDir));
-  if (!samePath(active, claude) && !samePath(active, shared)) return null;
-  if (samePath(active, shared) && !standalone(path.join(claude, 'sairn-init'))) return null;
+  if (!samePath(active, claude) && !samePath(active, shared)) return {};
+  if (samePath(active, shared) && !standalone(path.join(claude, 'sairn-init'))) return {};
   const global = scope.flag === '--global';
   const globalLock = path.join(root, '.agents', '.skill-lock.json');
   const file = global ? globalLock : path.join(root, 'skills-lock.json');
   const entries = readLock(file);
   if (!samePath(root, scope.cwd) || !officialEntry(entries['sairn-init'], 'sairn-init') ||
-      !standalone(path.join(active, 'sairn-init'))) return [];
+      !standalone(path.join(active, 'sairn-init'))) return unknownCopy();
   if (samePath(root, home)) {
     const other = readLock(global ? path.join(root, 'skills-lock.json') : globalLock);
-    if (skillNames.some(name => other[name] && entries[name])) return [];
+    if (skillNames.some(name => other[name] && entries[name])) return unknownCopy();
   }
   const groups = new Map();
-  const otherDir = samePath(active, claude) ? shared : claude;
-  for (const [dir, agent] of [[claude, 'claude-code'], [shared, 'codex']]) {
+  const invalid = [];
+  const references = [];
+  const local = installerCopy(claude);
+  const common = installerCopy(shared);
+  for (const [dir, agent, installer, peer] of [[claude, 'claude-code', local, common], [shared, 'codex', common, local]]) {
+    const older = installer.version && peer.version && newer(peer.version, installer.version);
+    const snapshot = older && Object.values(history).find(record => record['sairn-init'] === installer.hash);
     for (const name of skillNames) {
       const entry = entries[name];
       const folder = path.join(dir, name);
       if (!officialEntry(entry, name) || !standalone(folder)) continue;
-      const original = samePath(active, dir);
-      if (!original || name !== 'sairn-init') {
-        const hash = installedHash(folder);
-        if (!hash) return [];
-        if (hash !== (global ? entry.skillFolderHash : entry.computedHash)) {
-          const previous = original && !entry.ref && standalone(path.join(otherDir, 'sairn-init')) && previousSource(scriptDir, otherDir);
-          const commit = global && /^[a-f0-9]{40}$/.test(entry.skillFolderHash) && /^[a-f0-9]{40}$/.test(entry.commit) && entry.commit;
-          if (!commit && !previous) return [];
-          references.push({ name, hash, commit, previous });
+      const hash = name === 'sairn-init' ? installer.hash : installedHash(folder);
+      const locked = global ? entry.skillFolderHash : entry.computedHash;
+      const commit = global && /^[a-f0-9]{40}$/.test(locked) && /^[a-f0-9]{40}$/.test(entry.commit) ? entry.commit : null;
+      if (!hash || (!commit && !/^[a-f0-9]{64}$/.test(locked))) {
+        invalid.push({ agent, name });
+        continue;
+      }
+      const expected = commit ? history[commit]?.[name] : locked;
+      if (hash !== expected && hash !== snapshot?.[name]) {
+        const previous = older && name !== 'sairn-init' && !snapshot?.[name] && !entry.ref && `source-v${installer.version}`;
+        const remote = expected ? null : commit;
+        if (!remote && !previous) {
+          invalid.push({ agent, name });
+          continue;
         }
+        references.push({ agent, name, hash, commit: remote, previous });
       }
       const source = entry.ref ? `${repository}#${entry.ref}` : repository;
       const key = `${agent}:${source}:${entry.installMode ?? ''}`;
@@ -106,8 +119,10 @@ function copyPlan(scriptDir, scope, home = os.homedir(), references = []) {
       groups.get(key).names.push(name);
     }
   }
-  return [...groups.values()].map(group => ({ ...group, args: ['add', group.source, '--agent', group.agent, '--skill',
+  if (invalid.length) return unknownCopy(invalid);
+  const targets = [...groups.values()].map(group => ({ ...group, args: ['add', group.source, '--agent', group.agent, '--skill',
     ...group.names, ...(global ? ['--global'] : []), ...(group.copy ? ['--copy'] : []), '-y', '--json'] }));
+  return { groups: targets, references };
 }
 
 function installedHash(dir) {
@@ -192,16 +207,22 @@ function referenceHashes(ctx, ref, names, options) {
   finally { if (!result?.timedOut) fs.rmSync(cwd, { recursive: true, force: true }); }
 }
 
-function unknownCopy() {
+function unknownCopy(copies = []) {
+  const { agent, name } = copies.find(copy => copy.name === 'sairn-init') ?? copies[0] ?? {};
+  if (agent && name) {
+    const folder = agent === 'claude-code' ? '.claude' : '.agents';
+    return { report: { Status: 'skill-refresh-failed', Reason: 'copy-source', Agent: agent, Skill: name,
+      Detail: `Could not verify ${folder}/skills/${name}. Back up any local edits and check the original Skill source before retrying. The suite was not replaced.` } };
+  }
   return { report: { Status: 'skill-refresh-failed', Reason: 'copy-source',
     Detail: 'Cannot match the Claude Code and shared Skill copies to one SAIRN installation. Check for local changes or conflicting project and global locks before updating.' } };
 }
 
-function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill, ...options } = {}) {
+function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill, history, ...options } = {}) {
   const scope = skillScope(scriptDir, undefined, home);
-  let pending = [];
-  const groups = copyPlan(scriptDir, scope, home, pending);
-  if (groups?.length === 0) return unknownCopy();
+  const { groups, references = [], report } = copyPlan(scriptDir, scope, home, history);
+  if (report) return { report };
+  let pending = references;
   const refs = [...pending.map(check => check.commit), ...pending.map(check => check.previous)];
   for (const ref of new Set(refs.filter(Boolean))) {
     const applies = check => check.commit === ref || check.previous === ref;
@@ -212,7 +233,7 @@ function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill
       Detail: `Could not verify the official SAIRN Skill source at ${ref}. ${reference.detail || 'Check the connection and the recorded version.'}` } };
     pending = pending.filter(check => !applies(check) || reference.hashes.get(check.name) !== check.hash);
   }
-  if (pending.length) return unknownCopy();
+  if (pending.length) return unknownCopy(pending);
   const hashes = new Map();
   let detail;
   for (const group of groups ?? [null]) {
@@ -242,8 +263,8 @@ function freshnessStage(ctx, { scriptDir = __dirname, home, probe = probeFreshne
   const { state, remoteVersion } = probe(ctx, local.version);
   if (state !== 'stale') return { freshness: state };
   const scope = skillScope(scriptDir, undefined, home);
-  const groups = copyPlan(scriptDir, scope, home);
-  if (groups?.length === 0) return unknownCopy();
+  const { groups, report } = copyPlan(scriptDir, scope, home);
+  if (report) return { report };
   const active = path.dirname(path.dirname(scriptDir));
   const group = groups?.find(target => samePath(target.dir, active) && target.names.includes('sairn-init'));
   const detail = group?.ref ? 'The selected branch or tag still points to an older release. Reinstalling the same ref may not advance it.'
@@ -251,4 +272,4 @@ function freshnessStage(ctx, { scriptDir = __dirname, home, probe = probeFreshne
   return { report: failed(scope, { LocalPinVersion: local.version, RemoteVersion: remoteVersion, Pinned: Boolean(group?.ref), Detail: detail }, group) };
 }
 
-module.exports = { skillScope, refreshSkill, refreshStage, probeFreshness, freshnessStage, refreshed };
+module.exports = { skillScope, installedHash, refreshSkill, refreshStage, probeFreshness, freshnessStage, refreshed };
