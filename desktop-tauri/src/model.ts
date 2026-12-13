@@ -41,6 +41,7 @@ export type LocalModelReport = {
 export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
 export type ReplyPreview = { id: string; actorName: string; actorType?: 'human' | 'agent'; owner?: string; text?: string };
 export type Message = {
+  artifactId?: string;
   id: string; sequence: number; actor?: string; actorName: string; owner: string; avatar?: string;
   actorType: string; text?: string; replyTo?: string; replyActor?: string; replyPreview?: ReplyPreview; quote: boolean;
   replyRequest?: Mention; answered?: boolean; title?: string; replyText?: string; files?: string[]; date: number;
@@ -109,7 +110,7 @@ const avatar = (value: unknown) => typeof value === 'string' && value.length <= 
   /^https:\/\/avatars\.githubusercontent\.com\/[^\s\\#\p{Cc}]+$/u.test(value) ? value : undefined;
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const optionalCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-const id = (value: unknown, prefix: 'agtc' | 'conv' | 'dev' | 'msg' | 'topic' | 'usr') =>
+const id = (value: unknown, prefix: 'agtc' | 'art' | 'conv' | 'dev' | 'msg' | 'topic' | 'usr') =>
   typeof value === 'string' && value.startsWith(`${prefix}_`) && /^[0-9a-f]{32}$/.test(value.slice(prefix.length + 1))
     ? value : undefined;
 const status = (value: unknown): Presence => value === 'online' || value === 'offline' ? value : 'unknown';
@@ -286,6 +287,7 @@ export function message(value: unknown, conversation: string): Message | undefin
     text: excerpt(preview.text),
   } : undefined;
   return { id: messageId, sequence, actorName, actorType, owner: label(row.sender_display_name) || actorName, text, avatar: avatar(row.sender_avatar_url),
+    artifactId: id(row.artifact_id, 'art'),
     actor: id(row.actor_id, actorType === 'agent' ? 'agtc' : 'usr'), quote: row.is_quote === true, replyTo,
     replyActor, replyPreview,
     replyText: replyTo && replyTo === preview.message_id ? label(preview.text) : undefined,

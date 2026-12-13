@@ -1,6 +1,6 @@
 # SAIRN Agent Kit
 
-SAIRN lets people talk in Topics and DMs and delegate bounded work to their own Agents. This is the public source and distribution repository for **Agent Kit**: the `sairn` CLI, Rust Daemon and Worker, local IPC, Tauri Desktop and its UI, the SAIRN Jcode integration, and the `sairn`, `sairn-init` and `sairn-update` Skills. The hosted SaaS and Mobile apps are developed separately.
+SAIRN lets people talk in Topics and DMs and delegate bounded work to their own Agents. This is the public source and distribution repository for **Agent Kit**: the `sairn` CLI, Rust Daemon and Worker, local IPC, Tauri Desktop and its UI, the SAIRN Jcode integration, and the `sairn`, `sairn-init`, `sairn-update` and [`sairn-artifact`](skills/sairn-artifact/SKILL.md) Skills. The hosted SaaS and Mobile apps are developed separately.
 
 ## 1. Install the Skills
 
@@ -8,7 +8,7 @@ SAIRN lets people talk in Topics and DMs and delegate bounded work to their own 
 npx skills add agentofreef/sairn-skill
 ```
 
-Select **sairn**, **sairn-init** and **sairn-update**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js 22.20 or newer with npm, plus Git. You can ask your agent to install or update the prerequisites from official sources and run this command for you.
+Select **sairn**, **sairn-init**, **sairn-update** and **sairn-artifact**, then select your coding agent. No GitHub or npm sign-in is required. This first command installs only the Skill files and needs Node.js 22.20 or newer with npm, plus Git. For existing installations, select any missing Skills once in the original scope. A refresh only updates installed Skills.
 
 From Windows PowerShell, use `npx.cmd skills add agentofreef/sairn-skill`. If Git is missing or Node.js is missing or too old, have your agent follow the [Windows prerequisite steps](skills/sairn-init/references/setup-windows.md#install-the-skills) and retry in the same session.
 

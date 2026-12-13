@@ -65,6 +65,20 @@ enum Operation {
     Logout,
     Sync,
     Account,
+    Artifact {
+        id: String,
+    },
+    ArtifactVote {
+        id: String,
+        document_revision: u32,
+        choice: u8,
+        key: String,
+    },
+    ArtifactCalculate {
+        id: String,
+        document_revision: u32,
+        quantity: u32,
+    },
     Topics {
         id: Option<String>,
     },
@@ -701,6 +715,37 @@ impl Desktop {
             .ok_or_else(changed)?;
         match operation {
             Account => account(client.request("GET", "/v1/me", snapshot, None).await?),
+            Artifact { id } => {
+                let route = format!("/v1/artifacts/{}", checked_id(&id, "art_")?);
+                client.request("GET", &route, false, None).await
+            }
+            ArtifactVote {
+                id,
+                document_revision,
+                choice,
+                key,
+            } => {
+                if choice >= 12 || document_revision == 0 {
+                    return Err(invalid());
+                }
+                let route = format!("/v1/artifacts/{}/actions", checked_id(&id, "art_")?);
+                let body = json!({"action":"vote", "revision":document_revision, "choice":choice});
+                client
+                    .send_message_with_key(&route, body, checked_id(&key, "")?)
+                    .await
+            }
+            ArtifactCalculate {
+                id,
+                document_revision,
+                quantity,
+            } => {
+                if quantity > 1_000_000 || document_revision == 0 {
+                    return Err(invalid());
+                }
+                let route = format!("/v1/artifacts/{}/actions", checked_id(&id, "art_")?);
+                let body = json!({"action":"calculate", "revision":document_revision, "quantity":quantity});
+                client.request("POST", &route, false, Some(body)).await
+            }
             Topics { id: Some(id) } => {
                 client
                     .request("GET", &Kind::Topic.route(&id)?, false, None)

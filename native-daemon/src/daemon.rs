@@ -729,7 +729,7 @@ async fn serve_locked(directory: PathBuf) -> Result<(), Box<dyn std::error::Erro
         projection,
         remote,
         agents: Agents::new(directory),
-        info: json!({"version": VERSION, "protocol":1, "instance":uuid::Uuid::new_v4().to_string(), "pid":std::process::id(), "managed_enrollment":MANAGED_ENROLLMENT}),
+        info: json!({"version": VERSION, "protocol":1, "instance":uuid::Uuid::new_v4().to_string(), "pid":std::process::id(), "managed_enrollment":MANAGED_ENROLLMENT, "grant_start_guard":true}),
         wake: Notify::new(),
         scheduled: Mutex::new(HashMap::new()),
     });
@@ -1234,6 +1234,24 @@ async fn proxy(
         request.method.clone(),
         format!("{base}{}", request.uri.path_and_query().unwrap()),
     );
+    if request.headers.contains_key(ipc::GRANT_START) {
+        let segments: Vec<_> = request.uri.path().split('/').collect();
+        let stamp = single(&request.headers, ipc::GRANT_START)
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok());
+        if request.method != Method::POST
+            || !profile.is_some_and(|profile| profile.actor == "agent")
+            || !matches!(
+                segments.as_slice(),
+                ["", "v1", "dm" | "topics", _, "messages"]
+            )
+        {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "invalid_grant_target"));
+        }
+        upstream = upstream.header(
+            ipc::GRANT_START,
+            stamp.ok_or_else(|| Failure::new(StatusCode::BAD_REQUEST, "invalid_grant_start"))?,
+        );
+    }
     for name in [
         "accept",
         "accept-encoding",

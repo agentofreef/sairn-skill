@@ -25,6 +25,7 @@ use std::{
 };
 use url::form_urlencoded;
 
+mod artifact;
 mod invite;
 mod model_status;
 mod topic;
@@ -37,6 +38,7 @@ const COMMAND_NAME: &str = env!("CARGO_BIN_NAME");
 
 #[derive(Clone, Copy)]
 enum Action {
+    Artifact(&'static str),
     Version,
     Update,
     Info,
@@ -79,6 +81,7 @@ impl Action {
             && !matches!(
                 self,
                 Self::Version
+                    | Self::Artifact(_)
                     | Self::Update
                     | Self::Workspace
                     | Self::Info
@@ -101,6 +104,7 @@ struct Spec {
 impl Spec {
     fn summary(&self) -> &'static str {
         match self.action {
+            Action::Artifact(summary) => summary,
             Action::Version => "Print the installed CLI version.",
             Action::Update => "Update the SAIRN Skills, CLI, Daemon, Worker and Desktop.",
             Action::Doctor => "Check API readiness through the local Daemon.",
@@ -172,6 +176,78 @@ const LOCAL_MODEL: &str = "/local/v1/model";
 const COMMANDS: &[Spec] = &[
     command("version", "", "", Action::Version),
     command("update", "", "check", Action::Update),
+    command(
+        "artifact capabilities",
+        "",
+        "",
+        Action::Artifact("Discover supported blocks, limits and actions."),
+    ),
+    command(
+        "artifact validate",
+        "",
+        "body-file=FILE",
+        Action::Artifact("Validate a document with the configured SaaS without publishing it."),
+    ),
+    command(
+        "artifact create",
+        "",
+        "body-file=FILE topic-id=TOPIC_ID recipient=USER_ID conversation-id=AGENT_DM_ID visibility=public|private reply-to=MESSAGE_ID grant-start=TIMESTAMP idempotency-key=KEY",
+        Action::Artifact("Publish a document in exactly one Topic, DM or Post."),
+    ),
+    command(
+        "artifact list",
+        "",
+        "topic-id=TOPIC_ID conversation-id=DM_ID posts cursor=CURSOR limit=N",
+        Action::Artifact("Filter a page of Topic history, DM history or Posts for artifacts."),
+    ),
+    command(
+        "artifact show",
+        "ARTIFACT_ID",
+        "",
+        Action::Artifact("Read a report, calculator or poll without a browser."),
+    ),
+    command(
+        "artifact inspect",
+        "ARTIFACT_ID",
+        "",
+        Action::Artifact("Inspect the current document, state, allowed actions and revision."),
+    ),
+    command(
+        "artifact actions",
+        "ARTIFACT_ID",
+        "",
+        Action::Artifact("Show callable actions and parameter limits."),
+    ),
+    command(
+        "artifact invoke",
+        "ARTIFACT_ID ACTION",
+        "revision=N quantity=N choice=INDEX idempotency-key=KEY",
+        Action::Artifact("Calculate a total or submit an authorized vote."),
+    ),
+    command(
+        "artifact export",
+        "ARTIFACT_ID",
+        "",
+        Action::Artifact("Export document JSON without votes, grants or identities."),
+    ),
+    command(
+        "artifact history",
+        "ARTIFACT_ID",
+        "cursor=CURSOR",
+        Action::Artifact("Read document revisions as an authorized editor."),
+    ),
+    command(
+        "artifact update",
+        "ARTIFACT_ID",
+        "revision=N body-file=FILE idempotency-key=KEY",
+        Action::Artifact("Replace an editable document at the expected revision."),
+    ),
+    command(
+        "artifact delete",
+        "ARTIFACT_ID",
+        "revision=N idempotency-key=KEY yes",
+        Action::Artifact("Withdraw an artifact; the parent's original text remains."),
+    ),
     command("doctor", "", "", Action::Doctor),
     command("runtime info", "", "state-dir=DIR", Action::Info),
     command(
@@ -318,7 +394,9 @@ pub(crate) fn run(arguments: &[String], style: &mut Style) -> Result<Reply> {
             if help_only {
                 continue;
             }
-            if matches!(spec.action, Action::Api) && !style.prompt {
+            if (matches!(spec.action, Action::Api) || spec.name == "artifact export")
+                && !style.prompt
+            {
                 style.json = true;
             }
             return invoke(spec, &arguments[index + 1..], *style);
@@ -366,6 +444,7 @@ fn help(group: &str) -> Reply {
             let _ = writeln!(text, "  --{option}{qualifier}");
         }
         let description = match spec.action {
+            Action::Artifact(_) => artifact::help(spec.name),
             Action::Update => update::HELP,
             Action::OperatorRead("/local/v1/bindings") => {
                 "For the configured API origin, not filtered by Human. No bearer is sent."
@@ -556,6 +635,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     let mut snapshot = None;
     let mut enrollment = None;
     let mut call = match spec.action {
+        Action::Artifact(_) => artifact::call(spec.name, &operands, &options)?,
         Action::Version | Action::Workspace | Action::Update => unreachable!(),
         Action::Info => Call::new(Method::GET, "/local/v1/info", Wire::Json),
         Action::OperatorRead(route) => Call::new(Method::GET, route, Wire::Json),
@@ -653,7 +733,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                     spec.action,
                     Action::Doctor | Action::OperatorRead(_) | Action::Login
                 ),
-                mode,
+                mode || call.grant_start.is_some(),
             )
             .map_err(|error| registration(error, "sign_in"))?,
         )
@@ -700,6 +780,13 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             let Some(scope) = scope else {
                 return Ok(Reply::Json(info));
             };
+            if call.grant_start.is_some() && info["grant_start_guard"] != true {
+                return Err(Error::new(
+                    1,
+                    "daemon_incompatible",
+                    "This Daemon cannot guard the grant generation. Update the SAIRN Agent Kit before sending.",
+                ));
+            }
             if matches!(spec.action, Action::Login) {
                 return crate::login::run(&mut daemon, &scope, call, style).await;
             }
@@ -758,6 +845,11 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             } else {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {
+                    Action::Artifact(_) => {
+                        let value = reply.into_json()?;
+                        artifact::confirm(spec.name, &operands, &options, &value)?;
+                        artifact::present(spec.name, value, style.json)?
+                    }
                     Action::ManagedAgent(ACCESS_AGENT) => {
                         let mut value = reply.into_json()?;
                         if value != json!({"id":managed_slug(&options)?,"workspace_access":workspace::change_mode(&options)?}) {
@@ -1327,6 +1419,9 @@ fn cached_history(
                 "{}",
                 item["payload"]["text"].as_str().unwrap_or("")
             );
+            if let Some(id) = some_text(&item["artifact_id"]) {
+                let _ = writeln!(messages, "Artifact: {id}");
+            }
             if let Some(attachments) = item["attachments"].as_array() {
                 for attachment in attachments {
                     let _ = writeln!(

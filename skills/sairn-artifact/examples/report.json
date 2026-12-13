@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "title": "Saturday book club",
+  "summary": "12 of 16 seats are reserved. Four remain available.",
+  "blocks": [
+    {"type": "metric", "label": "Available seats", "value": "4"},
+    {"type": "bar", "label": "Reserved", "percent": 75},
+    {"type": "text", "value": "Please bring your own copy of the book."}
+  ]
+}

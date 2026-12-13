@@ -25,6 +25,9 @@ export type LocalModelRequest = { op: 'local_model' } | { op: 'check_local_model
 };
 export type ListModelsRequest = { op: 'list_local_models'; connection: ModelConnection };
 export type ProtectedRequest = (ReadRequest & { snapshot?: boolean })
+  | { op: 'artifact'; id: string }
+  | { op: 'artifact_vote'; id: string; document_revision: number; choice: number; key: string }
+  | { op: 'artifact_calculate'; id: string; document_revision: number; quantity: number }
   | SendRequest | TopicRead | TopicPublish | LocalModelRequest | ListModelsRequest
   | { op: 'inbox'; cursor?: string }
   | { op: 'topics'; id: string }

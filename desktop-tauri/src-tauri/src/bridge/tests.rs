@@ -172,6 +172,43 @@ fn unix_snapshot_uses_the_pinned_human_and_exposes_only_the_rendered_profile() {
 
 #[cfg(unix)]
 #[test]
+fn artifact_vote_uses_the_pinned_human_and_a_separate_document_revision() {
+    const ID: &str = "art_0123456789abcdef0123456789abcdef";
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture_old");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let revision = desktop.session_revision().unwrap().unwrap();
+    let runtime = runtime();
+    let vote = |id: &str, choice: u8| {
+        request(
+            json!({"op":"artifact_vote","id":id,"choice":choice,"key":TOPIC_KEY,"document_revision":2,"revision":revision}),
+        )
+    };
+    for invalid in [vote("../me", 1), vote(ID, 12)] {
+        assert_eq!(
+            runtime.block_on(desktop.handle(invalid)).unwrap_err().code,
+            "invalid_request"
+        );
+    }
+    let server = serve_once(fixture.path(), |headers, body| {
+        assert!(headers.starts_with(&format!("POST /v1/artifacts/{ID}/actions HTTP/1.1\r\n")));
+        assert!(headers.contains(&format!("idempotency-key: {TOPIC_KEY}\r\n")));
+        assert!(headers.contains(&format!("{}: human\r\n", ipc::EXPECT_ACTOR)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"revision":2,"action":"vote","choice":0})
+        );
+        Some(json!({"id":ID,"revision":2,"action":"vote"}))
+    });
+    assert_eq!(
+        runtime.block_on(desktop.handle(vote(ID, 0))).unwrap()["action"],
+        "vote"
+    );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn inbox_forwards_only_the_live_human_request_and_escapes_the_cursor() {
     let fixture = fixture();
     save_user(fixture.path(), "as_h_fixture_old");

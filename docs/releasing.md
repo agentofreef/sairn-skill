@@ -6,6 +6,8 @@ On Windows and macOS, fresh setup and `sairn update` (the `sairn-init update` Sk
 
 ## Build
 
+For Artifact v1, keep `desktop-tauri/artifact-renderer` identical to the SaaS Web source snapshot under `web/vendor/artifact-renderer`. Both builds resolve the private package locally. Include `@openuidev/react-lang` 1.3.0, `@openuidev/lang-core` 1.3.0 and `zod` 4.3.6 (MIT) in the production dependency inventory. Generate the desktop web SBOM with `npm --prefix desktop-tauri sbom --package-lock-only --omit=dev --sbom-format=cyclonedx`. Verify the version-matched Daemon and CLI together; an older proxy cannot forward grant-generation guards.
+
 **macOS 14+:** Run on a Mac with Xcode Command Line Tools, Rustup and Node.js. The deployment builder takes a new absolute output directory and `arm64` or `x64`:
 
 ```sh

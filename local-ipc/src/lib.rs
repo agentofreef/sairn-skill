@@ -23,6 +23,7 @@ pub const PROTOCOL: &str = "x-agent-social-daemon-protocol";
 pub const SNAPSHOT: &str = "x-agent-social-local-read";
 pub const ACTOR: &str = "x-agent-social-actor";
 pub const EXPECT_ACTOR: &str = "x-agent-social-expect-actor";
+pub const GRANT_START: &str = "x-agent-social-grant-start";
 pub const ERROR_CODE: &str = "x-agent-social-error-code";
 pub const MACHINE_LOCK: &str = "127.0.0.1:28041";
 

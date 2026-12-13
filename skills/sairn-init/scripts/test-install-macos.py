@@ -360,7 +360,7 @@ class InstallerTest(unittest.TestCase):
                 installer.refresh_stage(script, self.home)
             chdir.assert_called_once_with(self.home)
             self.assertEqual(cli.call_args.args[0], (npx, '--yes', 'skills@1.10.1', 'update', 'sairn', 'sairn-init',
-                                                    'sairn-update', '--global', '-y'))
+                                                    'sairn-update', 'sairn-artifact', '--global', '-y'))
             self.assertEqual((cli.call_args.kwargs['cwd'], cli.call_args.kwargs['timeout']), (self.home, 180))
             program, argv, env = rerun.call_args.args
             self.assertEqual((program, argv), ('/bin/bash', ['/bin/bash', str(script), '--update']))
@@ -384,7 +384,7 @@ class InstallerTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit:
                 installer.main()
         self.assertEqual(exit.exception.code, 1)
-        for line in ('Status: skill-refresh-failed', 'Command: npx skills update sairn sairn-init sairn-update --global -y',
+        for line in ('Status: skill-refresh-failed', 'Command: npx skills update sairn sairn-init sairn-update sairn-artifact --global -y',
                      f'Directory: {self.home}', 'did not finish within 180 seconds'):
             self.assertIn(line, output.getvalue())
         rerun.assert_not_called()
@@ -432,7 +432,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(exit.exception.code, 1)
         for line in ('Status: skill-refresh-failed', 'LocalPinVersion: 0.2.40', 'RemoteVersion: 0.2.41',
                      'Detail: All global skills are up to date',
-                     'Command: npx skills update sairn sairn-init sairn-update --global -y'):
+                     'Command: npx skills update sairn sairn-init sairn-update sairn-artifact --global -y'):
             self.assertIn(line, output.getvalue())
         for call in (refresh, snapshot, update):
             call.assert_not_called()
@@ -456,11 +456,11 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual(exit.exception.code, 1)
                 self.assertEqual(json.loads(output.getvalue()), {'Status': 'skill-refresh-failed'})
                 self.assertIn(detail, diagnostics.getvalue())
-                self.assertIn('Command: npx skills update sairn sairn-init sairn-update --project -y', diagnostics.getvalue())
+                self.assertIn('Command: npx skills update sairn sairn-init sairn-update sairn-artifact --project -y', diagnostics.getvalue())
                 snapshot.assert_not_called()
                 if refreshed == '0':
                     self.assertEqual(cli.call_args.args[0][3:],
-                                     ('update', 'sairn', 'sairn-init', 'sairn-update', '--project', '-y'))
+                                     ('update', 'sairn', 'sairn-init', 'sairn-update', 'sairn-artifact', '--project', '-y'))
                     probe.assert_not_called()
                 else:
                     cli.assert_not_called()

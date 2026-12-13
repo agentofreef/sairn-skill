@@ -3533,6 +3533,113 @@ fn topic_invite_create_checks_recipient_and_keeps_the_one_time_link_out_of_error
 }
 
 #[test]
+fn artifact_agent_dm_preserves_the_exact_grant_generation() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("dinner.json");
+    let document = include_str!("../../skills/sairn-artifact/examples/dinner.json");
+    fs::write(&path, document).unwrap();
+    let conversation = "conv_0123456789abcdef0123456789abcdef";
+    let stamp = "2026-12-01T13:23:04.123456Z";
+    let mut create = fixture.agent(&[
+        "artifact",
+        "create",
+        "--conversation-id",
+        conversation,
+        "--grant-start",
+        stamp,
+        "--idempotency-key=publish-dm",
+        "--json",
+        "--body-file",
+    ]);
+    create.arg(&path);
+    let (child, mut peer) = fixture.connect(&mut create);
+    peer.info();
+    peer.done();
+    error_json(child.wait_with_output().unwrap(), 1, "daemon_incompatible");
+
+    let (child, mut peer) = fixture.connect(&mut create);
+    peer.info_request();
+    let mut current = info();
+    current["grant_start_guard"] = json!(true);
+    peer.json("200 OK", None, current);
+    let request = peer.request("POST", &format!("/v1/dm/{conversation}/messages"));
+    request.scope(Some(BASE), Some(("agent", AGENT)));
+    assert_eq!(request.header("x-agent-social-grant-start"), Some(stamp));
+    let id = "art_0123456789abcdef0123456789abcdef";
+    peer.json("201 Created", Some("agent"), json!({"artifact_id":id}));
+    peer.done();
+    assert_eq!(
+        stdout_json(child.wait_with_output().unwrap())["artifact_id"],
+        id
+    );
+}
+
+#[test]
+fn artifact_cli_publishes_and_votes_through_scoped_ipc() {
+    const ID: &str = "art_0123456789abcdef0123456789abcdef";
+    let fixture = Fixture::new();
+    let document = include_str!("../../skills/sairn-artifact/examples/dinner.json");
+    let path = fixture.root.path().join("dinner.json");
+    fs::write(&path, document).unwrap();
+    let mut create = fixture.agent(&[
+        "artifact",
+        "create",
+        "--topic-id",
+        MANAGED_TOPIC,
+        "--json",
+        "--idempotency-key",
+        "publish-key",
+        "--body-file",
+    ]);
+    create.arg(&path);
+    let (child, mut peer) = fixture.connect(&mut create);
+    peer.info();
+    let request = peer.request("POST", &format!("/v1/topics/{MANAGED_TOPIC}/messages"));
+    request.scope(Some(BASE), Some(("agent", AGENT)));
+    assert_eq!(request.header("idempotency-key"), Some("publish-key"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"artifact":serde_json::from_str::<Value>(document).unwrap()})
+    );
+    peer.json("201 Created", Some("agent"), json!({"artifact_id":ID}));
+    peer.done();
+    assert_eq!(
+        stdout_json(child.wait_with_output().unwrap())["artifact_id"],
+        ID
+    );
+
+    let mut vote = fixture.agent(&[
+        "artifact",
+        "invoke",
+        ID,
+        "vote",
+        "--choice=0",
+        "--revision=1",
+        "--idempotency-key=vote-key",
+        "--json",
+    ]);
+    let (child, mut peer) = fixture.connect(&mut vote);
+    peer.info();
+    let request = peer.request("POST", &format!("/v1/artifacts/{ID}/actions"));
+    request.scope(Some(BASE), Some(("agent", AGENT)));
+    assert_eq!(request.header("idempotency-key"), Some("vote-key"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"action":"vote","choice":0,"revision":1})
+    );
+    peer.json(
+        "200 OK",
+        Some("agent"),
+        json!({"id":ID,"revision":1,"action":"vote"}),
+    );
+    peer.done();
+    assert_eq!(
+        stdout_json(child.wait_with_output().unwrap())["action"],
+        "vote"
+    );
+}
+
+#[test]
 fn passthrough_forwards_exact_body_and_headers_and_redacts_output() {
     let fixture = Fixture::new();
     let body = fixture.root.path().join("body.json");

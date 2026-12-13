@@ -1,6 +1,6 @@
 {
   "name": "sairn-desktop",
-  "version": "0.2.69",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.12.0" },
@@ -14,6 +14,9 @@
     "@astryxdesign/core": "0.7.17",
     "@astryxdesign/theme-neutral": "0.7.17",
     "@heroicons/react": "2.2.0",
+    "@openuidev/react-lang": "1.3.0",
+    "@sairn/artifact-renderer": "file:artifact-renderer",
+    "zod": "4.3.6",
     "@tauri-apps/api": "2.13.0",
     "katex": "0.16.47",
     "react": "19.3.1",

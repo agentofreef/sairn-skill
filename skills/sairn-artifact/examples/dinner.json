@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "title": "Dinner together",
+  "summary": "Pick one evening for dinner. Your vote is final.",
+  "blocks": [
+    {"type": "poll", "label": "Which evening?", "options": ["Friday", "Saturday", "Sunday"]}
+  ]
+}

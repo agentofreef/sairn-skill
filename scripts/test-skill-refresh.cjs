@@ -42,7 +42,7 @@ test('runs the pinned skills CLI without prompting, with the shell proxy and tel
   assert.equal(result.ok, true);
   assert.equal(calls[0].file, node);
   assert.deepEqual(calls[0].args, ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js', '--yes',
-    'skills@1.10.1', 'update', 'sairn', 'sairn-init', 'sairn-update', '--global', '-y']);
+    'skills@1.10.1', 'update', 'sairn', 'sairn-init', 'sairn-update', 'sairn-artifact', '--global', '-y']);
   assert.equal(calls[0].options.cwd, 'C:\\Users\\me');
   assert.equal(calls[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890');
   assert.equal(calls[0].options.env.DO_NOT_TRACK, '1');
@@ -69,7 +69,7 @@ test('a refresh that times out stops the update and is not re-run', () => {
   assert.equal(stage.env, undefined);
   assert.equal(stage.report.Status, 'skill-refresh-failed');
   assert.match(stage.report.Detail, /did not finish/);
-  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update --global -y$/);
+  assert.match(stage.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update sairn-artifact --global -y$/);
   assert.equal(typeof stage.report.Directory, 'string');
 });
 
@@ -106,7 +106,7 @@ test('stage 2 reads the refreshed pin itself and reports a refresh that did not 
   assert.equal(check.report.Status, 'skill-refresh-failed');
   assert.deepEqual([check.report.LocalPinVersion, check.report.RemoteVersion, check.report.Detail],
     ['0.2.52', '0.2.53', 'All global skills are up to date']);
-  assert.match(check.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update --global -y$/);
+  assert.match(check.report.Command, /^npx\.cmd skills update sairn sairn-init sairn-update sairn-artifact --global -y$/);
   assert.equal(typeof check.report.Directory, 'string');
 });
 

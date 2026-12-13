@@ -9,6 +9,7 @@ import {
 } from '@heroicons/react/24/outline';
 import type { Locale, Translate } from './locale';
 import { MessageBody } from './markdown';
+import { ArtifactView } from '@sairn/artifact-renderer';
 import {
   activePreparations, agentPresence, authorization, mentionToken, MESSAGE_LIMIT, validText,
   type Mention, type Message, type Presence, type Room, type TopicType,
@@ -662,6 +663,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
 
                 <section className="topic-entry-body">
                   {message.text ? <MessageBody text={message.text} /> : <p className="topic-muted">{t('nonText')}</p>}
+                  {message.artifactId && <ArtifactView id={message.artifactId} locale={locale} request={desktop.artifact} />}
                 </section>
               </li>
 

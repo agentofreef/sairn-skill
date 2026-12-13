@@ -165,6 +165,7 @@ pub(crate) struct Call {
     pub(crate) wire: Wire,
     pub(crate) body: Vec<u8>,
     pub(crate) key: Option<String>,
+    pub(crate) grant_start: Option<String>,
     pub(crate) if_match: Option<String>,
     pub(crate) success_status: Option<StatusCode>,
 }
@@ -177,6 +178,7 @@ impl Call {
             wire,
             body: Vec::new(),
             key: None,
+            grant_start: None,
             if_match: None,
             success_status: None,
         }
@@ -248,6 +250,9 @@ impl Call {
         }
         if let Some(key) = self.key {
             request = request.header("idempotency-key", key);
+        }
+        if let Some(stamp) = self.grant_start {
+            request = request.header(ipc::GRANT_START, stamp);
         }
         if let Some(version) = self.if_match {
             request = request.header(header::IF_MATCH, version);

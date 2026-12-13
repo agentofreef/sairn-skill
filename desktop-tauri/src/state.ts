@@ -196,6 +196,16 @@ export class Desktop {
     }
   }
 
+  artifact: import('@sairn/artifact-renderer').ArtifactRequest = async (id, action) => {
+    const scope = this.scope;
+    if (!scope) throw { status: 401, code: 'session_changed' };
+    const response = await this.call(scope, !action ? { op: 'artifact', id } : action.action === 'vote'
+      ? { op: 'artifact_vote', id, document_revision: action.revision, choice: action.choice, key: action.key }
+      : { op: 'artifact_calculate', id, document_revision: action.revision, quantity: action.quantity });
+    if (this.scope !== scope) throw { status: 409, code: 'session_changed' };
+    return response;
+  };
+
   private async read(scope: Scope, request: ReadRequest, snapshot = true) {
     try {
       return await this.call(scope, { ...request, snapshot });

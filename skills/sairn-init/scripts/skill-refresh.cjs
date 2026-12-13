@@ -13,7 +13,7 @@ const { readPin } = require('./release-pin.cjs');
 const { curl, pick, proxyVariables } = require('./windows-release.cjs');
 
 const skillsCli = 'skills@1.10.1';
-const skillNames = ['sairn', 'sairn-init', 'sairn-update'];
+const skillNames = ['sairn', 'sairn-init', 'sairn-update', 'sairn-artifact'];
 const mainPin = 'https://raw.githubusercontent.com/agentofreef/sairn-skill/main/skills/sairn-init/scripts/release-pin.json';
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const refreshed = 'SAIRN_SKILL_REFRESHED';

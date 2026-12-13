@@ -92,7 +92,7 @@ MAIN_PIN = f'https://raw.githubusercontent.com/{REPO}/main/skills/sairn-init/scr
 # --update runs in two stages, like install-windows.cjs: stage 1 refreshes the Skills and re-runs
 # this file from disk as `--update` with these two variables. Never change that contract.
 SKILLS_CLI = 'skills@1.10.1'
-SKILL_NAMES = ('sairn', 'sairn-init', 'sairn-update')
+SKILL_NAMES = ('sairn', 'sairn-init', 'sairn-update', 'sairn-artifact')
 REFRESHED, REFRESH_DETAIL = 'SAIRN_SKILL_REFRESHED', 'SAIRN_SKILL_REFRESH_DETAIL'
 PROXY_VARIABLES = ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY')
 RUNTIME, WORKER = 'agent-social-runtime', 'agent-social-worker'

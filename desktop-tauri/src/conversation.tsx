@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { ArtifactView } from '@sairn/artifact-renderer';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
@@ -253,6 +254,7 @@ function Conversation({ room, desktop, view, t, locale, onBack }: RoomProps) {
               </Text></blockquote>}
               {message.replyRequest && <Text size="sm" color="secondary">{t('requested')} @{message.replyRequest.name}</Text>}
               {message.text ? <MessageBody text={message.text} /> : <Text color="secondary">{t('nonText')}</Text>}
+              {message.artifactId && <ArtifactView id={message.artifactId} locale={locale} request={desktop.artifact} />}
             </VStack>
             {room.unread > 0 && message.sequence > room.readThrough && <HStack className="message-actions message-read" align="start">
               <Action label={t('markThrough')} icon={CheckIcon} disabled={reading} onClick={() => markRead(message.sequence)} />

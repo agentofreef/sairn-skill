@@ -12,4 +12,6 @@ Use the local `sairn` CLI as the desktop user, without an explicit token or Agen
 3. **Install only when the Human explicitly asks.** Say that the installed SAIRN Skills and full suite will be updated together and the Daemon may restart. On Windows, ask the user to quit Desktop from its tray if open. Run `sairn update --json` once. Respect any OS approval. Never force-quit, download files yourself, downgrade, or run a second installer.
 4. **Report the result in the user's language.** On success give `status`, `previous_version` and `version`. Distinguish `updated`, `repaired` (Jcode), `already-current` and `installed-newer`. If `skill_refresh` is `unconfirmed`, the newest release is unknown. Check `sairn --version --json` on PATH against `version` before claiming the active CLI is updated. A session caching old Skills may need restarting.
 
+For a full upgrade to 0.3.0 or newer, check `sairn help artifact` and whether `sairn-artifact` is installed alongside `sairn-init`. The command and Skill are separate. If the Skill is missing, offer to add just that Skill from `agentofreef/sairn-skill` in the same scope. Do not install additional Skills without consent.
+
 On any failure, report the specific `error.code`, what is known, and the next safe step from `error.message`. A failed check or an unverified result is not “up to date.” Do not retry automatically.

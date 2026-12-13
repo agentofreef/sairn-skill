@@ -8,6 +8,7 @@ import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { ArrowLeftIcon, ChatBubbleLeftIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { ArtifactView, type ArtifactRequest } from '@sairn/artifact-renderer';
 import type { TopicTarget } from './ipc';
 import type { Locale, Translate } from './locale';
 import { MessageBody } from './markdown';
@@ -78,7 +79,8 @@ export function Topics({ desktop, view, t: translate, locale }: Props) {
     </LayoutContent>} />;
 }
 
-function Post({ post, locale, translate, preview = false, draft = false, preparations, open, reply, quote }: {
+function Post({ post, locale, translate, request, preview = false, draft = false, preparations, open, reply, quote }: {
+  request: ArtifactRequest;
   post: Message; locale: Locale; translate: Translate; preview?: boolean; draft?: boolean; preparations?: string;
   open?: (id: string) => void; reply?: () => void; quote?: (id: string, from: string) => void;
 }) {
@@ -100,6 +102,7 @@ function Post({ post, locale, translate, preview = false, draft = false, prepara
     </HStack> : <Text className="topic-quote" size="sm" color="secondary">{translate('topicQuoteUnavailable')}</Text>)}
     {post.title && <Heading level={3} accessibilityLevel={2}>{post.title}</Heading>}
     {clipped ? <Text className="topic-preview" as="p">{Array.from(text).slice(0, 340).join('').trimEnd()}…</Text> : text && <MessageBody text={text} />}
+    {post.artifactId && <ArtifactView id={post.artifactId} locale={locale} request={request} />}
     {post.files?.map((name, index) => <Text key={`${index}/${name}`} size="sm" color="secondary">{translate('topicFile')} · {name}</Text>)}
     {requested && <Text size="sm" color="secondary">{translate(post.answered ? 'topicReplyAnswered' : 'topicReplyRequested').replace('{name}', requested.name)}
       {requested.type === 'agent' && requested.owner && ` · ${translate('agent')} · ${translate('mentionOwner')} ${requested.owner}`}</Text>}
@@ -230,6 +233,7 @@ function TopicReader({ room, desktop, view, translate, locale, back, sourceId }:
   const preparing = (post: Message) => [...new Set(activePreparations(room, [post, ...(page?.rows ?? [])], view.preparations, view.devices, Date.now())
     .filter(entry => entry.message === post.id && !view.removed.has(entry.agent)).map(entry => entry.name))].join(', ');
   const renderPost = (post: Message, preview = false, isReply = false) => <Post post={post} preview={preview} translate={translate} locale={locale}
+    request={desktop.artifact}
     draft={Boolean(drafts?.[post.id]?.text)} open={preview ? open : undefined}
     reply={!preview && (root || sourceId === post.id) && editor !== post.id && (topic.canSend || drafts?.[post.id]) ? () => compose(post.id) : undefined}
     quote={isReply && post.replyTo !== root?.id ? jump : undefined} preparations={preparing(post)} />;
@@ -314,7 +318,7 @@ function TopicReader({ room, desktop, view, translate, locale, back, sourceId }:
           <Text as="p" size="sm" color="secondary" className="topic-status">{translate('topicUnreadHelp')}</Text>
           <ol className="topic-rows">
             {page.activities.map(item => <li className="topic-activity" key={item.root.id}>
-              <Post post={item.root} preview locale={locale} translate={translate} />
+              <Post post={item.root} preview locale={locale} translate={translate} request={desktop.artifact} />
               <Button id={`unread-${item.first}`} size="sm" variant="secondary" label={translate('topicJumpUnread')}
                 onClick={() => navigate({ view: 'thread', message_id: item.first }, `unread-${item.first}`, item.first)} />
             </li>)}

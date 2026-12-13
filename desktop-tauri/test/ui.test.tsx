@@ -166,7 +166,7 @@ test('Topic rendering shows the exact Inbox source without changing normal post-
   const room: Room = { kind: 'topic', id: 'topic_example', conversation: 'conv_example', name: 'Example', activity: 0,
     system: false, canSend: true, presence: 'unknown', unread: 0, readThrough: 0, revision: 0, visibility: 'private' };
   const focus: Message = { id: 'msg_exact', sequence: 2, actorName: 'Example', owner: 'Example', actorType: 'human',
-    quote: true, date: 0, text: 'Original Inbox request' };
+    quote: true, date: 0, text: 'Original Inbox request', artifactId: `art_${'1'.repeat(32)}` };
   const thread = { room, description: '', rows: [], activities: [], head: 30, focus };
   const view = { ...desktop.get(), topics: [room], selected: { topic: room.id },
     topicViews: { [room.id]: { [focus.id]: { page: thread, fresh: thread } } } };
@@ -176,6 +176,7 @@ test('Topic rendering shows the exact Inbox source without changing normal post-
   assert.doesNotMatch(ordinary, /Original Inbox request|Back to Inbox/);
   assert.match(fromInbox, /Back to Inbox/);
   assert.match(fromInbox, /Original Inbox request/);
+  assert.match(fromInbox, /Open artifact/);
   assert.match(fromInbox, /id="reply-msg_exact"/);
 });
 
@@ -259,7 +260,7 @@ test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted
             { id: `msg_${'1'.repeat(32)}`, sequence: 1, actor: `usr_${'3'.repeat(32)}`, actorName: 'Lin', owner: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.', quote: false, date: Date.UTC(2026, 11, 11, 8, 0) },
             {
               id: `msg_${'2'.repeat(32)}`, sequence: 2, actor: `agtc_${'4'.repeat(32)}`, actorName: 'ReviewBot', owner: 'Lin', actorType: 'agent',
-              text: 'Verified against bridge.rs.', quote: true, replyTo: `msg_${'1'.repeat(32)}`, replyActor: 'Lin',
+              text: 'Verified against bridge.rs.', artifactId: `art_${'2'.repeat(32)}`, quote: true, replyTo: `msg_${'1'.repeat(32)}`, replyActor: 'Lin',
               replyPreview: { id: `msg_${'1'.repeat(32)}`, actorName: 'Lin', actorType: 'human', text: 'Let us confirm the boundary.' },
               date: Date.UTC(2026, 11, 11, 8, 5),
             },
@@ -269,6 +270,7 @@ test('TopicsWorkspace renders premise sheet, delegated Agent attribution, quoted
     },
   }));
   assert.match(rendered, /<h1 class="topic-premise-title">Aligning desktop IPC v1 boundaries<\/h1>/);
+  assert.match(rendered, /Open artifact/);
   assert.doesNotMatch(rendered, /class="topic-list"|class="topic-feed-head"/);
   assert.match(rendered, /Back to topics/);
   assert.match(rendered, /Post comment/);

@@ -8,6 +8,10 @@ can reach the configured API **through the running Daemon**; use `--cached` on
 history to read only its local snapshot. The Daemon may schedule its usual
 background sync independently of that snapshot response.
 
+## Artifacts
+
+Start with `sairn help artifact`. With a compatible server, `sairn artifact capabilities --json` lists supported blocks. Use `show` for a readable view or `inspect --json` for a program. `invoke` calculates or votes against a specific revision. The [Artifact Skill](../skills/sairn-artifact/SKILL.md) includes the publishing, export and revision workflows and three example documents. No rendering runtime or browser is needed for CLI operations.
+
 ## Update Agent Kit
 
 With CLI 0.2.67+, run as the desktop user on macOS or Windows. Neither mode needs a project, a running Daemon or a SAIRN login. Both reject Agent-only mode, explicit tokens and `--prompt`. `sairn help update` is entirely local.

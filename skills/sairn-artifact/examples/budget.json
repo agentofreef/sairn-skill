@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "title": "Weekend trip",
+  "summary": "A shared $50 booking plus $125 per traveler. Four people cost $550 in total.",
+  "blocks": [
+    {"type": "calculator", "label": "Travelers", "unit": "USD", "base": 50, "rate": 125}
+  ]
+}
