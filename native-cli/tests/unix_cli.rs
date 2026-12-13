@@ -8,6 +8,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
@@ -29,6 +30,7 @@ const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
 const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
 const MANAGED_SLUG: &str = "calendar-1_dev";
 const MANAGED_TOPIC: &str = "topic_0123456789abcdef0123456789abcdef";
+const PASS_CODE: &str = "tpc_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const CREATE_TOPIC: &[&str] = &["topic", "create", "--title=Garden", "--visibility=private"];
 const FUTURE: &str = "2099-01-01T00:00:00Z";
 const PAST: &str = "2000-01-01T00:00:00Z";
@@ -270,6 +272,18 @@ impl Peer {
         fields.entry("type").or_insert(json!("discussion"));
         fields.entry("description").or_insert(json!(""));
         (key.to_owned(), body)
+    }
+
+    fn topic_join_request(&mut self, actor: &str, token: &str) {
+        self.info();
+        let request = self.request("POST", "/v1/topic-passes/accept");
+        request.scope(Some(ipc::DEFAULT_API), Some((actor, token)));
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(request.header("idempotency-key"), None);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"code": PASS_CODE, "expected_purpose": "topic"})
+        );
     }
 
     fn logout_request(&mut self, base: &str, token: &str) {
@@ -531,6 +545,7 @@ fn help_alias_matches_both_flags_without_executing_commands() {
         &["topic", "create"],
         &["topic", "invite"],
         &["topic", "invite", "create"],
+        &["topic", "join"],
     ] {
         let alias = fixture.command(&["help"]).args(path).output().unwrap();
         assert!(alias.status.success(), "{path:?}: {alias:?}");
@@ -573,6 +588,29 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             ] {
                 assert!(help.contains(expected), "{help}");
             }
+        }
+        if path == ["topic", "invite"] {
+            assert!(help.contains("topic invite TOPIC_ID"));
+            assert!(help.contains("default 24"));
+            assert!(help.contains("saved human login"));
+            assert!(help.contains("sairn help topic invite create"));
+            assert!(!help.contains("--kind"));
+        }
+        if path == ["topic", "invite", "create"] {
+            assert!(help.contains("--kind=human|guest|agent|agent_owner|agent-link (required)"));
+            assert!(help.contains("Requires --json"));
+            let output = fixture
+                .command(&["topic", "invite", "--json", "create", "--help"])
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, help.as_bytes());
+        }
+        if path == ["topic", "join"] {
+            for expected in ["INVITE_URL", "--stdin", "--json", "requested", "active"] {
+                assert!(help.contains(expected), "{help}");
+            }
+            assert!(help.contains("/invite/agent/"));
+            assert!(!help.contains("--prompt"));
         }
         if path == ["topic", "create"] {
             for option in [
@@ -3319,6 +3357,361 @@ fn sync_is_one_daemon_request_and_returns_the_actor_receipt() {
     peer.done();
     assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
     fixture.no_connection();
+}
+
+fn topic_url() -> String {
+    format!("https://social.foundry-router.online/invite?code={PASS_CODE}")
+}
+
+fn piped_input(input: &str) -> Stdio {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(input.as_bytes()).unwrap();
+    reader.into()
+}
+
+#[test]
+fn topic_invite_prints_only_the_private_url_or_a_checked_json_receipt() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let url = topic_url();
+    for json_output in [false, true] {
+        let mut command = fixture.command(&["topic", "invite", MANAGED_TOPIC]);
+        command.env_remove("AGENT_SOCIAL_API_URL");
+        let (hours, expires) = if json_output {
+            command.args(["--json", "--expires-in-hours=1", "--idempotency-key=chosen"]);
+            (1, "2026-12-12T01:00:00Z")
+        } else {
+            (24, "2026-12-13T00:00:00Z")
+        };
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.info();
+        let request = peer.request("POST", &format!("/v1/topics/{MANAGED_TOPIC}/passes"));
+        request.scope(Some(ipc::DEFAULT_API), Some(("human", HUMAN)));
+        let key = request.header("idempotency-key").unwrap();
+        if json_output {
+            assert_eq!(key, "chosen");
+        } else {
+            assert!(key.starts_with("invite-"));
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"purpose":"topic", "expires_in_hours":hours})
+        );
+        let mut issued = json!({
+            "id":"tpass_0123456789abcdef0123456789abcdef", "topic_id":MANAGED_TOPIC,
+            "purpose":"topic", "status":"available", "allow_join_request":false,
+            "created_at":"2026-12-12T00:00:00Z", "expires_at":expires, "url":url, "code":PASS_CODE
+        });
+        peer.json("201 Created", Some("human"), issued.clone());
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        if json_output {
+            issued.as_object_mut().unwrap().remove("code");
+            assert_eq!(stdout_json(output), issued);
+        } else {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, format!("{url}\n").as_bytes());
+        }
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_invite_requires_a_saved_human_and_keeps_kinds_on_create() {
+    let fixture = Fixture::new();
+    let invite = ["topic", "invite", MANAGED_TOPIC, "--json"];
+    let run = |mut command: Command| command.env_remove("AGENT_SOCIAL_API_URL").output().unwrap();
+    error_json(run(fixture.command(&invite)), 3, "unauthenticated");
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    for (name, value) in [
+        ("AGENT_SOCIAL_TOKEN", HUMAN),
+        ("AGENT_SOCIAL_TOKEN", AGENT),
+        ("AGENT_SOCIAL_AGENT_ONLY", "1"),
+    ] {
+        let mut command = fixture.command(&invite);
+        command.env(name, value);
+        error_json(run(command), 4, "local_operator_required");
+    }
+    for args in [
+        &[MANAGED_TOPIC, "--kind=topic"][..],
+        &[MANAGED_TOPIC, "--user-id", OWNER],
+        &[MANAGED_TOPIC, "--expires-in-hours=0"],
+        &["create", MANAGED_TOPIC],
+        &["create", MANAGED_TOPIC, "--kind=topic"],
+    ] {
+        let mut command = fixture.command(&["topic", "invite", "--json"]);
+        command.args(args);
+        error_json(run(command), 2, "invalid_usage");
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_join_uses_the_selected_actor_and_distinguishes_requested_from_active() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    for (actor, token, state, json_output) in [
+        ("human", HUMAN, "active", false),
+        ("human", HUMAN, "requested", true),
+        ("agent", AGENT, "requested", false),
+        ("agent", AGENT, "active", true),
+    ] {
+        let mut command = fixture.command(&["topic", "join"]);
+        command.env_remove("AGENT_SOCIAL_API_URL");
+        if actor == "agent" {
+            command
+                .env("AGENT_SOCIAL_TOKEN", token)
+                .env("AGENT_SOCIAL_AGENT_ONLY", "1")
+                .arg("--stdin")
+                .stdin(piped_input(&format!("{}\r\n", topic_url())));
+        } else {
+            command.arg(topic_url());
+        }
+        if json_output {
+            command.arg("--json");
+        }
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.topic_join_request(actor, token);
+        let receipt = json!({"topic_id":MANAGED_TOPIC, "state":state});
+        peer.json("200 OK", Some(actor), receipt.clone());
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        if json_output {
+            assert_eq!(stdout_json(output), receipt);
+        } else {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(state) && text.contains(MANAGED_TOPIC));
+            assert_eq!(text.contains("pending approval"), state == "requested");
+            assert!(!text.contains(PASS_CODE));
+        }
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_join_rejects_a_saved_human_change_while_reading_stdin() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let (reader, mut writer) = io::pipe().unwrap();
+    let url = topic_url();
+    let (prefix, rest) = url.split_at(1);
+    writer.write_all(prefix.as_bytes()).unwrap();
+    let child = fixture
+        .command(&["topic", "join", "--stdin", "--json"])
+        .env_remove("AGENT_SOCIAL_API_URL")
+        .stdin(reader.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+
+    let mut input = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let start = Instant::now();
+    while unsafe { libc::poll(&mut input, 1, 0) } != 0 {
+        assert_eq!(input.revents, libc::POLLIN);
+        assert!(
+            start.elapsed() < DEADLINE,
+            "CLI did not read the URL prefix"
+        );
+        thread::yield_now();
+    }
+    fixture.session(ipc::DEFAULT_API, REPLACEMENT, FUTURE);
+    writer.write_all(rest.as_bytes()).unwrap();
+    drop(writer);
+
+    let output = child.wait_with_output().unwrap();
+    for secret in [PASS_CODE, HUMAN, REPLACEMENT] {
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+    }
+    error_json(output, 3, "session_changed");
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_join_redeems_legacy_agent_links_only_for_the_linked_topic() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let code = "tinv_0123456789abcdef0123456789abcdef";
+    let url = format!("https://social.foundry-router.online/invite/agent/{MANAGED_TOPIC}/{code}");
+    let args = ["topic", "join", "--json"];
+    let other = fixture.agent(&args).arg(&url).output().unwrap();
+    error_json(other, 2, "invalid_config");
+    fixture.no_connection();
+
+    for outcome in [
+        "active",
+        "requested",
+        "wrong_topic",
+        "wrong_field",
+        "denied",
+    ] {
+        let mut command = fixture.command(&args);
+        command.env_remove("AGENT_SOCIAL_API_URL");
+        let (actor, token) = if outcome == "active" {
+            command.arg(&url);
+            ("human", HUMAN)
+        } else {
+            command
+                .env("AGENT_SOCIAL_TOKEN", AGENT)
+                .arg("--stdin")
+                .stdin(piped_input(&format!("{url}\n")));
+            ("agent", AGENT)
+        };
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.info();
+        let request = peer.request(
+            "POST",
+            &format!("/v1/topics/{MANAGED_TOPIC}/agent-invitations/redeem"),
+        );
+        request.scope(Some(ipc::DEFAULT_API), Some((actor, token)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"code":code})
+        );
+        let mut response = json!({"topic_id":MANAGED_TOPIC, "participation_state":"active"});
+        let mut status = "200 OK";
+        match outcome {
+            "active" | "requested" => response["participation_state"] = json!(outcome),
+            "wrong_topic" => response["topic_id"] = json!(format!("topic_{}", "b".repeat(32))),
+            "wrong_field" => response = json!({"topic_id":MANAGED_TOPIC, "state":"active"}),
+            "denied" => {
+                status = "403 Forbidden";
+                response = json!({"error":{"code":code, "message":url, "request_id":code}});
+            }
+            _ => unreachable!(),
+        }
+        peer.json(status, Some(actor), response);
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(code));
+        match outcome {
+            "active" | "requested" => assert_eq!(
+                stdout_json(output),
+                json!({"topic_id":MANAGED_TOPIC,"state":outcome})
+            ),
+            "denied" => {
+                error_json(output, 4, "forbidden");
+            }
+            _ => {
+                error_json(output, 7, "request_unconfirmed");
+            }
+        }
+        fixture.no_connection();
+    }
+}
+
+#[test]
+fn topic_join_rejects_confused_origins_ambiguous_inputs_and_missing_agent_before_ipc() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let url = topic_url();
+    let args = ["topic", "join", "--json"];
+    let invalid = url.replace(".online/", ".online@other.invalid/");
+    for (operands, input) in [
+        (&[invalid.as_str()][..], ""),
+        (&[PASS_CODE], ""),
+        (&["--stdin", &url], url.as_str()),
+        (&["--stdin"], ""),
+        (&["--stdin"], &format!("{url}\n{url}\n")),
+        (&["--stdin"], &format!("{url}{}", " ".repeat(512))),
+    ] {
+        let output = fixture
+            .agent(&args)
+            .env_remove("AGENT_SOCIAL_API_URL")
+            .args(operands)
+            .stdin(piped_input(input))
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(PASS_CODE));
+        error_json(output, 2, "invalid_usage");
+    }
+    let other = fixture.agent(&args).arg(&url).output().unwrap();
+    error_json(other, 2, "invalid_config");
+    let malformed = fixture
+        .command(&args)
+        .env_remove("AGENT_SOCIAL_API_URL")
+        .env("AGENT_SOCIAL_AGENT_ONLY", "1")
+        .arg("--stdin")
+        .stdin(piped_input(&invalid))
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&malformed.stderr).contains(PASS_CODE));
+    error_json(malformed, 2, "invalid_usage");
+    let missing = fixture
+        .command(&args)
+        .env_remove("AGENT_SOCIAL_API_URL")
+        .env("AGENT_SOCIAL_AGENT_ONLY", "1")
+        .arg(url)
+        .output()
+        .unwrap();
+    error_json(missing, 3, "unauthenticated");
+    fixture.no_connection();
+}
+
+#[test]
+fn topic_join_never_echoes_untrusted_details_replays_or_switches_actors() {
+    let fixture = Fixture::new();
+    fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);
+    let url = topic_url();
+    for outcome in [
+        "denied",
+        "bound_pass",
+        "wrong_actor",
+        "wrong_state",
+        "wrong_id",
+        "extra",
+    ] {
+        let (child, mut peer) = fixture.connect(
+            fixture
+                .agent(&["topic", "join", "--stdin", "--json"])
+                .env_remove("AGENT_SOCIAL_API_URL")
+                .stdin(piped_input(&url)),
+        );
+        peer.topic_join_request("agent", AGENT);
+        let mut receipt = json!({"topic_id":MANAGED_TOPIC,"state":"active"});
+        let mut actor = "agent";
+        let mut status = "200 OK";
+        match outcome {
+            "denied" => {
+                status = "403 Forbidden";
+                receipt = json!({"error":{"code":PASS_CODE,"message":url,"request_id":PASS_CODE}});
+            }
+            "bound_pass" => {
+                status = "404 Not Found";
+                receipt = json!({"error":{"code":"topic_pass_unavailable","message":url}});
+            }
+            "wrong_actor" => actor = "human",
+            "wrong_state" => receipt["state"] = json!(PASS_CODE),
+            "wrong_id" => receipt["topic_id"] = json!(url),
+            "extra" => receipt["url"] = json!(url),
+            _ => unreachable!(),
+        }
+        peer.respond(
+            status,
+            &[
+                (ipc::PROTOCOL, "1"),
+                (ipc::ACTOR, actor),
+                ("x-request-id", PASS_CODE),
+            ],
+            &serde_json::to_vec(&receipt).unwrap(),
+        );
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(PASS_CODE));
+        if outcome == "denied" {
+            error_json(output, 4, "forbidden");
+        } else if outcome == "bound_pass" {
+            error_json(output, 5, "not_found");
+        } else {
+            error_json(output, 7, "request_unconfirmed");
+        }
+        fixture.no_connection();
+    }
 }
 
 #[test]

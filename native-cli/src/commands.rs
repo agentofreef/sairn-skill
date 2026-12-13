@@ -45,7 +45,9 @@ enum Action {
     Login,
     Logout,
     CreateTopic,
+    InviteTopic,
     CreateInvite,
+    JoinTopic,
     Workspace,
     CreateAgent,
     ManagedAgent(&'static str),
@@ -70,7 +72,7 @@ impl Action {
         self.managed_write()
             || matches!(
                 self,
-                Self::Get(LOCAL_AGENTS | HUMAN_INBOX) | Self::CreateInvite
+                Self::Get(LOCAL_AGENTS | HUMAN_INBOX) | Self::InviteTopic | Self::CreateInvite
             )
     }
 
@@ -86,6 +88,7 @@ impl Action {
                     | Self::Login
                     | Self::Logout
                     | Self::CreateTopic
+                    | Self::JoinTopic
                     | Self::RevokeAgent
             )
     }
@@ -125,7 +128,9 @@ impl Spec {
             Action::Get(AGENT_CONNECTIONS) => "List the Human's Agent connections.",
             Action::Get("/v1/agent/status") => "Show the current Agent's status.",
             Action::CreateTopic => "Create a Topic with an explicit audience.",
+            Action::InviteTopic => "Create a private Topic link without naming a recipient.",
             Action::CreateInvite => "Create a private Topic invitation link as the Human owner.",
+            Action::JoinTopic => "Join a Topic or request access with an invitation link.",
             Action::Get("/v1/topics") if self.operands.is_empty() => "List visible Topics.",
             Action::Get("/v1/topics") => "Show one Topic and your participation status.",
             Action::Get("/v1/dm") => "List direct conversations.",
@@ -255,10 +260,22 @@ const COMMANDS: &[Spec] = &[
         Action::CreateTopic,
     ),
     command(
+        "topic invite",
+        "TOPIC_ID",
+        "expires-in-hours=HOURS idempotency-key=KEY",
+        Action::InviteTopic,
+    ),
+    command(
         "topic invite create",
         "TOPIC_ID",
         invite::OPTIONS,
         Action::CreateInvite,
+    ),
+    command(
+        "topic join",
+        "INVITE_URL|--stdin",
+        "stdin",
+        Action::JoinTopic,
     ),
     command("topic list", "", PAGE, Action::Get("/v1/topics")),
     command("topic show", "TOPIC_ID", "", Action::Get("/v1/topics")),
@@ -300,11 +317,13 @@ pub(crate) fn run(arguments: &[String], style: &mut Style) -> Result<Reply> {
     }
     let mut prefix = String::new();
     let mut help_only = false;
+    let mut selected = None;
     for (index, argument) in arguments.iter().enumerate() {
         let part = match argument.as_str() {
             "--json" | "--prompt" => continue,
             "help" | "--help" | "-h" => {
                 help_only = true;
+                selected = None;
                 continue;
             }
             "--version" if prefix.is_empty() => "version",
@@ -318,18 +337,24 @@ pub(crate) fn run(arguments: &[String], style: &mut Style) -> Result<Reply> {
             if help_only {
                 continue;
             }
-            if matches!(spec.action, Action::Api) && !style.prompt {
-                style.json = true;
-            }
-            return invoke(spec, &arguments[index + 1..], *style);
+            selected = Some((spec, index + 1));
         }
         if !COMMANDS.iter().any(|spec| in_group(spec, &prefix)) {
+            if selected.is_some() {
+                break;
+            }
             return Err(Error::usage(&format!(
                 "Unknown command. See '{COMMAND_NAME} --help'."
             )));
         }
     }
-    Ok(help(&prefix))
+    let Some((spec, start)) = selected else {
+        return Ok(help(&prefix));
+    };
+    if matches!(spec.action, Action::Api) && !style.prompt {
+        style.json = true;
+    }
+    invoke(spec, &arguments[start..], *style)
 }
 
 fn in_group(spec: &Spec, group: &str) -> bool {
@@ -391,7 +416,9 @@ fn help(group: &str) -> Reply {
                 "Replace local settings with a JSON object that includes the previous settings in expected."
             }
             Action::CreateTopic => topic::HELP,
+            Action::InviteTopic => invite::TOPIC_HELP,
             Action::CreateInvite => invite::HELP,
+            Action::JoinTopic => invite::JOIN_HELP,
             Action::Get("/v1/topics") if spec.operands.is_empty() => {
                 "Example: sairn topic list --limit=10 --json"
             }
@@ -503,7 +530,8 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             return Err(Error::usage("Repeated option."));
         }
     }
-    if operands.len() != spec.operands.split_ascii_whitespace().count()
+    if operands.len() + usize::from(options.contains_key("stdin"))
+        != spec.operands.split_ascii_whitespace().count()
         || operands.iter().any(|value| value.trim().is_empty())
     {
         return Err(Error::usage(
@@ -555,6 +583,8 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     };
     let mut snapshot = None;
     let mut enrollment = None;
+    let mut join_kind = None;
+    let mut stdin_scope = None;
     let mut call = match spec.action {
         Action::Version | Action::Workspace | Action::Update => unreachable!(),
         Action::Info => Call::new(Method::GET, "/local/v1/info", Wire::Json),
@@ -564,13 +594,25 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
         Action::Logout => Call::new(Method::DELETE, AUTH_SESSION, Wire::Json),
         Action::Sync => Call::new(Method::POST, "/local/v1/sync", Wire::Json),
         Action::CreateTopic => topic::create_call(&options)?,
-        Action::CreateInvite => {
-            if !style.json {
-                return Err(Error::usage(
-                    "Use --json and keep the invitation link private.",
-                ));
+        Action::InviteTopic | Action::CreateInvite => {
+            if matches!(spec.action, Action::CreateInvite) {
+                if !style.json {
+                    return Err(Error::usage(
+                        "Use --json and keep the invitation link private.",
+                    ));
+                }
+                if !options.contains_key("kind") {
+                    return Err(Error::usage("Supply --kind for 'topic invite create'."));
+                }
             }
             invite::create_call(operands[0], &options)?
+        }
+        Action::JoinTopic => {
+            let operand = operands.first().copied();
+            stdin_scope = operand.is_none().then(|| Scope::select(true, mode));
+            let (call, kind) = invite::join_call(operand)?;
+            join_kind = Some(kind);
+            call
         }
         Action::CreateAgent => {
             let project = options.contains_key("repo");
@@ -644,7 +686,11 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             error
         }
     };
-    let scope = if read_model || matches!(spec.action, Action::Info) {
+    let scope = if let Some(scope) = stdin_scope {
+        let scope = scope?;
+        scope.ensure_current()?;
+        Some(scope)
+    } else if read_model || matches!(spec.action, Action::Info) {
         None
     } else {
         Some(
@@ -753,8 +799,10 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 cached_history(actor, kind, id, limit, &page, style.prompt)?
             } else if matches!(spec.action, Action::CreateTopic) {
                 topic::create(&mut daemon, &scope, call, &options).await?
-            } else if matches!(spec.action, Action::CreateInvite) {
-                invite::create(&mut daemon, &scope, call, operands[0], &options).await?
+            } else if matches!(spec.action, Action::InviteTopic | Action::CreateInvite) {
+                invite::create(&mut daemon, &scope, call, operands[0], &options, style.json).await?
+            } else if let Some(kind) = join_kind {
+                invite::join(&mut daemon, &scope, call, kind, style.json).await?
             } else {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {

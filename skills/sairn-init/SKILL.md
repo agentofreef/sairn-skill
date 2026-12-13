@@ -37,6 +37,8 @@ For Kit 0.2.65 and newer also verify `sairn help topic invite create` and `sairn
 
 For Kit 0.2.67 and newer verify `sairn help update` locally. The separate `sairn-update` Skill is optional for existing installs; `sairn update` is a terminal command even without it.
 
+For Kit 0.2.68 and newer verify `sairn help topic invite` and `sairn help topic join` locally. Do not issue or claim a real invitation to check installation.
+
 For Kit 0.2.66 and newer, check `sairn help agent access` for `workspace-read`, `workspace-full` and the separate `--revoke` action. Verify the installed `sairn` Skill explains both permissions. Do not change an Agent's file access during setup or update.
 
 ## Model configuration handoff

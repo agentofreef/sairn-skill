@@ -2,8 +2,31 @@ use super::{
     Call, Daemon, DateTime, Error, Method, Options, Reply, Result, Scope, StatusCode, Value, Wire,
     actor_mismatch, human_id, idempotency_key, ipc, json, prefixed_id,
 };
+use std::io::{self, IsTerminal, Read};
 
 const WEB_ORIGIN: &str = "https://social.foundry-router.online";
+
+pub(super) const TOPIC_HELP: &str =
+    "Only the open Topic's Human owner can issue this link on the default SAIRN API.
+No recipient is required. Expiry: 1–168 hours (default 24).
+Prints only the private URL. Use --json for a receipt including url. Never log the link.
+An idempotency key is generated unless supplied. Check uncertain results before retrying
+with the same Human, request and key. A retry cannot recover a lost link.
+For other invitation kinds, see 'sairn help topic invite create'.
+
+Example: sairn topic invite TOPIC_ID";
+
+pub(super) const JOIN_HELP: &str =
+    "Supply one private Topic URL or pipe it to 'sairn topic join --stdin'.
+Prefer --stdin to keep the link out of shell history and process arguments.
+Only Topic links (/invite?code=tpc_...) and legacy Agent links (/invite/agent/TOPIC_ID/tinv_...)
+from https://social.foundry-router.online are accepted on the default SAIRN API.
+The CLI does not open the URL. It uses the current Human or authorized Agent without
+switching identities or creating a grant.
+The receipt includes topic_id and state: active means joined; requested means approval
+is pending, not membership. Check the result before retrying an uncertain request.
+
+Example: sairn topic join --stdin --json";
 
 pub(super) const OPTIONS: &str = "kind=human|guest|agent|agent_owner|agent-link user-id=USER_ID email=EMAIL guest-name=NAME agent-id=CONNECTION_ID expires-in-hours=HOURS idempotency-key=KEY";
 
@@ -69,7 +92,7 @@ fn recipient(options: &Options<'_>) -> Result<Option<(&'static str, String)>> {
         (Some("agent"), None, None, Some(id), None) if prefixed_id(id, "agtc_") => {
             ("recipient_agent_id", id.to_owned())
         }
-        (Some("agent-link"), None, None, None, None) => return Ok(None),
+        (None | Some("agent-link"), None, None, None, None) => return Ok(None),
         (Some("guest"), None, None, None, Some(raw)) => {
             let name = raw.trim();
             if name.is_empty() || name.chars().count() > 80 || name.contains(['\0', '\r', '\n']) {
@@ -108,7 +131,7 @@ fn require_default_api(base: &str) -> Result<()> {
         return Err(Error::new(
             2,
             "invalid_config",
-            "--kind agent-link requires the default SAIRN API with a known Web origin.",
+            "This invitation requires the default SAIRN API with a known Web origin.",
         ));
     }
     Ok(())
@@ -123,13 +146,19 @@ fn call_for_api(topic: &str, options: &Options<'_>, base: &str) -> Result<Call> 
         return Err(Error::usage("Supply a canonical Topic ID (topic_...)."));
     }
     let mut body = json!({"expires_in_hours": hours(options)?});
-    let endpoint = if let Some((field, target)) = recipient(options)? {
-        body["purpose"] = json!(options["kind"]);
-        body[field] = Value::String(target);
-        "passes"
-    } else {
+    let target = recipient(options)?;
+    if target.is_none() {
         require_default_api(base)?;
+    }
+    let kind = options.get("kind").copied().unwrap_or("topic");
+    let endpoint = if kind == "agent-link" {
         "agent-invitations"
+    } else {
+        body["purpose"] = json!(kind);
+        if let Some((field, recipient)) = target {
+            body[field] = Value::String(recipient);
+        }
+        "passes"
     };
     let route = format!("/v1/topics/{topic}/{endpoint}");
     let mut call = Call::new(Method::POST, route, Wire::Json);
@@ -142,18 +171,21 @@ fn call_for_api(topic: &str, options: &Options<'_>, base: &str) -> Result<Call> 
     Ok(call)
 }
 
+fn pass_link(url: &str) -> Option<(&str, &str)> {
+    let (origin, code) = url.split_once("/invite?code=")?;
+    let hex = code.strip_prefix("tpc_")?;
+    (hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some((origin, code))
+}
+
 fn valid_link(base: &str, url: &str, code: &str) -> bool {
-    let Some((origin, secret)) = url.split_once("/invite?code=") else {
+    let Some((origin, secret)) = pass_link(url) else {
         return false;
     };
-    if secret != code
-        || !code.strip_prefix("tpc_").is_some_and(|hex| {
-            hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-    {
+    if secret != code {
         return false;
     }
     if base == ipc::DEFAULT_API {
@@ -188,8 +220,10 @@ fn valid_expiry(value: &Value, hours: u8) -> bool {
         .is_some_and(|expires| expires - created == chrono::Duration::hours(i64::from(hours)))
 }
 
-fn receipt(mut value: Value, base: &str, topic: &str, options: &Options<'_>) -> Result<Reply> {
-    let Some((field, target)) = recipient(options)? else {
+fn receipt(mut value: Value, base: &str, topic: &str, options: &Options<'_>) -> Result<Value> {
+    let target = recipient(options)?;
+    let kind = options.get("kind").copied().unwrap_or("topic");
+    if kind == "agent-link" {
         let code = value["code"]
             .as_str()
             .filter(|code| prefixed_id(code, "tinv_"))
@@ -200,19 +234,19 @@ fn receipt(mut value: Value, base: &str, topic: &str, options: &Options<'_>) -> 
         {
             return Err(Error::unconfirmed());
         }
-        return Ok(Reply::Json(json!({
+        return Ok(json!({
             "topic_id": topic,
             "kind": "agent-link",
             "expires_at": value["expires_at"],
             "url": format!("{WEB_ORIGIN}/invite/agent/{topic}/{code}"),
-        })));
-    };
+        }));
+    }
     if !value["id"]
         .as_str()
         .is_some_and(|id| prefixed_id(id, "tpass_"))
         || value["topic_id"] != topic
-        || value["purpose"] != options["kind"]
-        || value[field] != target
+        || value["purpose"] != kind
+        || kind == "topic" && base != ipc::DEFAULT_API
         || value["status"] != "available"
         || value["allow_join_request"] != false
         || !valid_expiry(&value, hours(options)?)
@@ -224,9 +258,13 @@ fn receipt(mut value: Value, base: &str, topic: &str, options: &Options<'_>) -> 
         return Err(Error::unconfirmed());
     }
     let fields = value.as_object_mut().ok_or_else(Error::unconfirmed)?;
-    fields.remove(field);
+    if let Some((field, recipient)) = target
+        && fields.remove(field) != Some(Value::String(recipient))
+    {
+        return Err(Error::unconfirmed());
+    }
     fields.remove("code");
-    if field == "guest_name" {
+    if kind == "guest" {
         match (
             fields.remove("responder_user_id"),
             fields.remove("responder_agent_id"),
@@ -249,7 +287,7 @@ fn receipt(mut value: Value, base: &str, topic: &str, options: &Options<'_>) -> 
     if fields.keys().any(|key| !public.contains(&key.as_str())) {
         return Err(Error::unconfirmed());
     }
-    Ok(Reply::Json(value))
+    Ok(value)
 }
 
 fn create_error(error: Error, generated: Option<String>) -> Error {
@@ -307,11 +345,12 @@ pub(super) async fn create(
     mut call: Call,
     topic: &str,
     options: &Options<'_>,
+    json_output: bool,
 ) -> Result<Reply> {
     if scope.actor() != Some("human") {
         return Err(actor_mismatch());
     }
-    if options.get("kind") == Some(&"agent-link") {
+    if matches!(options.get("kind").copied(), None | Some("agent-link")) {
         require_default_api(&scope.base)?;
     }
     let mut generated = None;
@@ -327,11 +366,127 @@ pub(super) async fn create(
         generated = Some(format!("invite-{:032x}", u128::from_ne_bytes(bytes)));
         call.key.clone_from(&generated);
     }
-    daemon
+    let value = daemon
         .request(scope, call)
         .await
         .and_then(|reply| receipt(reply.into_json()?, &scope.base, topic, options))
-        .map_err(|error| create_error(error, generated))
+        .map_err(|error| create_error(error, generated))?;
+    if json_output {
+        return Ok(Reply::Json(value));
+    }
+    let url = value["url"].as_str().ok_or_else(Error::unconfirmed)?;
+    Ok(Reply::Text(format!("{url}\n")))
+}
+
+pub(super) enum JoinKind {
+    TopicPass,
+    AgentLink(String),
+}
+
+pub(super) fn join_call(operand: Option<&str>) -> Result<(Call, JoinKind)> {
+    let mut input = String::new();
+    let url = if let Some(url) = operand {
+        url
+    } else {
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            return Err(Error::usage("Pipe one private invitation URL to --stdin."));
+        }
+        stdin
+            .lock()
+            .take(256)
+            .read_to_string(&mut input)
+            .map_err(|_| Error::usage("Could not read the invitation URL from stdin."))?;
+        input
+            .strip_suffix("\r\n")
+            .or_else(|| input.strip_suffix('\n'))
+            .unwrap_or(&input)
+    };
+    let (route, body, kind) = if let Some((WEB_ORIGIN, code)) = pass_link(url) {
+        (
+            "/v1/topic-passes/accept".to_owned(),
+            json!({"code": code, "expected_purpose": "topic"}),
+            JoinKind::TopicPass,
+        )
+    } else if let Some((WEB_ORIGIN, path)) = url.split_once("/invite/agent/")
+        && let Some((topic, code)) = path.split_once('/')
+        && prefixed_id(topic, "topic_")
+        && prefixed_id(code, "tinv_")
+    {
+        (
+            format!("/v1/topics/{topic}/agent-invitations/redeem"),
+            json!({"code": code}),
+            JoinKind::AgentLink(topic.to_owned()),
+        )
+    } else {
+        return Err(Error::usage("Supply one valid SAIRN Topic invitation URL."));
+    };
+    require_default_api(&ipc::configured_api().unwrap_or_default())?;
+    let mut call = Call::new(Method::POST, route, Wire::Json);
+    call.body = body.to_string().into_bytes();
+    call.success_status = Some(StatusCode::OK);
+    Ok((call, kind))
+}
+
+fn join_error(error: Error) -> Error {
+    let (code, message) = match error.exit {
+        2 => (
+            "invalid_topic_pass",
+            "Check that this is a Topic invitation.",
+        ),
+        3 => ("unauthorized", "Check the current Human or Agent login."),
+        4 if error.is_remote(StatusCode::FORBIDDEN, "actor_mismatch") => return actor_mismatch(),
+        4 => (
+            "forbidden",
+            "The current actor cannot accept this invitation.",
+        ),
+        5 => ("not_found", "The Topic or invitation is unavailable."),
+        6 => ("invite_conflict", "The invitation could not be accepted."),
+        8 => (
+            "approval_required",
+            "Approval is required to accept this invitation.",
+        ),
+        _ => return Error::unconfirmed(),
+    };
+    Error::new(error.exit, code, message)
+}
+
+pub(super) async fn join(
+    daemon: &mut Daemon,
+    scope: &Scope,
+    call: Call,
+    kind: JoinKind,
+    json_output: bool,
+) -> Result<Reply> {
+    require_default_api(&scope.base)?;
+    let value = daemon
+        .request(scope, call)
+        .await
+        .map_err(join_error)?
+        .into_json()?;
+    if value.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err(Error::unconfirmed());
+    }
+    let topic = value["topic_id"]
+        .as_str()
+        .filter(|id| prefixed_id(id, "topic_"))
+        .ok_or_else(Error::unconfirmed)?;
+    let field = match kind {
+        JoinKind::TopicPass => "state",
+        JoinKind::AgentLink(expected) if expected == topic => "participation_state",
+        JoinKind::AgentLink(_) => return Err(Error::unconfirmed()),
+    };
+    let state = value[field].as_str().ok_or_else(Error::unconfirmed)?;
+    let status = match state {
+        "active" => "joined",
+        "requested" => "pending approval, not joined",
+        _ => return Err(Error::unconfirmed()),
+    };
+    if json_output {
+        Ok(Reply::Json(json!({"topic_id": topic, "state": state})))
+    } else {
+        Ok(Reply::Text(format!("Topic {topic}: {state} ({status})\n")))
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +507,79 @@ mod tests {
             "created_at": "2026-12-12T00:00:00.123456Z", "expires_at": EXPIRES,
             "url": format!("{WEB_ORIGIN}/invite?code={CODE}"), "code": CODE,
         })
+    }
+
+    #[test]
+    fn topic_pass_requires_a_matching_unbound_receipt() {
+        let options = Options::new();
+        let mut issued = pass();
+        issued["purpose"] = json!("topic");
+        let mut expected = issued.clone();
+        expected.as_object_mut().unwrap().remove("code");
+        assert_eq!(
+            receipt(issued.clone(), ipc::DEFAULT_API, TOPIC, &options).unwrap(),
+            expected
+        );
+        for (field, wrong) in [
+            ("purpose", json!("human")),
+            ("recipient_user_id", json!(USER)),
+            ("recipient_agent_id", json!(AGENT)),
+            ("guest_name", json!("Mina")),
+            ("allow_join_request", json!(true)),
+            ("expires_at", Value::Null),
+            (
+                "url",
+                json!(format!("{WEB_ORIGIN}.invalid/invite?code={CODE}")),
+            ),
+        ] {
+            let mut changed = issued.clone();
+            changed[field] = wrong;
+            assert!(receipt(changed, ipc::DEFAULT_API, TOPIC, &options).is_err());
+        }
+    }
+
+    #[test]
+    fn join_rejects_noncanonical_links_without_echoing_secrets() {
+        let path = format!("/invite?code={CODE}");
+        let link = format!("{WEB_ORIGIN}{path}");
+        let agent_code = "tinv_0123456789abcdef0123456789abcdef";
+        let agent_path = format!("/invite/agent/{TOPIC}/{agent_code}");
+        for url in [
+            CODE.to_owned(),
+            path.clone(),
+            format!("{WEB_ORIGIN}.invalid{path}"),
+            format!("{WEB_ORIGIN}@other.invalid{path}"),
+            format!("https://name@social.foundry-router.online{path}"),
+            format!("https://other.invalid/{link}"),
+            format!("{WEB_ORIGIN}:443{path}"),
+            format!("{WEB_ORIGIN}/other/..{path}"),
+            format!("{WEB_ORIGIN}.invalid{agent_path}"),
+            format!("{WEB_ORIGIN}@other.invalid{agent_path}"),
+            format!("{WEB_ORIGIN}/invite/agent/{TOPIC}/{CODE}"),
+            format!("{WEB_ORIGIN}/invite/agent/{USER}/{agent_code}"),
+            format!("{WEB_ORIGIN}/invite/agent/{TOPIC}/../{agent_code}"),
+            format!("{WEB_ORIGIN}{agent_path}/"),
+            format!("{WEB_ORIGIN}{agent_path}?code={CODE}"),
+            format!("{WEB_ORIGIN}{agent_path}#"),
+            format!("{WEB_ORIGIN}/invite?code={agent_code}"),
+            link.replace("https:", "http:"),
+            link.replace("/invite", "/%69nvite"),
+            link.replace("tpc_", "tpc_%30"),
+            link.replace("abcdef", "ABCDEF"),
+            link.replace("abcdef", "abcdeg"),
+            link[..link.len() - 1].to_owned(),
+            format!("{link}0"),
+            format!("{link}&code={CODE}"),
+            format!("{link}#"),
+            format!("{link}\n"),
+            format!(" {link}"),
+        ] {
+            let Err(error) = join_call(Some(&url)) else {
+                panic!("accepted a noncanonical invitation");
+            };
+            assert_eq!(json!(error)["code"], "invalid_usage");
+            assert!(!json!(error).to_string().contains(&url));
+        }
     }
 
     #[test]
@@ -387,7 +615,7 @@ mod tests {
             issued[field] = json!(target);
             expected.as_object_mut().unwrap().remove("code");
             let reply = receipt(issued, ipc::DEFAULT_API, TOPIC, &options).unwrap();
-            assert_eq!(reply.into_json().unwrap(), expected);
+            assert_eq!(reply, expected);
         }
     }
 
@@ -416,7 +644,7 @@ mod tests {
             serde_json::from_slice::<Value>(&call.body).unwrap(),
             json!({"purpose": "guest", "guest_name": name, "expires_in_hours": 0})
         );
-        let result = check(&issued, &options).unwrap().into_json().unwrap();
+        let result = check(&issued, &options).unwrap();
         assert_eq!(result.get("expires_at"), Some(&Value::Null));
         assert!(result.get("guest_name").is_none());
         assert!(result.get("responder_user_id").is_none());
@@ -531,7 +759,7 @@ mod tests {
         let issued = json!({"code": code, "expires_at": EXPIRES});
         let result = receipt(issued.clone(), ipc::DEFAULT_API, TOPIC, &options).unwrap();
         assert_eq!(
-            result.into_json().unwrap(),
+            result,
             json!({"kind": "agent-link", "topic_id": TOPIC, "expires_at": EXPIRES,
                 "url": format!("https://social.foundry-router.online/invite/agent/{TOPIC}/{code}")})
         );

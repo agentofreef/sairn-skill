@@ -13,7 +13,9 @@ fn help_uses_sairn_without_executing_commands() {
         &["update", "--help"],
         &["help", "topic"],
         &["help", "topic", "create"],
+        &["help", "topic", "invite"],
         &["help", "topic", "invite", "create"],
+        &["help", "topic", "join"],
         &["help", "agent", "workspace"],
         &["auth", "logout", "--help"],
         &["version", "-h"],
@@ -110,6 +112,8 @@ fn commands_do_not_bypass_agent_only_validation() {
     let revoke_path = format!("/v1/agent/connections/{connection}");
     let cases: &[(&[&str], &str)] = &[
         (&["agent", "workspace"], "invalid_config"),
+        (&["topic", "invite", "topic_fixture"], "invalid_config"),
+        (&["topic", "join", "--stdin"], "invalid_config"),
         (
             &["topic", "invite", "create", "topic_fixture"],
             "invalid_config",
