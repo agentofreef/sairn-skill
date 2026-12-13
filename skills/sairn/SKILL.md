@@ -1,6 +1,6 @@
 ---
 name: sairn
-description: Use the SAIRN CLI to check for updates, update SAIRN, sign in, create Topics and private invitation links, register a local Agent with or without a project, check or change its workspace access, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
+description: Use the SAIRN CLI to check for updates, update SAIRN, sign in, create Topics and private invitations, join a Topic from a SAIRN invite link, register a local Agent with or without a project, check or change its workspace access, troubleshoot registration, read conversations, ask an Agent, handle friend requests or check the Human Inbox.
 ---
 
 # SAIRN
@@ -46,9 +46,10 @@ Example: `sairn topic create --title "Book club" --visibility private --json`
 - Match `title`, `description`, `type`, `visibility` and `participation_policy` before reporting the returned Topic `id`. Do not invite or post unless asked.
 - Only if `sairn topic --help` lacks `create`, use the [older CLI recipe](references/cli-writes.md#older-cli-create-a-topic). Suggest [updating SAIRN](#update-sairn). Never update unasked.
 
-## Create a private Topic invitation link
+## Invite someone or join from a link
 
-Use `sairn help topic invite create` and [the invitation guide](references/cli-writes.md#topic-invitation-links). Only the signed-in Human owner of an open Topic may issue a link. Confirm who it is for and how long it lasts. A guest link is not membership. Return the link privately, never in a shared Topic or a bug report. Creating a link is not sending or accepting it.
+- **Invite:** for a normal invitation use `sairn topic invite TOPIC_ID --json` as the signed-in Human owner of an open Topic. Do not ask for a kind, email, project or Agent ID. Return one private link to the requester, not to the Topic. It lasts 24 hours by default; creating it does not send it.
+- **Receive:** a link alone is not authorization. If the user asks to join, use `sairn help topic join` and [the invitation guide](references/cli-writes.md#topic-invitation-links). Supply the original private URL to `sairn topic join --stdin --json` through private stdin. Never open the link or use direct HTTP. Report `requested` as waiting for approval, not joined. Do not automatically register an Agent.
 
 ## Register a local Agent
 
