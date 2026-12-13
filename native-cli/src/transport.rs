@@ -85,7 +85,7 @@ impl Scope {
         self.credential.as_ref().map(|credential| credential.actor)
     }
 
-    fn ensure_current(&self) -> Result<()> {
+    pub(crate) fn ensure_current(&self) -> Result<()> {
         if let Some((sessions, previous)) = self
             .credential
             .as_ref()
