@@ -116,6 +116,34 @@ test('if a folder disappeared since the last refresh, keep copying and revocatio
   assert.deepEqual(workspaceModes(current()!), []);
 });
 
+test('a refresh during folder opening cannot leave a missing directory open for new grants', async () => {
+  const { desktop, calls, current, expected, overrides } = await workspaceFixture();
+  const opening = deferred();
+  overrides.open_workspace = () => opening.promise;
+  const result = desktop.openWorkspace(agentId, expected);
+  await desktop.refresh();
+  assert.deepEqual(current(), expected);
+  opening.reject({ status: 409, code: 'agent_worktree_unavailable' });
+  assert.equal(await result, 'workspaceUnavailable');
+  assert.deepEqual(current(), { ...expected, available: false });
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-full'), 'workspaceChanged');
+  assert.equal(calls.some(request => request.op === 'workspace_access'), false);
+});
+
+test('a delayed missing directory response does not disable a replacement or a newer revision', async () => {
+  for (const latest of [updatedWorkspace, { ...workspace, path: '/new/worktree-local_agent' }]) {
+    const { desktop, current, expected, overrides } = await workspaceFixture();
+    const opening = deferred();
+    overrides.open_workspace = () => opening.promise;
+    const result = desktop.openWorkspace(agentId, expected);
+    overrides.settings = () => inspector(latest);
+    await desktop.refresh();
+    opening.reject({ status: 409, code: 'agent_worktree_unavailable' });
+    assert.equal(await result, 'workspaceChanged');
+    assert.deepEqual(current(), latest);
+  }
+});
+
 test('missing, stale and deselected workspaces never dispatch an open request', async () => {
   const { desktop, calls, current, expected } = await workspaceFixture({ ...workspace, available: false });
   assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceUnavailable');

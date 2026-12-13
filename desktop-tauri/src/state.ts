@@ -36,6 +36,11 @@ export function localWorkspace(view: View, agent: Agent) {
       view.workspaceBindings.get(agent.id) === workspace.deviceId) return workspace;
 }
 
+function sameWorkspaceBinding(current: AgentWorkspace, expected: AgentWorkspace) {
+  return current.deviceId === expected.deviceId && current.alias === expected.alias && current.path === expected.path &&
+    current.mode === expected.mode && current.harness === expected.harness;
+}
+
 export const emptyDraft: Draft = { text: '', phase: 'ready' };
 const noAccount = (version = '', phase: View['phase'] = 'boot'): View => ({
   phase, version, page: 'home', syncing: false, synced: false, topics: [], dms: [], contacts: [], devices: [], loaded: {}, unread: null,
@@ -1055,9 +1060,9 @@ export class Desktop {
       }
       if (detail.code === 'agent_worktree_unavailable') {
         const settings = this.view.settings;
-        if (settings && this.selectedWorkspace(id) === expected) {
-          this.setRoster({ settings: { ...settings, workspaces: { ...settings.workspaces, [id]: { ...expected, available: false } } } });
-        }
+        const current = this.selectedWorkspace(id);
+        if (!settings || !current || !sameWorkspaceBinding(current, expected) || current.revision !== expected.revision) return 'workspaceChanged';
+        this.setRoster({ settings: { ...settings, workspaces: { ...settings.workspaces, [id]: { ...current, available: false } } } });
         return 'workspaceUnavailable';
       }
       return 'workspaceOpenFailed';
@@ -1090,9 +1095,7 @@ export class Desktop {
       if (issue) return issue;
       const fresh = this.view.devices.find(row => row.id === id);
       const workspace = fresh && localWorkspace(this.view, fresh);
-      if (!verified || selection !== this.selection || !workspace || workspace.alias !== expected.alias ||
-          workspace.deviceId !== expected.deviceId || workspace.path !== expected.path || workspace.access !== mode ||
-          workspace.mode !== expected.mode || workspace.harness !== expected.harness ||
+      if (!verified || selection !== this.selection || !workspace || !sameWorkspaceBinding(workspace, expected) || workspace.access !== mode ||
           (mode !== 'read-only' && !workspaceModes(workspace).includes(mode)) ||
           BigInt(workspace.revision) !== BigInt(expected.revision) + 1n) return 'workspaceUnconfirmed';
       return '';
