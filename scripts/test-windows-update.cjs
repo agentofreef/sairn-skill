@@ -802,6 +802,31 @@ test('the setup lock names the backup before the update changes anything, and a 
   assert.throws(() => acquireLock({ ps: () => '' }, lock), /previous suite may need to be restored from .*previous-for-release/);
 });
 
+for (const operation of ['move-directory', 'start-daemon', 'start-desktop']) {
+  test(`a PowerShell timeout after ${operation} retains the lock and backup without retrying or rolling back`, async testContext => {
+    const { ctx, exists, run } = fixture(testContext);
+    const lock = takeLock(ctx);
+    const original = ctx.ps;
+    const operations = [];
+    ctx.ps = (command, params, options) => {
+      const result = original(command, params, options);
+      operations.push(options.operation);
+      if (options.operation === operation) {
+        throw Object.assign(new Error('Could not run powershell.exe (ETIMEDOUT).'), { processError: true, code: 'ETIMEDOUT' });
+      }
+      return result;
+    };
+    await assert.rejects(run(), /ETIMEDOUT.*Recovery is unconfirmed.*Do not retry automatically/);
+    cleanupStage(ctx);
+    releaseLock(ctx);
+    assert.equal(operations.indexOf(operation), operations.length - 1);
+    const backup = win32.join(ctx.stage, 'previous-for-release');
+    assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).recovery, backup);
+    assert.ok(exists(win32.join(backup, 'desktop-registry.json')));
+    assert.ok(exists(win32.join(backup, 'runtime', 'signed-build.json')));
+  });
+}
+
 test('a confirmed update or rollback releases the setup lock that named the backup', async t => {
   for (const fail of [false, true]) {
     const { ctx, config, exists, run } = fixture(t);

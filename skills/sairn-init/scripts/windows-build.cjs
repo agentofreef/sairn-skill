@@ -60,12 +60,12 @@ function systemEnv(ctx) {
 }
 
 function folders(ctx) {
-  const { profile, roaming, programData } = JSON.parse(ctx.ps(KNOWN_FOLDERS));
+  const { profile, roaming, programData } = JSON.parse(ctx.ps(KNOWN_FOLDERS, {}, { operation: 'known-folders' }));
   return { profile: local(profile), roaming: local(roaming), programData: local(programData) };
 }
 
 function wingetInstall(ctx, id, flags) {
-  const app = ctx.ps(OFFICIAL_WINGET);
+  const app = ctx.ps(OFFICIAL_WINGET, {}, { operation: 'find-winget' });
   if (!app) throw new Error(`Install ${id} through your organization or enable Microsoft's official App Installer (WinGet) and retry.`);
   const winget = local(app);
   const known = folders(ctx);
@@ -105,10 +105,10 @@ function ensureRuntimeTools(ctx, { update = false } = {}) {
     git = workerGit(ctx);
     if (!git) throw new Error('Git for Windows was not found in a standard install location after WinGet recovery.');
   }
-  if (ctx.ps(WEBVIEW2) !== 'yes') {
+  if (ctx.ps(WEBVIEW2, {}, { operation: 'check-webview2' }) !== 'yes') {
     if (update) throw new Error('Verify or repair the official WebView2 Runtime before updating.');
     wingetInstall(ctx, 'Microsoft.EdgeWebView2Runtime', ['--architecture', ctx.arch, '--scope', 'user']);
-    if (ctx.ps(WEBVIEW2) !== 'yes') throw new Error('The official WebView2 Runtime is not registered after installation.');
+    if (ctx.ps(WEBVIEW2, {}, { operation: 'check-webview2' }) !== 'yes') throw new Error('The official WebView2 Runtime is not registered after installation.');
   }
   return { git };
 }

@@ -27,7 +27,7 @@ function registryPath(ctx) {
     if ($kind -notin @('String','ExpandString')) { throw 'User PATH is not a registry string.' }
     $expanded=if ($kind -eq 'ExpandString') { [Environment]::ExpandEnvironmentVariables($raw) } else { $raw }
     @{raw=$raw; kind=$kind; expanded=$expanded; machine=[Environment]::GetEnvironmentVariable('Path','Machine')} | ConvertTo-Json -Compress
-  `));
+  `, {}, { operation: 'read-path' }));
 }
 
 // The sairn and jcode a new terminal finds: Machine PATH first, then the user PATH.
@@ -39,7 +39,7 @@ function pathCommands(ctx, { machine, expanded } = registryPath(ctx)) {
         if ($command) { $commands[$name]=$command.Path }
     }
     $commands | ConvertTo-Json -Compress
-  `, { Path: [machine, expanded].filter(Boolean).join(';') }));
+  `, { Path: [machine, expanded].filter(Boolean).join(';') }, { operation: 'resolve-commands' }));
   return { sairn, jcode };
 }
 
@@ -75,7 +75,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr wp,st
             [void][SairnSetup.EnvironmentNotify]::SendMessageTimeout([IntPtr]0xffff,0x1a,[IntPtr]::Zero,'Environment',2,1000,[ref]$result)
         }
     } finally { $key.Dispose() }
-  `, { SAIRN_PATH_BIN: ctx.binDir });
+  `, { SAIRN_PATH_BIN: ctx.binDir }, { operation: 'write-path' });
   const stored = registryPath(ctx);
   if (!samePath(stored.expanded?.split(';')[0], ctx.binDir)) throw new Error('The saved user PATH does not start with the SAIRN bin.');
   return pathCommands(ctx, stored);
@@ -114,7 +114,7 @@ function processes(ctx, includeCli = false) {
         @{name=$_.ProcessName; pid=$_.Id; session=$_.SessionId; path=$_.Path; window=$_.MainWindowHandle -ne [IntPtr]::Zero}
     })
     ConvertTo-Json -InputObject $items -Compress
-  `));
+  `, {}, { operation: 'list-processes' }));
   return items.filter(item => item.name !== 'sairn' || (includeCli && samePath(item.path, join(ctx.binDir, 'sairn.exe'))));
 }
 
@@ -137,9 +137,17 @@ function readDaemon(ctx, version) {
 }
 
 function startProgram(ctx, file, runtime = false, track = false) {
-  const options = runtime ? { env: Object.fromEntries(localModelVariables
-    .filter(name => process.env[name]).map(name => [name, process.env[name]])) } : undefined;
+  const env = runtime ? Object.fromEntries(localModelVariables
+    .filter(name => process.env[name]).map(name => [name, process.env[name]])) : undefined;
   const result = ctx.ps(String.raw`
+    Add-Type -Namespace SairnSetup -Name LaunchPipes -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int device);
+[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+'@
+    foreach ($device in -11,-12) {
+        $handle = [SairnSetup.LaunchPipes]::GetStdHandle($device)
+        if (![SairnSetup.LaunchPipes]::SetHandleInformation($handle,1,0)) { throw 'Could not isolate the setup output pipes.' }
+    }
     $options=@{FilePath=$env:SAIRN_START_FILE;WorkingDirectory=[IO.Path]::GetDirectoryName($env:SAIRN_START_FILE);PassThru=$true}
     if ($env:SAIRN_START_RUNTIME -eq '1') { $options.ArgumentList='serve'; $options.WindowStyle='Hidden' }
     if ($env:SAIRN_TRACK_START -ne '1') { (Start-Process @options).Id; return }
@@ -155,7 +163,8 @@ function startProgram(ctx, file, runtime = false, track = false) {
         $exitCode=if ($child.WaitForExit(750)) { $child.ExitCode }
         ConvertTo-Json -Compress -InputObject @{pid=$child.Id; born=$born; exitCode=$exitCode}
     } finally { $child.Dispose() }
-  `, { SAIRN_START_FILE: file, SAIRN_START_RUNTIME: runtime ? '1' : '0', SAIRN_TRACK_START: track ? '1' : '0' }, options);
+  `, { SAIRN_START_FILE: file, SAIRN_START_RUNTIME: runtime ? '1' : '0', SAIRN_TRACK_START: track ? '1' : '0' },
+  { operation: runtime ? 'start-daemon' : 'start-desktop', env });
   return track ? JSON.parse(result) : Number(result);
 }
 
@@ -201,7 +210,7 @@ function placeRuntime(ctx, candidate) {
 }
 
 function moveDirectory(ctx, from, to) {
-  ctx.ps('[IO.Directory]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to });
+  ctx.ps('[IO.Directory]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to }, { operation: 'move-directory' });
 }
 
 function releaseOnlyError(ctx, ready, reason = ready.rejected) {
@@ -533,7 +542,7 @@ async function install(ctx, release, build, initial, ready) {
         $result=Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
         if (!$result.ReturnValue) { $result.Sid }
     }
-  `, { SAIRN_DESKTOP_PID: String(desktop.pid) });
+  `, { SAIRN_DESKTOP_PID: String(desktop.pid) }, { operation: 'desktop-owner' });
   if (owner !== ctx.windows.userSid) throw new Error('The Desktop window does not belong to this Windows user.');
   const pathFound = completePath(ctx);
   const receipt = releaseReceipt(ctx, candidate);
@@ -545,12 +554,15 @@ async function install(ctx, release, build, initial, ready) {
   };
 }
 
-// A process's creation time (FILETIME UTC), or null when it is gone or not this user's to read.
 function processStart(ctx, pid) {
-  return ctx.ps(String.raw`
-    $p=Get-Process -Id ([int]$env:SAIRN_LOCK_PID) -ErrorAction SilentlyContinue
-    if ($p) { try { [string]$p.StartTime.ToFileTimeUtc() } catch { } finally { $p.Dispose() } }
-  `, { SAIRN_LOCK_PID: String(pid) }) || null;
+  const born = ctx.ps(String.raw`
+    try { $owner = [Diagnostics.Process]::GetProcessById([int]$env:SAIRN_LOCK_PID) }
+    catch [ArgumentException] { 'missing'; return }
+    try { [string]$owner.StartTime.ToFileTimeUtc() } finally { $owner.Dispose() }
+  `, { SAIRN_LOCK_PID: String(pid) }, { operation: 'lock-owner' });
+  if (born === 'missing' && pid !== process.pid) return null;
+  if (typeof born !== 'string' || !/^[1-9]\d*$/.test(born)) throw new Error('Could not confirm the setup lock owner. No existing state was changed.');
+  return born;
 }
 
 const lockRecord = (ctx, recovery) => JSON.stringify({ pid: process.pid, born: ctx.lock.born, ...(recovery && { recovery }) });
@@ -559,20 +571,34 @@ const lockRecord = (ctx, recovery) => JSON.stringify({ pid: process.pid, born: c
 // another process) the lock is stale and is replaced. A lock that names a backup (`recovery`)
 // is never replaced: its run stopped while the installed suite was being replaced.
 function acquireLock(ctx, lock) {
-  ctx.lock = { path: lock, born: processStart(ctx, process.pid) };
-  try { fs.writeFileSync(lock, lockRecord(ctx), { flag: 'wx' }); return; }
-  catch (error) { if (error.code !== 'EEXIST') throw error; }
-  let held;
-  try { held = JSON.parse(fs.readFileSync(lock, 'utf8')); } catch {}
-  if (held?.recovery) {
-    throw new Error(`A previous update stopped without confirming that the installed suite is intact. The previous suite may need to be restored from ${held.recovery} before retrying; then delete ${lock}. Do not retry automatically.`);
+  const busy = `Another SAIRN setup is running (${lock}). No existing state was changed.`;
+  let previous;
+  if (fs.lstatSync(lock, { throwIfNoEntry: false })) {
+    let held;
+    try { previous = fs.readFileSync(lock, 'utf8'); held = JSON.parse(previous); } catch {}
+    if (held?.recovery) {
+      throw new Error(`A previous update stopped without confirming that the installed suite is intact. The previous suite may need to be restored from ${held.recovery} before retrying; then delete ${lock}. Do not retry automatically.`);
+    }
+    if (!Number.isInteger(held?.pid) || held.pid < 1 || held.pid > 0x7fffffff || typeof held.born !== 'string' || !/^[1-9]\d*$/.test(held.born)) {
+      throw new Error(`A setup lock without a readable owner exists at ${lock}. If no setup is running, delete it and retry. No existing state was changed.`);
+    }
+    if (processStart(ctx, held.pid) === held.born) throw new Error(busy);
   }
-  if (!Number.isInteger(held?.pid)) throw new Error(`A setup lock without a readable owner exists at ${lock}. If no setup is running, delete it and retry. No existing state was changed.`);
-  const start = processStart(ctx, held.pid);
-  if (start !== null && start === held.born) throw new Error(`Another SAIRN setup is running (${lock}). No existing state was changed.`);
-  // ponytail: replacing a stale lock is not atomic; two setups started in the same instant could both proceed.
-  fs.rmSync(lock);
-  fs.writeFileSync(lock, lockRecord(ctx), { flag: 'wx' });
+  ctx.lock = { path: lock, born: processStart(ctx, process.pid) };
+  if (previous !== undefined) {
+    const claim = `${lock}.reclaim`;
+    try { fs.writeFileSync(claim, lockRecord(ctx), { flag: 'wx' }); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      throw new Error('The setup lock is being reclaimed or a previous reclaim was interrupted. Do not retry automatically.');
+    }
+    try {
+      if (fs.readFileSync(lock, 'utf8') !== previous) throw new Error('The setup lock changed while checking its owner. Do not retry automatically.');
+      fs.rmSync(lock);
+    } finally { fs.rmSync(claim); }
+  }
+  try { fs.writeFileSync(lock, lockRecord(ctx), { flag: 'wx' }); }
+  catch (error) { throw error.code === 'EEXIST' ? new Error(busy) : error; }
 }
 
 // Before the installed suite is changed, the lock names the backup to restore from, so even a killed

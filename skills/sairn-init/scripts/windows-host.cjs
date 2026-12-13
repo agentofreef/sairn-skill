@@ -7,6 +7,14 @@ const { basename, dirname, join } = require('node:path').win32;
 
 const machines = { arm64: 0xaa64, x64: 0x8664 };
 const samePath = (actual, expected) => typeof actual === 'string' && actual.toLowerCase() === expected.toLowerCase();
+const powerShellSeconds = new Map([
+  ['host-probe', 60], ['read-path', 60], ['resolve-commands', 60], ['write-path', 90],
+  ['list-processes', 60], ['start-daemon', 60], ['start-desktop', 60], ['move-directory', 60],
+  ['desktop-owner', 60], ['lock-owner', 60], ['inspect-process', 60], ['probe-console', 60],
+  ['stop-daemon', 90], ['cleanup-desktop', 90], ['move-file', 60], ['read-registry', 60], ['restore-registry', 60],
+  ['create-stage', 60], ['extract-runtime', 300], ['desktop-receipt', 60], ['desktop-version', 60], ['install-desktop', 300],
+  ['known-folders', 60], ['find-winget', 60], ['check-webview2', 60],
+]);
 
 function hash(file) {
   const handle = openSync(file, 'r');
@@ -79,11 +87,29 @@ function host() {
     return { status: result.status, stdout, stderr };
   }
 
-  function ps(command, params = {}, options = {}) {
+  function ps(command, params = {}, { operation, env: extraEnv } = {}) {
+    const seconds = powerShellSeconds.get(operation);
+    if (!seconds) throw new Error('Unsupported PowerShell operation.');
+    const report = outcome => console.error(`SAIRN_POWERSHELL operation=${operation} result=${outcome} timeout_seconds=${seconds}`);
     const prefix = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ";
-    const result = run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', prefix + command], {
-      ...options, env: { ...env, PSModulePath: join(dirname(powershell), 'Modules'), ...options.env, ...params },
-    });
+    let result;
+    try {
+      result = run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', prefix + command], {
+        timeout: seconds * 1000, allowFailure: true,
+        env: { ...env, PSModulePath: join(dirname(powershell), 'Modules'), ...extraEnv, ...params },
+      });
+    } catch (error) {
+      report(error.code === 'ETIMEDOUT' ? 'timeout' : 'failed');
+      if (error.processError) throw error;
+      throw Object.assign(new Error('Could not run powershell.exe (Windows process error).'), { processError: true, code: error.code });
+    }
+    if (result.status !== 0) {
+      report('failed');
+      const [message] = result.stderr.split(/\r?\n/, 1);
+      const known = (message && !message.includes("'") && command.includes(`throw '${message}'`)) ||
+        /^Existing AGENT_SOCIAL_(DAEMON_STATE_DIR|CONFIG_DIR|API_URL) override; setup did not change it\.$/.test(message);
+      throw new Error(`powershell.exe exited ${result.status}${known ? `: ${message}` : '.'}`);
+    }
     return result.stdout;
   }
 
@@ -123,7 +149,7 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
         programFiles = [Environment]::GetFolderPath('ProgramFiles')
         programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
     } | ConvertTo-Json -Compress
-  `));
+  `, {}, { operation: 'host-probe' }));
   if (windows.nativeMachine !== machines[arch] || !samePath(windows.systemDir, systemDir) ||
       !samePath(windows.localAppData, process.env.LOCALAPPDATA || '') ||
       !windows.localAppData.toLowerCase().startsWith(`${windows.profile.toLowerCase()}\\`)) {

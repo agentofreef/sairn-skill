@@ -332,6 +332,34 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
             "Could not refresh the SAIRN Skills: npx is missing. Check the Node.js and npm installation."
         } else if detail.contains("did not finish within") {
             "The SAIRN Skill refresh timed out. The files may still be changing; wait before retrying."
+        } else if body["Reason"] == "copy-reference" {
+            "Could not verify the official SAIRN Skill source for the installed version. Check the connection and the recorded version. The installed Skills and suite were not replaced."
+        } else if body["Reason"] == "copy-source" {
+            "Could not match the Claude Code and shared copies to one SAIRN installation. Check for local changes, conflicting project and global locks, or a different source. The suite was not replaced."
+        } else if let (Some(local), Some(remote)) = (
+            body["LocalPinVersion"]
+                .as_str()
+                .filter(|version| version_key(version).is_some()),
+            body["RemoteVersion"]
+                .as_str()
+                .filter(|version| version_key(version).is_some()),
+        ) {
+            let guidance = if body["Pinned"] == true {
+                "Check the selected branch or tag. Reinstalling that same ref may not advance it."
+            } else {
+                "Check the original Skill folder. For a standalone Claude Code copy, see 'Repair an older Claude Code copy' in the Windows setup guide (skills add, not skills update)."
+            };
+            return Err(Error::new(
+                7,
+                "skill_refresh_failed",
+                format!(
+                    "The active sairn-init copy still points to {local}, but the published release is {remote}. {guidance}"
+                ),
+            ));
+        } else if body["Agent"] == "claude-code" {
+            "Could not refresh and verify the Claude Code copy in .claude/skills. Check the original Skill folder and connection. The suite was not replaced."
+        } else if body["Agent"] == "codex" {
+            "Could not refresh and verify the shared copy in .agents/skills. Check the original Skill folder and connection. The suite was not replaced."
         } else {
             "The SAIRN Skills failed to refresh or still point to an older release. Check your connection and Skill installation before retrying."
         };
@@ -391,19 +419,67 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
     }
 }
 
+fn powershell_failure(detail: &str) -> String {
+    for line in detail.lines().rev() {
+        let Some(fields) = line.strip_prefix("SAIRN_POWERSHELL operation=") else {
+            continue;
+        };
+        let Some((operation, result)) = fields.split_once(" result=") else {
+            continue;
+        };
+        let Some((outcome, seconds)) = result.split_once(" timeout_seconds=") else {
+            continue;
+        };
+        let step = match operation {
+            "host-probe" => "checking the Windows session",
+            "read-path" | "resolve-commands" | "write-path" => "checking or updating PATH",
+            "list-processes" | "inspect-process" | "probe-console" => "checking running programs",
+            "lock-owner" => "checking the setup lock",
+            "start-daemon" => "starting the Daemon",
+            "stop-daemon" => "stopping the Daemon",
+            "start-desktop" => "starting Desktop",
+            "desktop-owner" | "desktop-receipt" | "desktop-version" => "verifying Desktop",
+            "move-directory" | "move-file" => "moving installation files",
+            "read-registry" | "restore-registry" => "checking or restoring the registry",
+            "create-stage" | "extract-runtime" => "preparing the new installation",
+            "install-desktop" => "installing Desktop",
+            "cleanup-desktop" => "cleaning up Desktop",
+            "known-folders" | "find-winget" | "check-webview2" => "checking prerequisites",
+            _ => continue,
+        };
+        match outcome {
+            "timeout" if matches!(seconds, "60" | "90" | "300") => {
+                return format!(
+                    "PowerShell timed out after {seconds} seconds while {step} ({operation}). "
+                );
+            }
+            "failed" => return format!("PowerShell failed while {step} ({operation}). "),
+            _ => continue,
+        }
+    }
+    if detail.contains("Could not run powershell.exe (ETIMEDOUT)") {
+        return "PowerShell timed out during Windows setup. ".into();
+    }
+    String::new()
+}
+
 fn installer_error(output: &Output) -> Error {
     let detail = String::from_utf8_lossy(&output.stderr);
+    let step = powershell_failure(&detail);
     let mentions = |markers: &[&str]| markers.iter().any(|marker| detail.contains(marker));
     if mentions(&[
         "Recovery is unconfirmed",
         "recovery unconfirmed",
         "activation or recovery",
         "may need to be restored",
+        "Do not retry automatically",
     ]) {
         return Error::new(
             7,
             "update_recovery_unconfirmed",
-            "Recovery could not be verified. Keep the installer backups and any setup lock. Do not retry automatically.",
+            format!(
+                "{step}Recovery could not be verified. Keep the installer backups and any setup lock. Do not retry automatically."
+            ),
         );
     }
     let message = if mentions(&["previous install restored", "Previous suite verified"]) {
@@ -456,13 +532,93 @@ fn installer_error(output: &Output) -> Error {
     Error::new(
         1,
         "update_failed",
-        format!("{message} (Installer {})", output.status),
+        format!("{step}{message} (Installer {})", output.status),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_the_powershell_step_without_losing_recovery_instructions() {
+        for (step, reminder, reason, code) in [
+            (
+                "start-daemon",
+                "Recovery is unconfirmed",
+                "Do not retry",
+                "update_recovery_unconfirmed",
+            ),
+            ("read-path", "", "sairn runtime info", "update_failed"),
+            (
+                "desktop-owner",
+                "Previous suite verified",
+                "verified the previous suite",
+                "update_failed",
+            ),
+        ] {
+            let error = installer_error(&Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: format!("private log\r\nSAIRN_POWERSHELL operation={step} result=timeout timeout_seconds=60\r\nWindows setup stopped: Could not run powershell.exe (ETIMEDOUT). {reminder}").into_bytes(),
+            });
+            let report = serde_json::to_value(error).unwrap();
+            assert_eq!(report["code"], code);
+            let message = report["message"].as_str().unwrap();
+            for expected in [step, "60 seconds", reason] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(!message.contains("private"));
+        }
+        let error = installer_error(&Output {
+            status: Default::default(),
+            stdout: Vec::new(),
+            stderr: b"SAIRN_POWERSHELL operation=secret result=timeout timeout_seconds=60\nSAIRN_POWERSHELL operation=start-daemon result=failed timeout_seconds=secret".to_vec(),
+        });
+        assert!(!serde_json::to_string(&error).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn reports_copy_mismatches_without_repeating_installer_output() {
+        for (fields, reason) in [
+            (json!({"Reason":"copy-source"}), "Claude Code"),
+            (
+                json!({"Reason":"copy-reference"}),
+                "official SAIRN Skill source",
+            ),
+            (json!({"Agent":"claude-code"}), "Claude Code"),
+            (json!({"Agent":"codex"}), ".agents"),
+            (
+                json!({"LocalPinVersion":"0.2.66","RemoteVersion":"0.2.67"}),
+                "0.2.66",
+            ),
+            (
+                json!({"LocalPinVersion":"0.2.66","RemoteVersion":"0.2.67","Pinned":true}),
+                "branch or tag",
+            ),
+            (
+                json!({"LocalPinVersion":"secret","RemoteVersion":"0.2.67"}),
+                "failed to refresh",
+            ),
+        ] {
+            let mut body = fields;
+            body["Status"] = json!("skill-refresh-failed");
+            body["Command"] = json!("secret");
+            let output = Output {
+                status: Default::default(),
+                stdout: serde_json::to_vec(&body).unwrap(),
+                stderr: b"secret".to_vec(),
+            };
+            let style = Style {
+                json: true,
+                prompt: false,
+            };
+            let error = update_result(output, style).err().unwrap();
+            let report = serde_json::to_string(&error).unwrap();
+            assert!(report.contains(reason), "{report}");
+            assert!(!report.contains("secret"));
+        }
+    }
 
     #[test]
     fn failures_report_blockers_without_disclosing_installer_logs() {
@@ -482,6 +638,10 @@ mod tests {
                 "Do not retry",
             ),
             ("Runtime handoff or recovery unconfirmed", "Do not retry"),
+            (
+                "The setup lock changed while checking its owner. Do not retry automatically.",
+                "Do not retry",
+            ),
         ] {
             let error = installer_error(&Output {
                 status: Default::default(),

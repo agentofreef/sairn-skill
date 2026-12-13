@@ -14,4 +14,4 @@ Use the local `sairn` CLI as the desktop user, without an explicit token or Agen
 
 For a full upgrade to 0.3.0 or newer, check `sairn help artifact` and whether `sairn-artifact` is installed alongside `sairn-init`. The command and Skill are separate. If the Skill is missing, offer to add just that Skill from `agentofreef/sairn-skill` in the same scope. Do not install additional Skills without consent.
 
-On any failure, report the specific `error.code`, what is known, and the next safe step from `error.message`. A failed check or an unverified result is not “up to date.” Do not retry automatically.
+On any failure, report the specific `error.code`, what is known, and the next safe step from `error.message`. On Windows, distinguish a stale Claude Code copy (`skill_refresh_failed`) from an interrupted suite replacement. Include the PowerShell step and timeout when available. For `update_recovery_unconfirmed`, preserve the setup lock and backups and stop. A failed check or an unverified result is not “up to date.” Do not retry automatically.

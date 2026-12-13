@@ -101,8 +101,8 @@ $setup = Start-Process -FilePath $installer -WorkingDirectory $workingDirectory 
 [string]$setup.ExitCode
 `;
 
-function ps(ctx, command, env, options) {
-  return ctx.ps("$ErrorActionPreference = 'Stop';\n" + command, env, options);
+function ps(ctx, command, env, operation) {
+  return ctx.ps("$ErrorActionPreference = 'Stop';\n" + command, env, { operation });
 }
 
 function digest(value, label) {
@@ -270,7 +270,7 @@ function stageRelease(ctx, plan, { jcode = [] } = {}) {
   const root = win32.join(ctx.stage, 'release');
   const payload = win32.join(root, 'SAIRN');
   const bin = win32.join(payload, 'bin');
-  ps(ctx, createStage, { SAIRN_RELEASE_STAGE: root, SAIRN_RELEASE_PAYLOAD: payload, SAIRN_RELEASE_BIN: bin });
+  ps(ctx, createStage, { SAIRN_RELEASE_STAGE: root, SAIRN_RELEASE_PAYLOAD: payload, SAIRN_RELEASE_BIN: bin }, 'create-stage');
 
   const [runtime, desktop] = plan.assets;
   const archive = win32.join(root, runtime.name);
@@ -278,7 +278,7 @@ function stageRelease(ctx, plan, { jcode = [] } = {}) {
   const stagedJcode = win32.join(bin, 'jcode.exe');
   download(ctx, runtime, archive);
   download(ctx, desktop, desktopInstaller);
-  const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, { timeout: 300_000 });
+  const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, 'extract-runtime');
   if (zipError) throw new Error(zipError);
   let reused = null;
   for (const file of jcode) if ((reused = reuseJcode(ctx, file, stagedJcode))) break;
@@ -297,7 +297,7 @@ function verifyInstalledDesktop(ctx, pins, version) {
   const exists = ctx.checkPath(ctx.desktopDir, { missing: true });
   const evidence = ps(ctx, desktopReceipt, {
     SAIRN_RELEASE_DESKTOP: ctx.desktopDir, SAIRN_RELEASE_VERSION: version, SAIRN_RELEASE_RECEIPT: receipt.UninstallKey,
-  });
+  }, 'desktop-receipt');
   if (!exists && evidence === 'absent') return false;
   if (!exists || evidence !== 'present') throw new Error('The existing Desktop path or per-user receipt is incomplete or differs from the release.');
 
@@ -308,7 +308,7 @@ function verifyInstalledDesktop(ctx, pins, version) {
   assertHash(ctx, win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt'), receipt.NoticeSha256);
   const productVersion = JSON.parse(ps(ctx, 'ConvertTo-Json -Compress -InputObject ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:SAIRN_RELEASE_FILE).ProductVersion)', {
     SAIRN_RELEASE_FILE: app,
-  }));
+  }, 'desktop-version'));
   if (productVersion !== version && productVersion !== `${version}.0`) throw new Error('The Desktop application product version does not match the staged suite.');
   return true;
 }
@@ -334,7 +334,7 @@ function installDesktop(ctx, candidate, { update = false } = {}) {
   }
   let exit, refusal;
   try {
-    exit = ps(ctx, installNsis, params, { timeout: 300_000 });
+    exit = ps(ctx, installNsis, params, 'install-desktop');
     if (!/^-?\d+$/.test(exit)) {
       const result = JSON.parse(exit || 'null');
       if (typeof result?.notStarted !== 'string' || !result.notStarted || Object.keys(result).length !== 1) {

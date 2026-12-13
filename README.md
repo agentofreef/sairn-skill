@@ -60,6 +60,8 @@ npx skills update sairn sairn-init
 
 In Windows PowerShell use `npx.cmd skills update sairn sairn-init`. Use the scope where you installed the Skills. If you installed from a retired repository, re-add them from `agentofreef/sairn-skill` instead. Start a new agent session if it still sees the old Skill. Refreshing the Skills does not update the runtime.
 
+**Windows and Claude Code:** If an older updater says the Skills are current but `.claude/skills/sairn-init` still shows an older release, the shared `.agents` copy may have updated instead. See [repair an older Claude Code copy](skills/sairn-init/references/setup-windows.md#repair-an-older-claude-code-copy). If recovery is unconfirmed, keep the backups and setup lock and stop; this is not a Skill refresh problem.
+
 ## Develop Agent Kit
 
 Use this repository for Agent Kit changes. See [build and publish](docs/releasing.md), the [CLI reference](native-cli/README.md), and the [Desktop guide](desktop-tauri/README.md).

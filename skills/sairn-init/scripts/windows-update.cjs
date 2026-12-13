@@ -70,12 +70,12 @@ function processIdentity(ctx, file, pid, { born, stop = false, runtime = false, 
     throw new Error('Expected a verified process ID and creation time.');
   }
   if (stop && !samePath(file, runtime ? ctx.runtimeExe : ctx.desktopExe)) throw new Error('Unsupported update process target.');
+  const action = stop ? (runtime ? 'stop-daemon' : 'cleanup-desktop') : probeConsole ? 'probe-console' : 'inspect';
   const result = JSON.parse(ctx.ps(inspect, {
     SAIRN_UPDATE_FILE: file, SAIRN_UPDATE_PID: String(pid), SAIRN_UPDATE_USER: ctx.windows.userSid,
     SAIRN_UPDATE_SESSION: String(ctx.windows.sessionId), SAIRN_UPDATE_BORN: born || '',
-    SAIRN_UPDATE_ACTION: stop ? (runtime ? 'stop-daemon' : 'cleanup-desktop') : probeConsole ? 'probe-console' : 'inspect',
-    SAIRN_UPDATE_RUNTIME: runtime ? '1' : '0',
-  }, { timeout: 45_000 }));
+    SAIRN_UPDATE_ACTION: action, SAIRN_UPDATE_RUNTIME: runtime ? '1' : '0',
+  }, { operation: action === 'inspect' ? 'inspect-process' : action }));
   const outcomes = stop && runtime ? ['clean', 'not-sent', 'unconfirmed'] : probeConsole ? ['verified', 'not-sent'] : ['verified'];
   if (result !== null && (result.pid !== pid || typeof result.born !== 'string' || !/^\d+$/.test(result.born) ||
       (born && result.born !== born) || !outcomes.includes(result.outcome))) {
@@ -100,7 +100,7 @@ function updateCaller(ctx, clients) {
 }
 
 function moveFile(ctx, from, to) {
-  ctx.ps('[IO.File]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to });
+  ctx.ps('[IO.File]::Move($env:SAIRN_MOVE_FROM,$env:SAIRN_MOVE_TO)', { SAIRN_MOVE_FROM: from, SAIRN_MOVE_TO: to }, { operation: 'move-file' });
 }
 
 function retireCli(ctx) {
@@ -167,7 +167,8 @@ try {
 
 // Reads the SAIRN Desktop registry snapshot; with `after`, first makes the registry match it.
 function registry(ctx, after) {
-  return ctx.ps(readRegistry, after === undefined ? {} : { SAIRN_REGISTRY_AFTER: Buffer.from(after, 'utf8').toString('base64') });
+  if (after === undefined) return ctx.ps(readRegistry, {}, { operation: 'read-registry' });
+  return ctx.ps(readRegistry, { SAIRN_REGISTRY_AFTER: Buffer.from(after, 'utf8').toString('base64') }, { operation: 'restore-registry' });
 }
 
 function verifyRegistry(ctx, snapshot, version, { partial = false } = {}) {
