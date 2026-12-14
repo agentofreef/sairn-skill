@@ -1,9 +1,9 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, TryLockError},
     io,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
@@ -54,6 +54,9 @@ use windows_sys::Win32::{
 };
 
 mod process;
+mod sandbox;
+
+pub use sandbox::CommandSandbox;
 
 pub use process::{
     JobChild, StdJobChild, output_job, pipe_available, spawn_job, spawn_job_std, valid_stdio_pipe,
@@ -77,6 +80,20 @@ fn denied() -> io::Error {
     )
 }
 
+pub fn system_dir() -> io::Result<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut path = [0u16; 260];
+    let length =
+        unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 || length >= path.len() {
+        return Err(denied());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..length])))
+}
+
 fn wide(value: impl AsRef<OsStr>) -> io::Result<Vec<u16>> {
     let mut encoded: Vec<u16> = value.as_ref().encode_wide().collect();
     if encoded.contains(&0) {
@@ -90,10 +107,14 @@ struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
     fn new(sid: &User, inheritance: &str, access: &str) -> io::Result<Self> {
-        let text = wide(format!(
+        Self::from_sddl(&format!(
             "O:{owner}D:P(A;{inheritance};{access};;;{owner})",
             owner = sid.text
-        ))?;
+        ))
+    }
+
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let text = wide(sddl)?;
         let mut descriptor = Self(null_mut());
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -163,16 +184,21 @@ impl User {
         {
             return Err(io::Error::last_os_error());
         }
+        user.text = Self::sid_text(user.sid())?;
+        Ok(user)
+    }
+
+    fn sid_text(sid: PSID) -> io::Result<String> {
         let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(user.sid(), &mut text) } == 0 {
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let length = (0..)
             .take_while(|offset| unsafe { *text.add(*offset) } != 0)
             .count();
-        user.text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
         unsafe { LocalFree(text.cast()) };
-        Ok(user)
+        Ok(value)
     }
 
     fn sid(&self) -> PSID {

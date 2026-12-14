@@ -394,8 +394,7 @@ impl State {
             "updatedAt": ZERO_TIME, "connections": [], "sessions": sessions,
             "managedInboxReadiness": true, "serving": true,
         });
-        #[cfg(target_os = "macos")]
-        {
+        if agent_social_runtime::JCODE_WORKSPACE {
             runtime["managedWorkspaceRead"] = json!(true);
         }
         if !configs.is_empty() {
@@ -855,7 +854,10 @@ impl ManagedConfig {
         #[cfg(windows)]
         return cfg!(all(target_pointer_width = "64", feature = "native-worker"))
             && self.harness == "jcode"
-            && self.access() == "read-only"
+            && matches!(
+                self.access(),
+                "read-only" | "workspace-read" | "workspace-full"
+            )
             && !self.baseline.is_empty()
             && self.settings().context_messages == 0
             && worker_base(&self.api_origin)

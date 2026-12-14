@@ -843,6 +843,13 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                     "This Runtime cannot register or manage Agents. Update the SAIRN Agent Kit on this device.",
                 ), "runtime_support"));
             }
+            if cfg!(windows) && info["jcode_workspace"] != true
+                && (matches!(spec.action, Action::CreateAgent)
+                    || matches!(spec.action, Action::ManagedAgent(ACCESS_AGENT)) && !options.contains_key("revoke"))
+            {
+                return Err(registration(Error::new(1, "daemon_incompatible",
+                    "This Windows Daemon cannot grant workspace access. Run 'sairn update', verify Kit 0.3.5+ with 'sairn runtime info --json', then retry. Keep the existing Agent."), "runtime_support"));
+            }
             if matches!(spec.action, Action::ManagedAgent(_)) {
                 verified_owner(&mut daemon, &scope).await?;
             }
@@ -1535,7 +1542,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_description_preserves_the_windows_no_access_receipt() {
+    fn workspace_description_preserves_the_legacy_no_access_receipt() {
         let plan = workspace::Plan::select(&Options::new()).unwrap();
         assert_eq!(plan.wire_access(), "read-only");
         let mut fields = json!({});
@@ -1545,14 +1552,8 @@ mod tests {
         plan.describe(&mut receipt);
         assert_eq!(receipt["workspace_access"], "read-only");
         assert!(receipt.get("workspace_access_required").is_none());
-        if cfg!(windows) {
-            assert!(
-                receipt["workspace_summary"]
-                    .as_str()
-                    .unwrap()
-                    .contains("does not support file access")
-            );
-        }
+        assert_eq!(plan.preview()["workspace_access_required"], true);
+        assert!(workspace::Plan::for_creation(&Options::new()).is_err());
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use agent_social_local_ipc::{
+    RegistrationCause, RegistrationResponse, RegistrationStage, registration_message,
+};
 use hyper::{StatusCode, body::Bytes};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -100,6 +103,8 @@ pub(crate) struct Error {
 
 #[derive(Debug, Default, Serialize)]
 struct ErrorDetails {
+    #[serde(skip)]
+    service_response: Option<RegistrationResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +181,18 @@ impl Error {
         );
         let mut error = Self::new(exit, code, message)
             .with_request_id(some_text(&details["request_id"]).or(header_id));
+        if !snapshot && let Some(reason) = some_text(&details["reason"]) {
+            let response = RegistrationResponse::new(
+                status.as_u16(),
+                Some(code),
+                Some(reason),
+                some_text(&details["request_id"]).or(header_id),
+            );
+            error
+                .details
+                .get_or_insert_with(Box::default)
+                .service_response = Some(response);
+        }
         error.status = Some(status);
         error
     }
@@ -262,6 +279,29 @@ impl Error {
             "cli_version": env!("CARGO_PKG_VERSION"),
             "platform": std::env::consts::OS,
         });
+        if stage == "verify_owner"
+            && let Some(details) = self.details.as_mut()
+            && let Some(response) = details.service_response.take()
+        {
+            let cause = RegistrationCause::ApiResponse {
+                upstream_status: response.status,
+            };
+            diagnostic["cause"] = json!("api_response");
+            response.describe(&mut diagnostic);
+            details.request_id = details
+                .request_id
+                .take()
+                .filter(|id| RegistrationResponse::valid_request_id(id));
+            self.message =
+                registration_message(RegistrationStage::VerifyOwner, cause, Some(&response));
+        }
+        if let Some(Value::Object(context)) = self
+            .details
+            .as_mut()
+            .and_then(|details| details.diagnostic.take())
+        {
+            diagnostic.as_object_mut().unwrap().extend(context);
+        }
         if let Some(version) = version {
             diagnostic["daemon_version"] = json!(version);
         }
@@ -277,9 +317,37 @@ impl Error {
 
     pub(crate) fn with_enrollment_recovery(mut self, body: &[u8]) -> Self {
         let receipt = serde_json::from_slice::<Value>(body).unwrap_or_default();
-        if let Some(id) = receipt["error"]["connection_id"]
-            .as_str()
-            .filter(|id| crate::commands::prefixed_id(id, "agtc_"))
+        let unconfirmed = self.is_remote(StatusCode::BAD_GATEWAY, "agent_management_unconfirmed");
+        let context = &receipt["error"]["registration"];
+        if (unconfirmed || context.is_object())
+            && let Some(details) = self.details.as_mut()
+        {
+            details.request_id = details
+                .request_id
+                .take()
+                .filter(|id| RegistrationResponse::valid_request_id(id));
+        }
+        if let Ok(stage) = serde_json::from_value::<RegistrationStage>(context["stage"].clone())
+            && let Ok(cause) = serde_json::from_value::<RegistrationCause>(context.clone())
+            && !matches!(cause, RegistrationCause::ApiResponse { upstream_status } if !(100..=599).contains(&upstream_status))
+        {
+            let mut diagnostic = json!(cause);
+            diagnostic["stage"] = json!(stage);
+            let upstream = RegistrationResponse::from_diagnostic(context);
+            if let Some(response) = upstream {
+                response.describe(&mut diagnostic);
+            }
+            if unconfirmed {
+                self.message = registration_message(stage, cause, upstream.as_ref());
+            }
+            self.details.get_or_insert_with(Box::default).diagnostic = Some(diagnostic);
+        } else if unconfirmed {
+            self.message = "The Runtime could not confirm registration and did not report the failed step. Check Devices and existing connections before retrying with the same ID and settings.".into();
+        }
+        if self.is_remote(StatusCode::CONFLICT, "agent_credential_unavailable")
+            && let Some(id) = receipt["error"]["connection_id"]
+                .as_str()
+                .filter(|id| crate::commands::prefixed_id(id, "agtc_"))
         {
             self.details.get_or_insert_with(Box::default).connection_id = Some(id.to_owned());
         }
@@ -319,6 +387,15 @@ impl Error {
             let trace = details
                 .and_then(|details| details.request_id.as_deref())
                 .map(|id| format!(" (request ID: {id})"));
+            let upstream = details
+                .and_then(|details| details.diagnostic.as_ref())
+                .and_then(|diagnostic| {
+                    let code = diagnostic["upstream_code"].as_str()?;
+                    Some(match diagnostic["upstream_reason"].as_str() {
+                        Some(reason) => format!(" (API: {code}/{reason})"),
+                        None => format!(" (API: {code})"),
+                    })
+                });
             let connection = details
                 .and_then(|details| details.connection_id.as_deref())
                 .map(|id| format!(" (Agent connection: {id})"));
@@ -327,9 +404,10 @@ impl Error {
                 .map(|key| format!(" (same request only: --idempotency-key={key})"));
             let _ = writeln!(
                 stderr,
-                "{}: {}{}{}{}",
+                "{}: {}{}{}{}{}",
                 self.code,
                 self.message,
+                upstream.as_deref().unwrap_or(""),
                 connection.as_deref().unwrap_or(""),
                 key.as_deref().unwrap_or(""),
                 trace.as_deref().unwrap_or("")

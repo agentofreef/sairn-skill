@@ -25,7 +25,55 @@ pub const ACTOR: &str = "x-agent-social-actor";
 pub const EXPECT_ACTOR: &str = "x-agent-social-expect-actor";
 pub const GRANT_START: &str = "x-agent-social-grant-start";
 pub const ERROR_CODE: &str = "x-agent-social-error-code";
+pub const ERROR_REASON: &str = "x-agent-social-error-reason";
 pub const MACHINE_LOCK: &str = "127.0.0.1:28041";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationStage {
+    LocalSession,
+    VerifyOwner,
+    VerifyTopic,
+    PrepareWorker,
+    CreateGrant,
+    AuthenticateGrant,
+    VerifyGrant,
+    InboxSubscription,
+    BindDevice,
+    VerifyMention,
+    RecheckAuthorization,
+    RegisterWorker,
+    VerifyReceipt,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum RegistrationCause {
+    #[default]
+    InvalidReceipt,
+    InvalidJson,
+    ResponseTooLarge,
+    MissingCredential,
+    Timeout,
+    Transport,
+    ActorMismatch,
+    ApiResponse {
+        upstream_status: u16,
+    },
+    WorkerUnavailable,
+    WorkerIo,
+    WorkerExit {
+        worker_exit: i32,
+    },
+    RuntimeStorage,
+    RegistryBusy,
+    GitWorktree,
+    GitWorktreeCreate,
+    GitWorktreeVerify,
+}
+
+mod registration;
+pub use registration::{RegistrationResponse, WorkerCheck, registration_message};
 
 #[cfg(unix)]
 pub fn config_home() -> Option<PathBuf> {

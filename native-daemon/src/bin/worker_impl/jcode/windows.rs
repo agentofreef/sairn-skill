@@ -1,5 +1,5 @@
 use super::{
-    Chat,
+    Chat, WorkspaceAccess,
     chat::{private_json, private_text},
     prompt_refs::{PromptRefs, reference},
     session_id,
@@ -22,10 +22,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr},
-    os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -36,6 +33,8 @@ use uuid::Uuid;
 
 #[path = "windows_relay.rs"]
 mod relay;
+#[path = "windows_tools.rs"]
+mod tools;
 
 const PROFILE: &str = "sairn-runtime";
 const BINARY_CAP: u64 = 256 << 20;
@@ -54,11 +53,6 @@ const MAX_REPORT: u64 = 512 << 10;
 const TURN_TIMEOUT: Duration = Duration::from_secs(240);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SCRATCH_NAME: &str = "jcode-turn";
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
-}
 
 struct CheckedWorkspace {
     path: PathBuf,
@@ -81,7 +75,7 @@ pub(super) struct Boundary {
     runtime: HeldNtfsDir,
     _private_runtime: PrivateDir,
     repo: CheckedWorkspace,
-    workspace: Option<CheckedWorkspace>,
+    workspace: Option<Arc<CheckedWorkspace>>,
     _private_checkout: Option<PrivateDir>,
 }
 
@@ -113,7 +107,7 @@ impl Boundary {
             if !strict_child(&runtime, &checkout.directory).map_err(isolation)? {
                 return Err(TurnError::Isolation);
             }
-            (Some(checkout), Some(private))
+            (Some(Arc::new(checkout)), Some(private))
         } else {
             (None, None)
         };
@@ -268,7 +262,10 @@ fn open_binary(path: &Path) -> Result<File, TurnError> {
 
 /// Any Jcode build the person already has may run; SAIRN no longer pins one. Only the size is bounded.
 fn verify_binary(file: &File) -> Result<(), TurnError> {
-    let size = file.metadata().map_err(|_| TurnError::JcodeStockRequired)?.len();
+    let size = file
+        .metadata()
+        .map_err(|_| TurnError::JcodeStockRequired)?
+        .len();
     if size > BINARY_CAP {
         return Err(TurnError::JcodeStockRequired);
     }
@@ -301,6 +298,8 @@ struct Scope {
     credential_hash: String,
     #[serde(default)]
     prompt_reference_version: u8,
+    #[serde(default)]
+    workspace_mode: Option<String>,
 }
 
 impl Scope {
@@ -316,6 +315,7 @@ impl Scope {
             model: provider.model.clone(),
             credential_hash: ipc::digest(&provider.key),
             prompt_reference_version: 1,
+            workspace_mode: None,
         }
     }
 }
@@ -572,16 +572,6 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), TurnError> {
         .map_err(|_| TurnError::Isolation)
 }
 
-fn system_dir() -> Result<PathBuf, TurnError> {
-    let mut path = [0u16; 260];
-    let length =
-        unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    if length == 0 || length >= path.len() {
-        return Err(TurnError::Isolation);
-    }
-    Ok(PathBuf::from(OsString::from_wide(&path[..length])))
-}
-
 fn command(
     binary: &Path,
     home: &Path,
@@ -591,7 +581,7 @@ fn command(
     relay_authority: &str,
     prompt_id: Uuid,
 ) -> Result<Command, TurnError> {
-    let system = system_dir()?;
+    let system = ipc::windows::system_dir().map_err(|_| TurnError::Isolation)?;
     let proxy = format!("http://{relay_authority}");
     let mut command = Command::new(binary);
     command
@@ -669,6 +659,7 @@ async fn execute(
     provider: &Provider,
     mut previous: Option<SavedSession>,
     scratch: &Scratch,
+    tools: Option<tools::Workspace>,
     before_launch: impl FnOnce() -> Result<(), TurnError>,
 ) -> Result<(TurnResult, SavedSession), TurnError> {
     let binary = scratch.path.join("jcode.exe");
@@ -753,6 +744,7 @@ async fn execute(
         pid,
         chat: chat.clone(),
         prompts: Arc::clone(&prompts),
+        tools,
         provider: provider.clone(),
         cancel: cancelled,
     })
@@ -820,6 +812,7 @@ async fn execute(
 
 pub(super) async fn run(
     mut turn: Turn<'_>,
+    access: WorkspaceAccess,
     snapshot: super::ProviderSnapshot,
 ) -> Result<TurnResult, TurnError> {
     if turn.prompt.len() > MAX_PROMPT || turn.prompt.trim().is_empty() {
@@ -828,6 +821,9 @@ pub(super) async fn run(
     if turn.previous.is_some_and(|id| !session_id(id)) {
         return Err(TurnError::InvalidSession);
     }
+    if turn.snapshot.is_some() {
+        return Err(TurnError::ToolUnavailable);
+    }
     let super::ProviderSnapshot {
         boundary,
         connection: provider,
@@ -835,6 +831,30 @@ pub(super) async fn run(
     if private_text(turn.prompt, &[&provider.key]) {
         return Err(TurnError::InvalidPrompt);
     }
+    let mut scope = Scope::new(&boundary, &provider);
+    let workspace = match access {
+        WorkspaceAccess::None => None,
+        WorkspaceAccess::Read | WorkspaceAccess::Full => {
+            let workspace = boundary
+                .workspace
+                .clone()
+                .ok_or(TurnError::WorkspaceRequired)?;
+            let requested =
+                CheckedWorkspace::open(turn.workspace.ok_or(TurnError::WorkspaceRequired)?)?;
+            if requested.directory.identity() != workspace.directory.identity() {
+                return Err(TurnError::Isolation);
+            }
+            scope.workspace_mode = Some(
+                if access == WorkspaceAccess::Full {
+                    "workspace-full"
+                } else {
+                    "workspace-read"
+                }
+                .to_owned(),
+            );
+            Some(workspace)
+        }
+    };
     let binary = boundary.executable(turn.executable)?;
     let state = boundary.turn_state(turn.state)?;
     let _lock = state.lock_jcode_turn().map_err(|error| {
@@ -844,11 +864,16 @@ pub(super) async fn run(
             TurnError::InvalidState
         }
     })?;
-    let mut binding = Binding::open(&state, Scope::new(&boundary, &provider), turn.previous)?;
+    let mut binding = Binding::open(&state, scope, turn.previous)?;
     let previous = binding.session.take();
     turn.previous = previous.as_ref().and(turn.previous);
     let scratch = Scratch::new(state.path())?;
-    let (result, session) = execute(&turn, binary, &provider, previous, &scratch, || {
+    let tools = workspace.map(|root| tools::Workspace {
+        root,
+        access,
+        scratch: scratch.path.clone(),
+    });
+    let (result, session) = execute(&turn, binary, &provider, previous, &scratch, tools, || {
         binding.save(&state)
     })
     .await?;

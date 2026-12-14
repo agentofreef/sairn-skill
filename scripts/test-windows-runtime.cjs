@@ -59,6 +59,7 @@ async function waitFor(label, condition, failures, timeout = 30000) {
 async function main() {
   assert.equal(process.platform, 'win32');
   const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch, mode = 'project'] = process.argv.slice(2);
+  const permission = mode === 'project' ? 'workspace-full' : 'workspace-read';
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
   assert.ok(binArg && jcodeArg && version && machine && ['project', 'standalone'].includes(mode) && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
     'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64] [project|standalone]');
@@ -115,7 +116,10 @@ async function main() {
       assert.ok(current?.leased && current.reply);
       assert.equal(current.modelCalls++, 0);
       assert.equal(body.model, model);
-      assert.ok(body.stream && !body.tools?.length);
+      assert.ok(body.stream);
+      const tools = (body.tools || []).map(tool => tool.function.name).sort();
+      assert.deepEqual(tools, current.sender !== owner ? [] : permission === 'workspace-full'
+        ? ['list_files', 'read_file', 'run_cli', 'write_file'] : ['list_files', 'read_file', 'run_cli']);
       const last = body.messages.at(-1);
       assert.equal(last.role, 'user');
       const text = typeof last.content === 'string' ? last.content : last.content.map(part => part.text).join('');
@@ -301,6 +305,7 @@ async function main() {
     assert.equal(info.version, version);
     assert.equal(info.protocol, 1);
     assert.equal(info.managed_enrollment, true, 'Daemon does not advertise managed enrollment');
+    assert.equal(info.jcode_workspace, true, 'Daemon does not advertise Windows Jcode workspace tools');
     const duplicate = join(root, 'never opened');
     await assert.rejects(execute(daemonPath, ['serve', '--state-dir', duplicate], { env, timeout: 5000, windowsHide: true }),
       error => typeof error.code === 'number' && /holds the machine lock/.test(error.stderr));
@@ -325,14 +330,19 @@ async function main() {
     const args = ['agent', 'create', '--id', alias, '--topic-id', topic, '--description', description,
       '--jcode', jcode, '--jcode-env-file', provider];
     const projectArgs = [...args, '--repo', repo, '--baseline', 'main'];
-    await assert.rejects(cli([...projectArgs, '--workspace-read']), error => JSON.parse(error.stderr).error.code === 'workspace_read_unsupported');
-    assert.equal((await cli(['agent', 'workspace'])).workspace_mode, 'standalone');
+    await assert.rejects(cli(projectArgs), error => JSON.parse(error.stderr).error.code === 'invalid_usage');
+    const preview = await cli(['agent', 'workspace']);
+    assert.equal(preview.workspace_mode, 'standalone');
+    assert.equal(preview.workspace_access_required, true);
+    assert.equal(preview.workspace_access, null);
     assert.ok(!status.issued);
+    args.push(`--${permission}`);
+    projectArgs.push(`--${permission}`);
     const enrolled = await cli(mode === 'project' ? projectArgs : args);
     assert.ok(enrolled.registered && enrolled.subscribed && enrolled.agent_dm);
     assert.equal(enrolled.connection_id, agent);
     assert.equal(enrolled.workspace_mode, mode);
-    assert.equal(enrolled.workspace_access, 'read-only');
+    assert.equal(enrolled.workspace_access, permission);
     await assert.rejects(cli(mode === 'project' ? args : projectArgs), error => {
       const failure = JSON.parse(error.stderr).error;
       return failure.code === 'agent_project_mismatch' && failure.diagnostic.workspace_mode === (mode === 'project' ? 'standalone' : 'project');
@@ -349,7 +359,7 @@ async function main() {
     assert.equal(initialWorkers.length, 1, 'Expected one Worker child');
     const [firstWorker] = initialWorkers;
     workerPid = firstWorker;
-    console.log('PASS: saved Human login, grant, device, subscription, separate Git worktree, private Daemon child. Workspace access denied.');
+    console.log(`PASS: saved Human login, grant, device, subscription, separate Git worktree, private Daemon child, ${permission}.`);
 
     status.offered = 2;
     await waitFor('Topic + peer DM processed ACKs', () => status.checkpoint === 2, failures, 90000);
@@ -358,6 +368,12 @@ async function main() {
 
     await cli(['agent', 'pause', '--id', alias]);
     await waitFor('Worker exited on pause', () => gone(firstWorker), failures);
+    const revoked = await cli(['agent', 'access', '--id', alias, '--revoke']);
+    assert.equal(revoked.workspace_access_revoked, true);
+    const restored = await cli(['agent', 'access', '--id', alias, '--mode', permission]);
+    assert.equal(restored.workspace_access, permission);
+    const bindings = await cli(['runtime', 'bindings']);
+    assert.ok(bindings.some(item => item.AgentID === alias && item.ConnectionID === enrolled.connection_id && item.DeviceID === enrolled.device_id));
     status.offered = 3;
     await cli(['agent', 'resume', '--id', alias]);
     await waitFor('ignored undirected Topic event ACK on resume', () => status.checkpoint === 3, failures);
@@ -382,7 +398,10 @@ async function main() {
     if (diagnostics) console.error(diagnostics.replaceAll(humanToken, '[redacted]').replaceAll(agentToken, '[redacted]'));
     if (requests.length) console.error(`Last fixture requests:\n${requests.join('\n')}`);
     if (error.stderr && error.stderr.includes('"error"')) {
-      try { console.error(`CLI failure: ${JSON.parse(error.stderr).error.code}`); } catch {}
+      try {
+        const { code, diagnostic } = JSON.parse(error.stderr).error;
+        console.error(`CLI failure: ${code}, step: ${diagnostic?.stage}, cause: ${diagnostic?.cause}`);
+      } catch {}
     }
     throw error;
   } finally {

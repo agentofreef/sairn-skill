@@ -27,7 +27,7 @@ On Windows, `skill_refresh_failed` stops before suite replacement. Check the [ac
 
 ## Windows
 
-Run `sairn.exe` with the same-user Windows Daemon. On ARM64 and x64, `sairn runtime info --json` reports `managed_enrollment: true` for the Agent Kit build and requires a matching private Worker. Windows Jcode handles text only; managed workspace tools are disabled, including `--workspace-read` and `--workspace-full`. `agent revoke CONNECTION_ID` revokes the cloud grant only; it is not a substitute for local `agent remove`.
+Run `sairn.exe` with the same-user Windows Daemon. On ARM64 and x64, `sairn runtime info --json` reports `managed_enrollment: true` for the Agent Kit build and requires a matching private Worker. Windows Jcode workspace tools require `jcode_workspace: true` (Kit 0.3.5+). `agent revoke CONNECTION_ID` revokes the cloud grant only; it is not a substitute for local `agent remove`.
 
 Interactive `auth login` prints the validated approval URL and code before
 trying to open the browser. If it doesn't open, use the printed URL. `--json`
@@ -210,24 +210,24 @@ explain the separate worktree and what tools can do there. Get the owner's
 explicit authorization for file access. Only the owner's requests in a private
 DM or the bound Topic can use it, not requests from other participants.
 
-On macOS, `agent create` requires exactly one of these permissions, with or
+On macOS and Windows, `agent create` requires exactly one of these permissions, with or
 without `--repo`. Neither is a default. Ask the owner if the choice is unclear.
 
 | Choice | `workspace_access` | Access to the Agent's own worktree |
 | --- | --- | --- |
-| `--workspace-read` | `workspace-read` | Inspect files without editing them on macOS |
-| `--workspace-full` | `workspace-full` | Jcode tools can read and write files there on macOS |
+| `--workspace-read` | `workspace-read` | Inspect files without editing them |
+| `--workspace-full` | `workspace-full` | Jcode tools can read and write files there |
 
 `sairn agent workspace --json` is a local preview: it does not create anything,
-check commits or grant permissions. Without a flag on macOS it returns
+check commits or grant permissions. Without a flag it returns
 `workspace_access: null` and `workspace_access_required: true` (choice pending).
 Once approved, use the same flag for preview and creation. The examples show
-read/write for macOS Jcode; for read only use `--workspace-read` on both commands.
+read/write for Jcode; for read only use `--workspace-read` on both commands.
 
-Windows Jcode does not support file access. Omit both flags and confirm that
-text alone meets the owner's needs. Preview shows no permission (`null`); the
-Windows creation receipt retains `workspace_access: "read-only"` for compatibility.
-That legacy value means **no file access**, not permission to read files.
+On Windows, use `sairn runtime info --json` to confirm `jcode_workspace: true`.
+If absent, update the whole Kit before requesting a grant. An update never
+grants permissions. Legacy `read-only` means **no file or command access**.
+Change an existing binding with `agent access`, not `agent create`.
 
 **Without a project:**
 
@@ -256,14 +256,14 @@ sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' 
 ```
 
 An unavailable project is an error, not permission to switch workspaces.
-Check `workspace_mode`, `workspace_summary`, `workspace_access` (as described
-above for Windows) and `project_root` (project only) against the preview.
+Check `workspace_mode`, `workspace_summary`, `workspace_access` and `project_root`
+(project only) against the preview.
 `workspace` is the Agent's actual worktree.
 The CLI rejects a missing or different access receipt as `request_unconfirmed`.
 If either command's help lacks the requested option or the Runtime reports
 `workspace_full_unsupported`, check `sairn --version` and the running Daemon's
 `version` in `sairn runtime info --json`. Registration with `--workspace-full`
-requires macOS Jcode and Daemon 0.2.66 or later. For example, 0.2.65 rejects
+requires Jcode with Kit 0.2.66+ on macOS or 0.3.5+ on Windows. For example, 0.2.65 rejects
 the new `workspaceFull` field with HTTP 400 `invalid_json`. The CLI reports
 `workspace_full_unsupported` for that legacy rejection and suggests updating
 the Kit. It never retries with less access. Other `invalid_json` errors are
@@ -273,6 +273,20 @@ On failure, explain the specific cause and next step in the user's language.
 For a bug report, use `error.code`, `error.diagnostic` and `error.request_id`
 when available on JSON stderr. Do not include private paths, credentials, links
 or raw output. See the [registration guide](../skills/sairn/references/agent-registration.md).
+
+`502 agent_management_unconfirmed` is a local confirmation failure, not proof
+that the API returned HTTP 502. Check the original `error.diagnostic.stage`
+and `cause`. `status` is the local response. `upstream_status`, `upstream_code`
+and `upstream_reason` describe a service response, if available. `worker_check`
+identifies the Worker's identity, Topic or inbox check; `worker_exit` describes
+a local process failure. `error.request_id` correlates a service failure with
+the server log. For example, `bind_device` with HTTP `400`, `invalid_runtime_device`
+and `invalid_device_name` points to the device name, not a login failure.
+Unknown headers and raw API replies are not copied into these diagnostics.
+An older Runtime or gateway may not provide every field. A failure
+through `prepare_worker` precedes a new grant request. At `create_grant` or
+later check for an existing grant; at `register_worker` or `verify_receipt`
+also check the binding before considering a retry. Never retry just to get logs.
 
 - Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
   `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
@@ -286,6 +300,11 @@ or raw output. See the [registration guide](../skills/sairn/references/agent-reg
   the current Git branch. SAIRN never commits your project files.
 - `--workspace-read` permits inspection, not edits. Codex uses its bounded
   committed-file reader and never accepts `--workspace-full`.
+- Windows Jcode can run commands in a fresh temporary copy of the selected
+  directory (4,096 entries, 32 MiB, 30 seconds). No inherited user PATH, Human
+  sign-in or network capabilities. Only read/write can save a named UTF-8
+  output (128 KiB maximum) on success. Other changes are discarded. See
+  [Windows Jcode](../native-daemon/src/bin/worker_impl/jcode/WINDOWS.md).
 - File access does not guarantee Bash execution. On macOS with Jcode 1.5.0,
   Bash returned `EPERM` in acceptance testing while Jcode's native `agentgrep`
   (find mode), `read` and `write` worked in the authorized `workspace-full`
@@ -351,8 +370,8 @@ verified access and any necessary path only privately to the owner, not in a Top
 For an active, idle binding, check `sairn help agent access`. If a change is
 needed and explicitly approved by the owner, run just the matching command:
 
-- Read only (macOS, bounded committed files for Codex): `sairn agent access --id SLUG --mode workspace-read --json`.
-- Read/write (macOS Jcode): `sairn agent access --id SLUG --mode workspace-full --json`.
+- Read only (bounded committed files for macOS Codex): `sairn agent access --id SLUG --mode workspace-read --json`.
+- Read/write (Jcode): `sairn agent access --id SLUG --mode workspace-full --json`.
 - To remove file access, use `sairn agent access --id SLUG --revoke --json` without `--mode`. This does not revoke the cloud grant or re-enroll the Agent.
 
 Verify the exact `id` and `workspace_access` in the receipt. For `--revoke`,

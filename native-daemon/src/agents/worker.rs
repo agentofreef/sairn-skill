@@ -20,6 +20,7 @@ pub(super) use ipc::windows::JobChild as Child;
 pub(super) use tokio::process::Child;
 
 const WORKER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]
 pub(super) struct Inventory {
@@ -79,7 +80,7 @@ impl WorkerEntry {
             return None;
         }
         let capability = match workspace.harness.as_str() {
-            "jcode" if cfg!(target_os = "macos") => "full",
+            "jcode" if agent_social_runtime::JCODE_WORKSPACE => "full",
             "codex" if cfg!(target_os = "macos") => "read",
             _ => "none",
         };
@@ -222,20 +223,64 @@ impl WorkerProgram {
         owner: &str,
         body: Vec<u8>,
     ) -> Result<Value, Failure> {
+        self.manage_with_timeout(base, owner, body, WORKER_CALL_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn register(
+        &self,
+        base: &str,
+        owner: &str,
+        body: Vec<u8>,
+    ) -> Result<Value, Failure> {
+        self.manage_with_timeout(base, owner, body, REGISTRATION_TIMEOUT)
+            .await
+    }
+
+    async fn manage_with_timeout(
+        &self,
+        base: &str,
+        owner: &str,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> Result<Value, Failure> {
+        use ipc::RegistrationCause;
         let unconfirmed = super::unconfirmed;
         let command = self
             .command(&["manage", base, owner])
-            .map_err(|_| unconfirmed())?;
-        let output = manage_output(command, &body, WORKER_CALL_TIMEOUT)
+            .map_err(|_| unconfirmed().because(RegistrationCause::WorkerUnavailable))?;
+        let output = manage_output(command, &body, limit)
             .await
-            .map_err(|_| unconfirmed())?;
+            .map_err(|error| {
+                unconfirmed().because(match error.kind() {
+                    io::ErrorKind::TimedOut => RegistrationCause::Timeout,
+                    _ => RegistrationCause::WorkerIo,
+                })
+            })?;
         match output.status.code() {
             Some(0) => serde_json::from_slice(&output.stdout).map_err(|_| unconfirmed()),
-            Some(2) => Err(serde_json::from_slice(&output.stdout)
-                .map(super::enrollment::rejection)
-                .unwrap_or_else(|_| {
-                    Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected")
-                })),
+            Some(exit @ (1 | 2)) => {
+                let diagnostic =
+                    serde_json::from_slice::<Value>(&output.stdout).unwrap_or_default();
+                let upstream = ipc::RegistrationResponse::from_diagnostic(&diagnostic);
+                let failure = if exit == 1 {
+                    unconfirmed().because(
+                        serde_json::from_value(diagnostic)
+                            .unwrap_or(RegistrationCause::WorkerExit { worker_exit: 1 }),
+                    )
+                } else {
+                    let reason = diagnostic.get("rejection").unwrap_or(&diagnostic);
+                    serde_json::from_value(reason.clone())
+                        .map(enrollment::rejection)
+                        .unwrap_or_else(|_| {
+                            Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected")
+                        })
+                };
+                Err(match upstream {
+                    Some(response) => failure.with_response(response),
+                    None => failure,
+                })
+            }
             Some(3) => Err(super::connection_missing()),
             Some(4) => Err(super::enrollment::session_changed()),
             Some(5) => Err(Failure::new(
@@ -247,7 +292,10 @@ impl WorkerProgram {
                 "invalid_jcode_env_file",
             )),
             Some(7) => Err(Failure::new(StatusCode::CONFLICT, "settings_changed")),
-            _ => Err(unconfirmed()),
+            Some(worker_exit) => {
+                Err(unconfirmed().because(RegistrationCause::WorkerExit { worker_exit }))
+            }
+            None => Err(unconfirmed().because(RegistrationCause::WorkerIo)),
         }
     }
 

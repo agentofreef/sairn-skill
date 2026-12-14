@@ -1,6 +1,6 @@
 use crate::codex::TurnError;
 #[cfg(target_os = "macos")]
-use crate::codex::darwin::{private_json, private_text};
+pub(super) use crate::codex::darwin::{private_json, private_text};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -76,7 +76,7 @@ fn is_text_request(body: &Value) -> bool {
 }
 
 impl Chat {
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn text_only() -> Self {
         Self {
             text_only: true,
@@ -126,63 +126,83 @@ impl Chat {
             return None;
         }
         *phase = Phase::Failed;
-        let raw = std::str::from_utf8(raw).ok()?;
-        if !raw.ends_with('\n') || private_text(raw, secrets) {
+        let (text, next) = validate_stream(raw, secrets, self.text_only, |_| Some(()))?;
+        *phase = next;
+        Some(text.to_owned())
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn tool_stream(
+    raw: &[u8],
+    secrets: &[&str],
+    capture: impl FnMut(&Value) -> Option<()>,
+) -> Option<bool> {
+    validate_stream(raw, secrets, false, capture).map(|(_, next)| next == Phase::Ready)
+}
+
+fn validate_stream<'raw>(
+    raw: &'raw [u8],
+    secrets: &[&str],
+    text_only: bool,
+    mut capture: impl FnMut(&Value) -> Option<()>,
+) -> Option<(&'raw str, Phase)> {
+    let raw = std::str::from_utf8(raw).ok()?;
+    if !raw.ends_with('\n') || private_text(raw, secrets) {
+        return None;
+    }
+    let mut finish = None;
+    let mut done = false;
+    let mut output = String::new();
+    for line in raw
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(':'))
+    {
+        if done {
             return None;
         }
-        let mut finish = None;
-        let mut done = false;
-        let mut output = String::new();
-        for line in raw
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with(':'))
-        {
-            if done {
-                return None;
-            }
-            let line = line.strip_prefix("data:")?.trim_start();
-            if line == "[DONE]" {
-                done = true;
-                continue;
-            }
-            let frame: Value = serde_json::from_str(line).ok()?;
-            if private_json(&frame, secrets) || frame.get("error").is_some() {
-                return None;
-            }
-            match frame["choices"].as_array()?.as_slice() {
-                [] => (),
-                [choice] if choice["index"].as_u64() == Some(0) && finish.is_none() => {
-                    let delta = &choice["delta"];
-                    if self.text_only && (!no_call_fields(delta) || !choice["message"].is_null()) {
-                        return None;
+        let line = line.strip_prefix("data:")?.trim_start();
+        if line == "[DONE]" {
+            done = true;
+            continue;
+        }
+        let frame: Value = serde_json::from_str(line).ok()?;
+        if private_json(&frame, secrets) || frame.get("error").is_some() {
+            return None;
+        }
+        match frame["choices"].as_array()?.as_slice() {
+            [] => (),
+            [choice] if choice["index"].as_u64() == Some(0) && finish.is_none() => {
+                let delta = &choice["delta"];
+                if !choice["message"].is_null() || (text_only && !no_call_fields(delta)) {
+                    return None;
+                }
+                capture(delta)?;
+                for key in ["content", "reasoning_content"] {
+                    if let Some(value) = delta[key].as_str() {
+                        output.push_str(value);
                     }
-                    for key in ["content", "reasoning_content"] {
-                        if let Some(value) = delta[key].as_str() {
+                }
+                if let Some(calls) = delta["tool_calls"].as_array() {
+                    for call in calls {
+                        if let Some(value) = call["function"]["arguments"].as_str() {
                             output.push_str(value);
                         }
                     }
-                    if let Some(calls) = delta["tool_calls"].as_array() {
-                        for call in calls {
-                            if let Some(value) = call["function"]["arguments"].as_str() {
-                                output.push_str(value);
-                            }
-                        }
-                    }
-                    if let Some(reason) = choice["finish_reason"].as_str() {
-                        finish = Some(match reason {
-                            "stop" => Phase::Complete,
-                            "tool_calls" if !self.text_only => Phase::Ready,
-                            _ => return None,
-                        });
-                    }
                 }
-                _ => return None,
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish = Some(match reason {
+                        "stop" => Phase::Complete,
+                        "tool_calls" if !text_only => Phase::Ready,
+                        _ => return None,
+                    });
+                }
             }
+            _ => return None,
         }
-        if !done || private_text(&output, secrets) {
-            return None;
-        }
-        *phase = finish?;
-        Some(raw.to_owned())
     }
+    if !done || private_text(&output, secrets) {
+        return None;
+    }
+    Some((raw, finish?))
 }

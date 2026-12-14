@@ -232,7 +232,8 @@ function agentWorkspace(value: unknown): AgentWorkspace | undefined {
 }
 
 export function workspaceModes(workspace: AgentWorkspace): WorkspacePermission[] {
-  if (!workspace.available || workspace.capability === 'none' || !workspace.path.startsWith('/')) return [];
+  if (!workspace.available || workspace.capability === 'none') return [];
+  if (!workspace.path.startsWith('/') && (workspace.harness !== 'jcode' || !/^(?:\\\\\?\\)?[A-Za-z]:[\\/]/.test(workspace.path))) return [];
   return workspace.capability === 'full' && workspace.harness === 'jcode'
     ? ['workspace-read', 'workspace-full'] : ['workspace-read'];
 }

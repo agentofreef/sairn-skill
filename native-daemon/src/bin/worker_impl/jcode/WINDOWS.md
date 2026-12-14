@@ -10,12 +10,24 @@ OPENAI_BASE_URL=http://127.0.0.1:<port>/v1
 JCODE_MODEL=fixture-model
 ```
 
-The loopback fixture handles `POST /v1/chat/completions` with `Authorization: Bearer fixture-only`. Return `text/event-stream`, one streamed text choice at index `0` finishing with `stop`, and `data: [DONE]`. The Worker supplies that synthetic bearer; Jcode itself receives no auth and connects only to the Worker model relay for this profile. The relay requires the exact Jcode process and TCP connection tuple plus a per-turn capability, and refuses tool definitions, calls, and tool results.
+The loopback fixture handles `POST /v1/chat/completions` with `Authorization: Bearer fixture-only`. Return `text/event-stream`, one streamed choice at index `0` and `data: [DONE]`. The Worker supplies that synthetic bearer; Jcode itself receives no auth and connects only to the Worker model relay for this profile. The relay requires the exact Jcode process and TCP connection tuple plus a per-turn capability. The Jcode-facing request and final `stop` reply remain text only. Only the Worker adds tools on the provider-facing side, consuming at most 12 sequential `tool_calls` replies, each with one unique call.
 
-Only no-workspace-tool mode is supported; read/full workspace access fails closed. The enrolled checkout may be a private child of runtime, but Jcode never runs in the checkout or repository. It uses isolated, empty home and working directories and cleared inherited environment; MCP, startup hooks, auto-update, telemetry, memory, and swarm are disabled. A Job Object provides process lifetime containment, not a filesystem or network sandbox. The existing Worker delivery journal still owns acknowledgement and idempotency; the adapter only saves confirmed Jcode session state and does not replay an interrupted run.
+Kit 0.3.5+ offers `list_files`, `read_file` and `run_cli` for `workspace-read`, adding `write_file` and command output persistence for `workspace-full`. Only the owner's requests in a private DM or the bound Topic qualify. Other senders and legacy `read-only` bindings get no tools. Change access with `sairn agent access` after verifying the binding. Neither upgrading nor resuming changes a grant. Access changes start a new model session.
+
+`run_cli` launches `cmd.exe` in a new AppContainer with no network capabilities, a system-only PATH and a disposable copy of the selected directory (4,096 entries, 32 MiB). It does not inherit a Human login. Use `list_files` to enumerate the workspace: `dir` can return access denied inside the sandbox. Jobs limit lifetime to 30 seconds and output to 64 KiB. On exit zero, a read/write request may name one UTF-8 output file to save to that directory; all other disposable edits are discarded. File reads and writes are limited to 128 KiB each. Paths are relative and exclude Git metadata, common credential filenames and links. Keep secrets out of workspaces: filename and known-token filtering cannot identify every secret.
+
+Jcode never runs in the checkout or repository. It uses empty home and working directories and a cleared inherited environment; MCP, startup hooks, auto-update, telemetry, memory, and swarm are disabled. Its Job Object provides process lifetime containment, not a filesystem or network sandbox. The existing Worker delivery journal still owns acknowledgement and idempotency; the adapter saves only confirmed Jcode session state and does not replay an interrupted run.
 
 To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_ARM64` to an official Jcode executable on Windows ARM64 and run as a standard user:
 
 ```powershell
 cargo test --locked --manifest-path native-daemon/Cargo.toml --target aarch64-pc-windows-msvc --features worker-candidate --bin agent-social-worker-candidate jcode::windows::tests -- --include-ignored
+```
+
+To verify registration recovery on Windows without starting a second Daemon, use a local Worker candidate and Git for Windows. This test runs the Daemon registration handler against a loopback API, injects a 502 after device binding, and checks that a deliberate retry uses the saved grant. All sessions, files and the test database are temporary.
+
+```powershell
+cargo build --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-worker-candidate
+$env:SAIRN_TEST_WORKER_WINDOWS = (Resolve-Path native-daemon/target/debug/agent-social-worker-candidate.exe).Path
+cargo test --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-runtime -- --ignored windows_registration_recovers
 ```

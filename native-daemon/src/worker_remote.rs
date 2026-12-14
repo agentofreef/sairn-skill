@@ -1,4 +1,5 @@
-use agent_social_local_ipc::normalize_base;
+use agent_social_local_ipc::{RegistrationResponse, WorkerCheck, normalize_base};
+use agent_social_runtime::{EnrollmentRejection, registration_response};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -40,6 +41,8 @@ pub(crate) enum RemoteError {
     IdempotencyConflict,
     DeviceUnbound,
     Rejected(StatusCode),
+    Registration(RegistrationResponse, Option<EnrollmentRejection>),
+    RegistrationTimeout,
     InvalidResponse,
     Transport,
     UnconfirmedWrite,
@@ -67,6 +70,7 @@ pub(crate) struct RemoteClient {
     identity: Arc<Identity>,
     authorization: HeaderValue,
     http: Client,
+    enrolling: bool,
 }
 
 #[derive(Deserialize)]
@@ -449,6 +453,27 @@ impl RemoteClient {
         connection: &str,
         primary_topic: &str,
     ) -> RemoteResult<Self> {
+        Self::connect(origin, token, owner, connection, primary_topic, false).await
+    }
+
+    pub(crate) async fn for_enrollment(
+        origin: &str,
+        token: &str,
+        owner: &str,
+        connection: &str,
+        primary_topic: &str,
+    ) -> RemoteResult<Self> {
+        Self::connect(origin, token, owner, connection, primary_topic, true).await
+    }
+
+    async fn connect(
+        origin: &str,
+        token: &str,
+        owner: &str,
+        connection: &str,
+        primary_topic: &str,
+        enrolling: bool,
+    ) -> RemoteResult<Self> {
         let origin = normalize_base(origin).ok_or(RemoteError::InvalidInput)?;
         if !Url::parse(&origin).is_ok_and(|url| url.path() == "/")
             || !valid_id(owner, "usr_")
@@ -484,6 +509,7 @@ impl RemoteClient {
             }),
             authorization,
             http,
+            enrolling,
         };
         client.agent_status().await?;
         Ok(client)
@@ -1104,28 +1130,44 @@ impl RemoteClient {
     async fn send(&self, operation: Operation, request: RequestBuilder) -> RemoteResult<Response> {
         let request = request.build().map_err(|_| RemoteError::InvalidInput)?;
         let expected_url = request.url().clone();
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|_| operation.transport_error())?;
+        let response = self.http.execute(request).await.map_err(|error| {
+            if self.enrolling && error.is_timeout() {
+                RemoteError::RegistrationTimeout
+            } else {
+                operation.transport_error()
+            }
+        })?;
         let status = response.status();
         if response.url() != &expected_url {
             return Err(operation.invalid_response());
         }
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return Err(RemoteError::Unauthorized);
+        let failure = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            RemoteError::Unauthorized
+        } else if one_header(response.headers(), ACTOR) != Some("agent") {
+            operation.invalid_response()
+        } else if status != operation.expected() {
+            operation.rejection(status, one_header(response.headers(), ERROR_CODE))
+        } else if response.headers().contains_key(ERROR_CODE) {
+            operation.invalid_response()
+        } else {
+            return Ok(response);
+        };
+        if self.enrolling && (status.is_client_error() || status.is_server_error()) {
+            let mut diagnostic = registration_response(&response);
+            diagnostic.worker_check = Some(match operation {
+                Operation::Status => WorkerCheck::AgentIdentity,
+                Operation::TopicAccess => WorkerCheck::TopicMembership,
+                Operation::Checkpoint => WorkerCheck::InboxCheckpoint,
+                _ => return Err(failure),
+            });
+            let rejection = match failure {
+                RemoteError::Unauthorized => Some(EnrollmentRejection::AuthorizationDenied),
+                RemoteError::RouteUnavailable => Some(EnrollmentRejection::TopicNotOpen),
+                _ => None,
+            };
+            return Err(RemoteError::Registration(diagnostic, rejection));
         }
-        if one_header(response.headers(), ACTOR) != Some("agent") {
-            return Err(operation.invalid_response());
-        }
-        if status != operation.expected() {
-            return Err(operation.rejection(status, one_header(response.headers(), ERROR_CODE)));
-        }
-        if response.headers().contains_key(ERROR_CODE) {
-            return Err(operation.invalid_response());
-        }
-        Ok(response)
+        Err(failure)
     }
 
     async fn empty(&self, operation: Operation, request: RequestBuilder) -> RemoteResult<()> {
@@ -2036,6 +2078,64 @@ mod tests {
         ] {
             assert_eq!(fixture.client().await.err(), Some(expected));
         }
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_reports_upstream_failure_without_changing_listener_retries() {
+        let path = "/v1/agent/status";
+        let mut service_error = error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        service_error.headers_mut().insert(
+            "x-request-id",
+            HeaderValue::from_static("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        );
+        service_error.headers_mut().insert(
+            agent_social_local_ipc::ERROR_REASON,
+            HeaderValue::from_static("credential_check_failed"),
+        );
+        let gateway = FixtureResponse::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from("<html>private-data</html>"))
+            .unwrap();
+        let fixture = Fixture::bare(vec![
+            Exchange::call(Method::GET, path, service_error),
+            Exchange::call(Method::GET, path, gateway),
+            Exchange::call(Method::GET, path, error(StatusCode::FORBIDDEN, "forbidden")),
+            Exchange::call(
+                Method::GET,
+                path,
+                error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            ),
+        ])
+        .await;
+        for status in [500, 502, 403] {
+            let failure =
+                RemoteClient::for_enrollment(&fixture.origin, TOKEN, OWNER, CONNECTION, TOPIC)
+                    .await
+                    .err();
+            let Some(RemoteError::Registration(response, rejection)) = failure else {
+                panic!("missing enrollment failure");
+            };
+            assert_eq!(response.status, status);
+            assert_eq!(response.worker_check, Some(WorkerCheck::AgentIdentity));
+            assert_eq!(
+                rejection,
+                (status == 403).then_some(EnrollmentRejection::AuthorizationDenied)
+            );
+            let mut diagnostic = json!({});
+            response.describe(&mut diagnostic);
+            if status == 500 {
+                assert_eq!(response.request_id(), Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+                assert_eq!(diagnostic["upstream_reason"], "credential_check_failed");
+            } else if status == 502 {
+                assert_eq!(
+                    diagnostic,
+                    json!({"worker_check":"agent_identity","upstream_status":502})
+                );
+                assert_eq!(response.request_id(), None);
+            }
+        }
+        assert_eq!(fixture.client().await.err(), Some(RemoteError::Transport));
         fixture.finish();
     }
 

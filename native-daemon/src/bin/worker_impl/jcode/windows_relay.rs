@@ -1,5 +1,11 @@
-use super::{PromptRefs, Provider};
-use crate::{codex::TurnError, jcode::Chat};
+use super::{PromptRefs, Provider, tools::Workspace};
+use crate::{
+    codex::TurnError,
+    jcode::{
+        Chat,
+        workspace_tools::{Exchange, Step},
+    },
+};
 use agent_social_runtime::llm::Status;
 use axum::{
     Json, Router,
@@ -93,6 +99,7 @@ pub(super) struct Relay<'a> {
     pub(super) pid: u32,
     pub(super) chat: Arc<Chat>,
     pub(super) prompts: Arc<PromptRefs>,
+    pub(super) tools: Option<Workspace>,
     pub(super) provider: Provider,
     pub(super) cancel: watch::Receiver<()>,
 }
@@ -105,6 +112,7 @@ struct Route {
     pid: u32,
     chat: Arc<Chat>,
     prompts: Arc<PromptRefs>,
+    tools: Option<Workspace>,
     provider: Provider,
     client: reqwest::Client,
     cancel: watch::Receiver<()>,
@@ -128,6 +136,7 @@ impl Relay<'_> {
             pid: self.pid,
             chat: self.chat,
             prompts: self.prompts,
+            tools: self.tools,
             provider: self.provider,
             client,
             cancel: self.cancel,
@@ -204,14 +213,42 @@ async fn complete(route: &Route, request: Request) -> Result<String, StatusCode>
         .chat
         .request(&raw, &route.provider.model, &secrets)
         .ok_or(StatusCode::FORBIDDEN)?;
-    let data = route
-        .provider
-        .complete_chat(&route.client, request, MAX_RESPONSE)
-        .await
-        .map_err(|status| {
+    let upstream = |body| {
+        route
+            .provider
+            .complete_chat(&route.client, body, MAX_RESPONSE)
+    };
+    let data = if let Some(workspace) = &route.tools {
+        let mut exchange =
+            Exchange::new(&request, workspace.access).ok_or(StatusCode::FORBIDDEN)?;
+        loop {
+            let body = exchange
+                .request(MAX_REQUEST)
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+            let data = upstream(body).await.map_err(|status| {
+                route.provider.record(status);
+                StatusCode::BAD_GATEWAY
+            })?;
+            match exchange.step(&data, &secrets) {
+                Some(Step::Complete) => break data,
+                Some(Step::Invoke(action)) => {
+                    let result = workspace.invoke(action, &secrets).await;
+                    exchange
+                        .result(result, &secrets)
+                        .ok_or(StatusCode::BAD_GATEWAY)?;
+                }
+                None => {
+                    route.provider.record(Status::Unavailable);
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
+    } else {
+        upstream(request).await.map_err(|status| {
             route.provider.record(status);
             StatusCode::BAD_GATEWAY
-        })?;
+        })?
+    };
     let stream = route.chat.response(&data, &secrets);
     route.provider.record(if stream.is_some() {
         Status::Connected

@@ -530,8 +530,12 @@ test('the inspector distinguishes unsupported file access, offline status and Co
   const textOnly = renderDeviceInspector({}, { workspace: { path: 'C:\\Users\\Demo User\\worktree-example', capability: 'none', mode: 'standalone' } });
   assert.match(textOnly, /Separate workspace · Jcode/);
   assert.match(textOnly, /Open folder: C:\\Users\\Demo User\\worktree-example/);
-  assert.match(textOnly, /Windows is not supported/);
+  assert.match(textOnly, /Update the local SAIRN Runtime/);
   assert.doesNotMatch(textOnly, /role="radio"|Allow read-only access|Revoke file access/);
+  const upgraded = renderDeviceInspector({}, { workspace: { path: 'C:\\Users\\Demo User\\worktree-example', capability: 'full' } });
+  assert.equal(upgraded.match(/role="radio"/g)?.length, 2);
+  assert.doesNotMatch(upgraded, /aria-checked="true"/);
+  assert.match(upgraded, /Commands run in an isolated copy/);
   const readOnly = renderDeviceInspector({}, { workspace: { harness: 'codex', capability: 'read' } });
   assert.match(readOnly, /Codex can only read committed files in this copy, not uncommitted changes/);
   assert.match(readOnly, /Allow read-only access/);

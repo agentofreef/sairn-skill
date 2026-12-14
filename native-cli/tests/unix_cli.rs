@@ -584,7 +584,7 @@ fn help_alias_matches_both_flags_without_executing_commands() {
                 "agent create requires exactly one",
                 "choice pending",
                 "Jcode on macOS",
-                "Windows Jcode has no file access",
+                "Windows Jcode (Kit 0.3.5+)",
             ] {
                 assert!(help.contains(expected), "{help}");
             }
@@ -1980,6 +1980,204 @@ fn managed_agent_create_rejects_foreign_credentials_and_conflicting_harness_flag
         4,
         "local_operator_required",
     );
+    fixture.no_connection();
+}
+
+#[test]
+fn registration_standalone_owner_check_keeps_the_service_reason_before_any_write() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let mut command = fixture.create_read_agent();
+    let (child, mut peer) = fixture.connect(command.current_dir(fixture.root.path()));
+    peer.managed_info();
+    peer.managed_owner_request(HUMAN);
+    peer.json(
+        "500 Internal Server Error",
+        None,
+        json!({"error":{
+        "code":"internal_error","reason":"credential_check_failed","message":AGENT,
+        "request_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZ"}}),
+    );
+    peer.done();
+    let failure = error_json(child.wait_with_output().unwrap(), 7, "internal_error");
+    let error = &failure["error"];
+    assert_eq!(error["diagnostic"]["stage"], "verify_owner");
+    assert_eq!(
+        error["diagnostic"]["upstream_reason"],
+        "credential_check_failed"
+    );
+    assert_eq!(error["request_id"], "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("No new connection")
+    );
+    assert!(!error.to_string().contains(AGENT));
+    fixture.no_connection();
+}
+
+#[test]
+fn registration_502_reports_only_known_steps_and_causes_without_replaying() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for (context, stage, cause) in [
+        (
+            json!({"stage":"register_worker","cause":"git_worktree","secret":AGENT}),
+            "register_worker",
+            Some("git_worktree"),
+        ),
+        (
+            json!({"stage":"create_grant","cause":"api_response","upstream_status":503}),
+            "create_grant",
+            Some("api_response"),
+        ),
+        (
+            json!({"stage":"bind_device","cause":"api_response","upstream_status":400,
+                   "upstream_code":"invalid_runtime_device","upstream_reason":"invalid_device_name",
+                   "message":AGENT,"extra":AGENT}),
+            "bind_device",
+            Some("api_response"),
+        ),
+        (
+            json!({"stage":"verify_mention","cause":"api_response","upstream_status":502,
+                   "upstream_code":AGENT,"upstream_reason":AGENT}),
+            "verify_mention",
+            Some("api_response"),
+        ),
+        (
+            json!({"stage":"register_worker","cause":"api_response","upstream_status":500,
+                   "worker_check":"inbox_checkpoint","upstream_code":"internal_error",
+                   "upstream_reason":"read_inbox_failed"}),
+            "register_worker",
+            Some("api_response"),
+        ),
+        (
+            json!({"stage":AGENT,"cause":"timeout"}),
+            "registration",
+            None,
+        ),
+        (Value::Null, "registration", None),
+    ] {
+        let mut command = fixture.command(&[
+            "agent",
+            "create",
+            "--id",
+            MANAGED_SLUG,
+            "--description",
+            "Answer questions",
+            "--topic-id",
+            "topic_0123456789abcdef0123456789abcdef",
+            "--jcode",
+            "/bin/sh",
+            "--workspace-read",
+            "--json",
+        ]);
+        command.current_dir(fixture.root.path());
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.managed_owner(HUMAN);
+        peer.request("POST", "/local/v1/managed-agents/create");
+        let request_id = if stage == "bind_device" {
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        } else {
+            AGENT
+        };
+        peer.respond(
+            "502 Bad Gateway",
+            &[
+                (ipc::PROTOCOL, "1"),
+                (ipc::ERROR_CODE, "agent_management_unconfirmed"),
+            ],
+            &serde_json::to_vec(
+                &json!({"error":{"code":"agent_management_unconfirmed", "message":AGENT,
+                "request_id":request_id,"registration":context,"connection_id":CONNECTION}}),
+            )
+            .unwrap(),
+        );
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert!(!value.to_string().contains(AGENT));
+        assert!(value["error"].get("connection_id").is_none());
+        let diagnostic = &value["error"]["diagnostic"];
+        assert_eq!(diagnostic["status"], 502);
+        assert_eq!(diagnostic["stage"], stage);
+        assert_eq!(diagnostic["cause"].as_str(), cause);
+        if stage == "create_grant" {
+            assert_eq!(diagnostic["upstream_status"], 503);
+        }
+        if stage == "bind_device" {
+            assert_eq!(value["error"]["request_id"], request_id);
+            assert_eq!(diagnostic["upstream_code"], "invalid_runtime_device");
+            assert_eq!(diagnostic["upstream_reason"], "invalid_device_name");
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("device name")
+            );
+        } else if stage == "register_worker" && cause == Some("api_response") {
+            assert_eq!(diagnostic["worker_check"], "inbox_checkpoint");
+            assert_eq!(diagnostic["upstream_reason"], "read_inbox_failed");
+        } else {
+            assert!(diagnostic.get("upstream_code").is_none());
+            assert!(diagnostic.get("upstream_reason").is_none());
+        }
+        fixture.no_connection();
+    }
+}
+
+#[test]
+fn registration_plain_text_shows_upstream_reason_and_request_id_without_replay() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let repo = fixture_project(&fixture);
+    let mut command = fixture.command(&[
+        "agent",
+        "create",
+        "--id",
+        MANAGED_SLUG,
+        "--description",
+        "Answer questions",
+        "--topic-id",
+        MANAGED_TOPIC,
+        "--jcode",
+        "/bin/sh",
+        "--workspace-read",
+        "--repo",
+    ]);
+    let (child, mut peer) = fixture.connect(command.arg(&repo));
+    peer.managed_info();
+    peer.request("POST", "/local/v1/managed-agents/create")
+        .scope(Some(BASE), Some(("human", HUMAN)));
+    let body = json!({"error":{"code":"agent_management_unconfirmed", "message":AGENT,
+        "request_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZ", "registration":{"stage":"verify_mention",
+        "cause":"api_response","upstream_status":500,"upstream_code":"internal_error",
+        "upstream_reason":"read_mentions_failed"}}});
+    peer.respond(
+        "502 Bad Gateway",
+        &[
+            (ipc::PROTOCOL, "1"),
+            (ipc::ERROR_CODE, "agent_management_unconfirmed"),
+        ],
+        &serde_json::to_vec(&body).unwrap(),
+    );
+    peer.done();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    let text = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "HTTP 500",
+        "mentionable Agents",
+        "internal_error/read_mentions_failed",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "connection may already exist",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    assert!(!text.contains(AGENT));
     fixture.no_connection();
 }
 

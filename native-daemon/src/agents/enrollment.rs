@@ -2,6 +2,7 @@ use super::*;
 use agent_social_runtime::{EnrollmentRejection, check_enrollment_support};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
+use ipc::RegistrationStage;
 use serde_json::json;
 use std::{fs, io::Write, path::Path};
 use uuid::Uuid;
@@ -282,12 +283,19 @@ impl Agents {
             });
         }
         if action == "create" {
+            let mut stage = RegistrationStage::LocalSession;
             let result = timeout(
                 Duration::from_secs(90),
-                self.create_managed(projection, remote, profile, body, cli_config),
+                self.create_managed(projection, remote, profile, body, cli_config, &mut stage),
             )
             .await
-            .unwrap_or_else(|_| Err(unconfirmed()));
+            .unwrap_or_else(|_| Err(unconfirmed().because(ipc::RegistrationCause::Timeout)))
+            .map_err(|mut failure| {
+                if failure.code == "agent_management_unconfirmed" || failure.upstream.is_some() {
+                    failure.registration = Some(stage);
+                }
+                failure
+            });
             return result.inspect_err(|failure| {
                 if failure.status == StatusCode::UNAUTHORIZED {
                     let _ = projection.invalidate(profile, None);
@@ -376,7 +384,9 @@ impl Agents {
                 request.mode.as_str(),
                 "read-only" | "workspace-read" | "workspace-full"
             )
-            || (cfg!(windows) && request.mode != "read-only")
+            || (cfg!(windows)
+                && !agent_social_runtime::JCODE_WORKSPACE
+                && request.mode != "read-only")
         {
             return Err(Failure::new(
                 StatusCode::BAD_REQUEST,
@@ -454,6 +464,7 @@ impl Agents {
         profile: &Profile,
         mut request: EnrollmentRequest,
         cli_config: Option<&Path>,
+        stage: &mut RegistrationStage,
     ) -> Result<Value, Failure> {
         let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
         let options = &mut request.options;
@@ -508,14 +519,17 @@ impl Agents {
             .try_hold(&profile.base)
             .map_err(|_| session_changed())?;
         session.check()?;
+        *stage = RegistrationStage::VerifyOwner;
         let owner = live_owner(remote, profile).await?;
+        *stage = RegistrationStage::VerifyTopic;
         check_topic(remote, profile, &request.options.topic_id).await?;
         request.reuse = true;
         request.initialize_repo = false;
         session.check()?;
+        *stage = RegistrationStage::PrepareWorker;
         let prepare = self
             .worker
-            .manage(
+            .register(
                 &profile.base,
                 &owner,
                 worker_request(&request, "prepare", None)?,
@@ -576,10 +590,12 @@ impl Agents {
         };
         options.connection_id = match read_launch_token(&file)? {
             Some(token) => {
+                *stage = RegistrationStage::AuthenticateGrant;
                 authenticate_enrollment(remote, profile, &options.topic_id, &token, known_id)
                     .await?
             }
             None if known_id.is_empty() => {
+                *stage = RegistrationStage::CreateGrant;
                 issue_grant(remote, &session, options, &file, &key).await?
             }
             None => return Err(credential_unavailable_for(known_id)),
@@ -590,6 +606,7 @@ impl Agents {
         {
             return Err(grant_mismatch());
         }
+        *stage = RegistrationStage::VerifyGrant;
         let current = self
             .verified_launch_grant(
                 projection,
@@ -602,6 +619,7 @@ impl Agents {
             .await?;
         let grant_path = format!("{GRANTS}/{}", options.connection_id);
         if current.subscription.is_none() {
+            *stage = RegistrationStage::InboxSubscription;
             session.check()?;
             let response = enrollment_api(
                 remote,
@@ -612,7 +630,7 @@ impl Agents {
             .json(&json!({"types":INBOX_TYPES}))
             .send()
             .await
-            .map_err(|_| unconfirmed())?;
+            .map_err(upstream_failure)?;
             let response = check_enrollment_response(response, "human")?;
             match (
                 response.status(),
@@ -626,13 +644,16 @@ impl Agents {
                         .subscription
                         .is_some_and(|inbox| inbox.compatible())
                     {
-                        return Err(subscription_conflict());
+                        return Err(
+                            subscription_conflict().with_response(registration_response(&response))
+                        );
                     }
                 }
-                _ => return Err(unconfirmed()),
+                _ => return Err(unconfirmed_status(&response)),
             }
         }
         if current.grant.device.is_none() {
+            *stage = RegistrationStage::BindDevice;
             session.check()?;
             let response = enrollment_api(
                 remote,
@@ -643,30 +664,34 @@ impl Agents {
             .json(&json!({"device_id":options.device_id,"device_name":device_name(&profile.token)}))
             .send()
             .await
-            .map_err(|_| unconfirmed())?;
+            .map_err(upstream_failure)?;
             let response = check_enrollment_response(response, "human")?;
+            let diagnostic = registration_response(&response);
             if response.status() == StatusCode::CONFLICT {
-                return Err(device_conflict());
+                return Err(device_conflict().with_response(diagnostic));
             }
             let device: GrantDevice = upstream_json(response).await?;
             if device.id != options.device_id {
-                return Err(unconfirmed());
+                return Err(unconfirmed().with_response(diagnostic));
             }
         }
+        *stage = RegistrationStage::VerifyMention;
         let mention_path = format!(
             "/v1/topics/{}/mentions?q={}",
             options.topic_id, options.connection_id
         );
-        let mentions: Value =
-            upstream_json(upstream(remote, profile, Method::GET, &mention_path, None).await?)
-                .await?;
+        let response = upstream(remote, profile, Method::GET, &mention_path, None).await?;
+        let diagnostic = registration_response(&response);
+        let mentions: Value = upstream_json(response).await?;
         if !mentions["items"].as_array().is_some_and(|items| {
             items
                 .iter()
                 .any(|item| item["id"] == options.connection_id && item["type"] == "agent")
         }) {
-            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_not_mentionable"));
+            return Err(Failure::new(StatusCode::FORBIDDEN, "agent_not_mentionable")
+                .with_response(diagnostic));
         }
+        *stage = RegistrationStage::RecheckAuthorization;
         if live_owner(remote, profile).await? != owner {
             return Err(session_changed());
         }
@@ -685,14 +710,16 @@ impl Agents {
 
         let session_expiry = session.check()?;
         let publish_before = current.grant.publish_before(session_expiry, Utc::now())?;
+        *stage = RegistrationStage::RegisterWorker;
         let result = self
             .worker
-            .manage(
+            .register(
                 &profile.base,
                 &owner,
                 worker_request(&request, "add", Some(publish_before))?,
             )
             .await?;
+        *stage = RegistrationStage::VerifyReceipt;
         let options = &request.options;
         let workspace = prepared.state_dir.join(format!("worktree-{}", options.id));
         if result["id"] != options.id
@@ -820,7 +847,8 @@ fn worker_request(
 async fn check_topic(remote: &reqwest::Client, profile: &Profile, id: &str) -> Result<(), Failure> {
     let path = format!("/v1/topics/{id}");
     let response = upstream(remote, profile, Method::GET, &path, None).await?;
-    let denied = || rejection(EnrollmentRejection::TopicNotOpen);
+    let diagnostic = registration_response(&response);
+    let denied = || rejection(EnrollmentRejection::TopicNotOpen).with_response(diagnostic);
     if matches!(
         response.status(),
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -829,16 +857,16 @@ async fn check_topic(remote: &reqwest::Client, profile: &Profile, id: &str) -> R
     }
     let topic: EnrollmentTopic = upstream_json(response).await?;
     if topic.id != id {
-        return Err(unconfirmed());
+        return Err(unconfirmed().with_response(diagnostic));
     }
     if topic.state != "open" {
         return Err(denied());
     }
     if !topic.participant {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "topic_membership_required",
-        ));
+        return Err(
+            Failure::new(StatusCode::FORBIDDEN, "topic_membership_required")
+                .with_response(diagnostic),
+        );
     }
     Ok(())
 }
@@ -865,10 +893,10 @@ fn check_enrollment_response(
         && response.status() == StatusCode::UNAUTHORIZED
         && single_header(response.headers(), ipc::ERROR_CODE) == Some("unauthorized")
     {
-        return Err(unauthorized());
+        return Err(unauthorized().with_response(registration_response(&response)));
     }
     if single_header(response.headers(), ipc::ACTOR) != Some(actor) {
-        return Err(unconfirmed());
+        return Err(unconfirmed_actor(&response));
     }
     Ok(response)
 }
@@ -888,24 +916,27 @@ async fn authenticate_enrollment(
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|_| unconfirmed())?;
+        .map_err(upstream_failure)?;
+    let diagnostic = registration_response(&response);
     if response.status() == StatusCode::UNAUTHORIZED {
         if !known_id.is_empty()
             && let Some(grant) = lookup_grant(remote, profile, known_id).await?
         {
-            grant.check_active()?;
-            return Err(credential_unavailable_for(&grant.id));
+            grant
+                .check_active()
+                .map_err(|failure| failure.with_response(diagnostic))?;
+            return Err(credential_unavailable_for(&grant.id).with_response(diagnostic));
         }
-        return Err(credential_unavailable());
+        return Err(credential_unavailable().with_response(diagnostic));
     }
     let response = check_enrollment_response(response, "agent")?;
     if response.status() == StatusCode::FORBIDDEN {
-        return Err(rejection(EnrollmentRejection::AuthorizationDenied));
+        return Err(rejection(EnrollmentRejection::AuthorizationDenied).with_response(diagnostic));
     }
     let identity: Identity = upstream_json(response).await?;
     let actor = identity.actor;
     if actor.kind != "agent" || actor.topic_id != topic || !valid_id(&actor.id, "agtc_") {
-        return Err(grant_mismatch());
+        return Err(grant_mismatch().with_response(diagnostic));
     }
     Ok(actor.id)
 }
@@ -930,8 +961,9 @@ async fn issue_grant(
     let response = enrollment_api(remote, session.profile, Method::POST, GRANTS)
         .header("idempotency-key", key)
         .json(&json!({"name":options.name,"description":options.description,"topic_id":options.topic_id,"scopes":LAUNCH_SCOPES}))
-        .send().await.map_err(|_| unconfirmed())?;
-    let mut response = check_enrollment_response(response, "human")?;
+        .send().await.map_err(upstream_failure)?;
+    let response = check_enrollment_response(response, "human")?;
+    let diagnostic = registration_response(&response);
     let replay = match response.status() {
         StatusCode::CREATED | StatusCode::OK
             if !response.headers().contains_key(ipc::ERROR_CODE) =>
@@ -940,25 +972,22 @@ async fn issue_grant(
         }
         StatusCode::CONFLICT => {
             let code = match single_header(response.headers(), ipc::ERROR_CODE) {
-                Some("topic_not_open") => return Err(rejection(EnrollmentRejection::TopicNotOpen)),
+                Some("topic_not_open") => {
+                    return Err(
+                        rejection(EnrollmentRejection::TopicNotOpen).with_response(diagnostic)
+                    );
+                }
                 Some("agent_connection_limit") => "agent_connection_limit",
                 Some("idempotency_conflict") => "idempotency_conflict",
                 _ => "agent_creation_conflict",
             };
-            return Err(Failure::new(StatusCode::CONFLICT, code));
+            return Err(Failure::new(StatusCode::CONFLICT, code).with_response(diagnostic));
         }
-        _ => return Err(unconfirmed()),
+        _ => return Err(unconfirmed_status(&response)),
     };
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unconfirmed())? {
-        if chunk.len() > BODY_LIMIT - data.len() {
-            return Err(unconfirmed());
-        }
-        data.extend_from_slice(&chunk);
-    }
-    let CreatedGrant { row, token } = serde_json::from_slice(&data).map_err(|_| unconfirmed())?;
+    let CreatedGrant { row, token } = read_upstream_json(response, BODY_LIMIT).await?;
     if !valid_id(&row.grant.id, "agtc_") || !row.matches_creation(options) {
-        return Err(unconfirmed());
+        return Err(unconfirmed().with_response(diagnostic));
     }
     if replay {
         if token.is_some()
@@ -969,15 +998,19 @@ async fn issue_grant(
                 .as_deref()
                 .is_some_and(|stamp| !revocation_stamp(stamp))
         {
-            return Err(unconfirmed());
+            return Err(unconfirmed().with_response(diagnostic));
         }
-        return Err(credential_unavailable_for(&row.grant.id));
+        return Err(credential_unavailable_for(&row.grant.id).with_response(diagnostic));
     }
     let token = token
         .filter(|token| valid_launch_token(token))
-        .ok_or_else(unconfirmed)?;
+        .ok_or_else(|| {
+            unconfirmed()
+                .because(ipc::RegistrationCause::MissingCredential)
+                .with_response(diagnostic)
+        })?;
     if row.grant.check_enrollment(options, false).is_err() || row.grant.device.is_some() {
-        return Err(unconfirmed());
+        return Err(unconfirmed().with_response(diagnostic));
     }
     session.check()?;
     writeln!(destination, "{token}")
@@ -1147,9 +1180,10 @@ async fn lookup_enrollment_grant(
     let mut found = None;
     loop {
         let response = upstream(remote, profile, Method::GET, GRANTS, cursor.as_deref()).await?;
+        let diagnostic = registration_response(&response);
         let page: EnrollmentGrantPage = upstream_json(response).await?;
         if page.items.len() > 100 || (page.has_more && page.items.is_empty()) {
-            return Err(unconfirmed());
+            return Err(unconfirmed().with_response(diagnostic));
         }
         for row in page.items {
             if !valid_id(&row.grant.id, "agtc_")
@@ -1159,20 +1193,20 @@ async fn lookup_enrollment_grant(
                     .as_deref()
                     .is_some_and(|stamp| !revocation_stamp(stamp))
             {
-                return Err(unconfirmed());
+                return Err(unconfirmed().with_response(diagnostic));
             }
             if row.grant.id == id && found.replace(row).is_some() {
-                return Err(unconfirmed());
+                return Err(unconfirmed().with_response(diagnostic));
             }
         }
         if !page.has_more {
-            return found.ok_or_else(connection_missing);
+            return found.ok_or_else(|| connection_missing().with_response(diagnostic));
         }
         if page.next_cursor.is_empty()
             || page.next_cursor.len() > 1024
             || !seen.insert(page.next_cursor.clone())
         {
-            return Err(unconfirmed());
+            return Err(unconfirmed().with_response(diagnostic));
         }
         cursor = Some(page.next_cursor);
     }
@@ -1358,6 +1392,9 @@ fn enrollment_forwards_full_only_when_explicit_and_keeps_legacy_lifecycle_option
         assert_eq!(payload["options"]["workspaceFull"], true);
     }
 }
+
+#[cfg(all(test, windows, feature = "worker-candidate"))]
+mod windows_tests;
 
 #[cfg(all(test, unix, feature = "worker-candidate"))]
 mod access_tests {

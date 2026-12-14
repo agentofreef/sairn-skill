@@ -154,6 +154,43 @@ fn count(projection: &Projection) -> (i64, i64) {
 }
 
 #[tokio::test]
+async fn registration_distinguishes_unreadable_incomplete_and_oversized_api_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(|request: Request<Body>| async move {
+        let body = match request.uri().path() {
+            "/html" => "<html>private-data</html>",
+            "/incomplete" => r#"{"secret":"private-data"}"#,
+            _ => "private-data",
+        };
+        ([("x-request-id", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")], body)
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (path, limit, cause) in [
+        ("html", 64, "invalid_json"),
+        ("incomplete", 64, "invalid_receipt"),
+        ("oversized", 2, "response_too_large"),
+    ] {
+        let response = client.get(format!("{base}/{path}")).send().await.unwrap();
+        let mut failure = read_upstream_json::<Identity>(response, limit)
+            .await
+            .err()
+            .unwrap();
+        failure.registration = Some(ipc::RegistrationStage::VerifyOwner);
+        let response = failure.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["registration"]["cause"], cause);
+        assert_eq!(body["error"]["registration"]["upstream_status"], 200);
+        assert_eq!(body["error"]["request_id"], "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert!(!body.to_string().contains("private-data"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     const TOKEN: &str = "as_a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const AVAILABLE: usize = 0;
@@ -181,6 +218,8 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     const INVALID_TOKEN: usize = 22;
     const OTHER_REVOKED: usize = 23;
     const INVALID_REVOCATION: usize = 24;
+    const INVALID_NAME: usize = 25;
+    const TRACE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let runtime = private_fixture_directory();
     let config = private_fixture_directory();
     let project = private_fixture_directory();
@@ -196,6 +235,7 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         "case \"$body\" in\n",
         "  *'\"action\":\"prepare\"'*)\n",
         "    printf '%s' \"$body\" > \"$1/prepare-input\"\n",
+        "    if test -f \"$1/prepare-failure\"; then /bin/cat \"$1/prepare-failure\"; exit 1; fi\n",
         "    if test -f \"$1/prepare-error\"; then /bin/cat \"$1/prepare-error\"; exit 2; fi\n",
         "    if test -f \"$1/add-input\"; then /bin/cat \"$1/reuse-plan\"; else /bin/cat \"$1/new-plan\"; fi ;;\n",
         "  *'\"action\":\"add\"'*)\n",
@@ -306,6 +346,11 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
                 }
                 (Method::POST, GRANTS) => {
                     assert!(!agent);
+                    if view == INVALID_NAME {
+                        return (StatusCode::BAD_REQUEST, [(ipc::ACTOR, "human"),
+                            (ipc::ERROR_CODE, "invalid_delegation"), ("x-request-id", TRACE),
+                            ("x-agent-social-error-reason", "invalid_agent_name")], TOKEN).into_response();
+                    }
                     let conflict = match view {
                         GRANT_TOPIC_CLOSED => Some("topic_not_open"),
                         CONNECTION_LIMIT | WRONG_ACTOR => Some("agent_connection_limit"),
@@ -316,7 +361,7 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
                     if let Some(code) = conflict {
                         let actor = if view == WRONG_ACTOR { "agent" } else { "human" };
                         let status = if view == WRONG_STATUS { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT };
-                        return (status, [(ipc::ACTOR, actor), (ipc::ERROR_CODE, code)], TOKEN).into_response();
+                        return (status, [(ipc::ACTOR, actor), (ipc::ERROR_CODE, code), ("x-request-id", TRACE)], TOKEN).into_response();
                     }
                     let key = key.unwrap();
                     assert!(key.to_str().unwrap().starts_with("launch-"));
@@ -423,14 +468,84 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         (WRONG_TOPIC, "agent_management_unconfirmed"),
     ] {
         grant_view.store(view, Ordering::SeqCst);
-        assert_eq!(create().await.unwrap_err().code, code);
+        let failure = create().await.unwrap_err();
+        assert_eq!(failure.code, code);
+        if view == WRONG_TOPIC {
+            assert_eq!(
+                failure.registration,
+                Some(ipc::RegistrationStage::VerifyTopic)
+            );
+            let bytes = to_bytes(failure.into_response().into_body(), 1024)
+                .await
+                .unwrap();
+            let error = &serde_json::from_slice::<Value>(&bytes).unwrap()["error"];
+            assert_eq!(
+                error["registration"],
+                json!({"stage":"verify_topic","cause":"invalid_receipt","upstream_status":200})
+            );
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No new connection")
+            );
+        }
     }
     assert!(!state.join("prepare-input").exists());
     grant_view.store(AVAILABLE, Ordering::SeqCst);
     let prepare_error = state.join("prepare-error");
     write_private_fixture(&prepare_error, br#""baseline_no_commit""#);
     assert_eq!(create().await.unwrap_err().code, "agent_baseline_no_commit");
+    fs::write(
+        &prepare_error,
+        json!({"rejection":"authorization_denied","worker_check":"agent_identity",
+        "upstream_status":403,"upstream_code":"forbidden","request_id":TRACE})
+        .to_string(),
+    )
+    .unwrap();
+    let denied = create().await.unwrap_err();
+    assert_eq!(denied.code, "agent_authorization_denied");
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.upstream.unwrap().request_id(), Some(TRACE));
     fs::remove_file(prepare_error).unwrap();
+    let prepare_failure = state.join("prepare-failure");
+    write_private_fixture(&prepare_failure, json!({"cause":"api_response","worker_check":"agent_identity",
+        "upstream_status":500,"upstream_code":"internal_error","upstream_reason":"credential_check_failed",
+        "request_id":TRACE,"secret":TOKEN}).to_string());
+    let response = create().await.unwrap_err().into_response();
+    let data = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(body["error"]["request_id"], TRACE);
+    assert_eq!(
+        body["error"]["registration"]["worker_check"],
+        "agent_identity"
+    );
+    assert_eq!(
+        body["error"]["registration"]["upstream_reason"],
+        "credential_check_failed"
+    );
+    assert!(!body.to_string().contains(TOKEN));
+    fs::remove_file(prepare_failure).unwrap();
+    grant_view.store(INVALID_NAME, Ordering::SeqCst);
+    let response = create().await.unwrap_err().into_response();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let data = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&data).unwrap();
+    let problem = &body["error"];
+    assert_eq!(problem["code"], "agent_management_unconfirmed");
+    assert_eq!(problem["request_id"], TRACE);
+    assert_eq!(problem["registration"]["stage"], "create_grant");
+    assert_eq!(problem["registration"]["upstream_status"], 400);
+    assert_eq!(
+        problem["registration"]["upstream_code"],
+        "invalid_delegation"
+    );
+    assert_eq!(
+        problem["registration"]["upstream_reason"],
+        "invalid_agent_name"
+    );
+    assert!(problem["message"].as_str().unwrap().contains("--name"));
+    assert!(!body.to_string().contains(TOKEN));
     for (view, code) in [
         (GRANT_TOPIC_CLOSED, "topic_not_open_for_agent"),
         (WRONG_ACTOR, "agent_management_unconfirmed"),
@@ -438,7 +553,24 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         (UNKNOWN_CONFLICT, "agent_creation_conflict"),
     ] {
         grant_view.store(view, Ordering::SeqCst);
-        assert_eq!(create().await.unwrap_err().code, code);
+        let failure = create().await.unwrap_err();
+        assert_eq!(failure.code, code);
+        if matches!(view, WRONG_ACTOR | WRONG_STATUS) {
+            assert_eq!(
+                failure.registration,
+                Some(ipc::RegistrationStage::CreateGrant)
+            );
+            assert_eq!(
+                failure.cause,
+                if view == WRONG_ACTOR {
+                    ipc::RegistrationCause::ActorMismatch
+                } else {
+                    ipc::RegistrationCause::ApiResponse {
+                        upstream_status: 502,
+                    }
+                }
+            );
+        }
     }
     for (view, code, hint) in [
         (CONNECTION_LIMIT, "agent_connection_limit", "expire"),
@@ -451,6 +583,8 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         let data = to_bytes(response.into_body(), 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["request_id"], TRACE);
+        assert_eq!(body["error"]["registration"]["upstream_code"], code);
         assert!(body["error"]["message"].as_str().unwrap().contains(hint));
         assert!(!body.to_string().contains(TOKEN));
     }
@@ -524,7 +658,20 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         (ACCESS_DENIED, "agent_authorization_denied"),
     ] {
         grant_view.store(view, Ordering::SeqCst);
-        assert_eq!(create().await.unwrap_err().code, code);
+        let failure = create().await.unwrap_err();
+        assert_eq!(failure.code, code);
+        if view == THROTTLED {
+            assert_eq!(
+                failure.registration,
+                Some(ipc::RegistrationStage::AuthenticateGrant)
+            );
+            assert_eq!(
+                failure.cause,
+                ipc::RegistrationCause::ApiResponse {
+                    upstream_status: 429
+                }
+            );
+        }
     }
     grant_view.store(INVALID_TOKEN, Ordering::SeqCst);
     let failure = create().await.unwrap_err();
@@ -1387,7 +1534,7 @@ async fn inspector_confines_workspace_details_to_an_active_matching_local_bindin
         json!({"settings":{(TARGET):settings},"workspaces":{(TARGET):{
             "alias":"helper", "deviceId":DEVICE, "path":path,"mode":"standalone", "access":"read-only",
             "harness":"jcode", "revision":u64::MAX.to_string(), "available":true,
-            "capability":if cfg!(target_os="macos") {"full"} else {"none"},
+            "capability":if agent_social_runtime::JCODE_WORKSPACE {"full"} else {"none"},
         }}})
     );
     for (field, value) in [

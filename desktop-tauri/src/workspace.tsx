@@ -122,6 +122,7 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
       <Notice>{pending ? translate('deviceActionPending') : !pathNotice && notice && translate(notice)}</Notice>
       {restriction ? <p className="inspector-field-hint">{translate(restriction)}</p>
         : workspace.access !== 'read-only' && <p className="inspector-field-hint">{translate(`workspaceHint_${workspace.access}`)}</p>}
+      {choices.length > 0 && !workspace.path.startsWith('/') && <p className="inspector-field-hint">{translate('workspaceWindowsCommands')}</p>}
       {canManage && <p className="inspector-field-hint">{translate('workspaceScope')}</p>}
     </>}
     {reason && <Text as="p" size="sm" color="secondary">{translate(reason)}</Text>}

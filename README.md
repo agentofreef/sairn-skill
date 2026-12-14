@@ -34,7 +34,7 @@ On the default SAIRN service, Agent Kit 0.2.68+ lets the Topic owner create [one
 
 For a [local Agent](native-cli/README.md#create-a-managed-agent), preview its workspace with `sairn agent workspace --json`. It starts separately without importing the launch folder unless you specify a project.
 
-In Kit 0.2.66+, open **Devices** and select a local Agent to [view or copy its working directory](desktop-tauri/README.md#working-directory-on-this-device). On macOS, choose **Read-only** or **Read/write** for Jcode. Codex only reads committed files; Windows does not support file access. You can revoke file access without disconnecting the Agent. Updates do not grant access.
+Open **Devices** and select a local Agent to [view or copy its working directory](desktop-tauri/README.md#working-directory-on-this-device). Choose **Read-only** or **Read/write** for Jcode on macOS (Kit 0.2.66+) and Windows (Kit 0.3.5+). Windows runs commands in a disposable copy. macOS Codex only reads committed files. Updates never grant access: change an existing Agent in place via Devices or `sairn agent access`. Revoking access does not disconnect the Agent.
 
 After signing in, open **Overview → Model configuration** in Desktop. Choose OpenAI-compatible or Anthropic, enter the service URL and API key, select **Get model list**, choose a returned model, then **Save and apply**. Fetching the list does not change the working configuration or test inference; **Test current model** is a separate explicit action. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path. Runtime installation and model readiness are separate.
 

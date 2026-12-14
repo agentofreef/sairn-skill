@@ -17,6 +17,11 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetError {
     State,
+    Unconfirmed(agent_social_local_ipc::RegistrationCause),
+    Registration(
+        agent_social_local_ipc::RegistrationResponse,
+        Option<agent_social_runtime::EnrollmentRejection>,
+    ),
     Invalid,
     Enrollment(agent_social_runtime::EnrollmentRejection),
     Missing,
@@ -162,6 +167,9 @@ pub(crate) fn access(
         return Err(SetError::Changed);
     }
     if !matches!(config["harness"].as_str(), Some("jcode" | "codex"))
+        || (cfg!(windows)
+            && read
+            && (!agent_social_runtime::JCODE_WORKSPACE || config["harness"] != "jcode"))
         || config["workspaceAccess"] == "read-write"
         || (full && config["harness"] != "jcode")
         || (read && config["baseline"].as_str().is_none_or(str::is_empty))

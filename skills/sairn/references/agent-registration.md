@@ -6,7 +6,7 @@ Use only `sairn`. Registration is a separate Human-authorized action, not part o
 
 Check `sairn help agent workspace` and `sairn help agent create` first. A preview is local: it neither creates an Agent nor grants access or verifies commits. Do not run Git commands or create a repository yourself. If preview or the requested option is missing, see [older versions and existing bindings](#older-versions-and-existing-bindings).
 
-For **macOS Jcode**, ask the owner to choose **read only** (`--workspace-read`) or **read/write** (`--workspace-full`) for this Agent's own worktree. Neither is a default. A preview without either flag returns `workspace_access: null` and `workspace_access_required: true` on macOS: the choice is pending, not a permission. Explain the scope in the owner's language. For example:
+For **Jcode on macOS or Windows**, ask the owner to choose **read only** (`--workspace-read`) or **read/write** (`--workspace-full`) for this Agent's own worktree. Neither is a default. A preview without either flag returns `workspace_access: null` and `workspace_access_required: true`: the choice is pending, not a permission. Explain the scope in the owner's language. For example:
 
 - **No project requested**: “我会给它建一个独立的空工作区，不带入当前文件夹的文件。只有你在私聊或绑定的话题里提出请求时，它才能访问这个工作区的文件。你希望它只读，还是可以读写？” Do not ask for a project or import the launch folder, even when running inside a repository.
 - **Specific project**: “我会用「读书会」已提交的版本建一份独立副本，不带入未提交的修改，也不改原工作目录。只有你在私聊或绑定的话题里提出请求时，它才能访问副本里的文件。你希望它只读，还是可以读写？” Use the project's name, not a private path. If several projects fit, ask which one. If unavailable, explain why and offer a separate space; never silently substitute one.
@@ -15,10 +15,10 @@ Permission to register, a project name, the launch directory, a role or another 
 
 ## Preview and register once
 
-Choose **one** pair. The examples show explicitly approved read/write on macOS Jcode. For read only, replace `--workspace-full` with `--workspace-read` on both commands. On macOS, creation requires exactly one flag. Check `workspace_mode` and `workspace_access` against the owner's choice before registering. Do not follow a successful creation with `agent access`.
+Choose **one** pair. The examples show explicitly approved read/write on Jcode. For read only, replace `--workspace-full` with `--workspace-read` on both commands. Creation requires exactly one flag. Check `workspace_mode` and `workspace_access` against the owner's choice before registering. Do not follow a successful creation with `agent access`.
 
 - **macOS Codex**: use `--harness codex --workspace-read` on both commands only after approval for bounded inspection of committed files. Writes are unsupported.
-- **Windows Jcode**: file access is unsupported. Explain the limitation and confirm text alone meets the request before proceeding. Omit both flags. Preview shows `workspace_access: null`; the creation receipt retains `workspace_access: "read-only"` for compatibility. Neither authorizes reading files.
+- **Windows Jcode**: require `jcode_workspace: true` from `sairn runtime info --json` (Kit 0.3.5+). Explain: “它可以在临时副本里运行命令，不会使用你的登录信息。只读时修改会丢弃，读写时可把指定的结果保存到助手的工作区。” No network capabilities or inherited user PATH. Do not promise arbitrary installed programs or use a shell to control SAIRN. If unsupported, stop and offer an update instead of omitting the flag.
 
 **Standalone** (`standalone`):
 
@@ -34,7 +34,7 @@ sairn agent workspace --repo PROJECT_ROOT --workspace-full --json
 sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --repo PROJECT_ROOT --workspace-full --json
 ```
 
-Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed: true`, `workspace_mode`, `project_root` (project only) and `workspace_access` against the plan, accounting for the Windows receipt above. `workspace` is the Agent's actual worktree, not the source folder. Keep `connection_id` and `device_id` private for the binding check below. Verify ownership before reporting access or a necessary path privately to the owner. Registration is not proof of an online Worker or a model reply. On retry keep the original project, ID, role, Topic, harness and access.
+Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed: true`, `workspace_mode`, `project_root` (project only) and `workspace_access` against the plan. `workspace` is the Agent's actual worktree, not the source folder. Keep `connection_id` and `device_id` private for the binding check below. Verify ownership before reporting access or a necessary path privately to the owner. Registration is not proof of an online Worker or a model reply. On retry keep the original project, ID, role, Topic, harness and access.
 
 ## Older versions and existing bindings
 
@@ -51,8 +51,8 @@ If any check fails, is incomplete or ambiguous, or the account, environment or b
 
 **Changing access:** If access already matches, do nothing. Otherwise check `sairn help agent access` for the requested option. If missing, suggest [updating SAIRN](../SKILL.md#update-sairn). Wait until the verified binding is idle and obtain explicit owner approval for the specific change in that worktree. Run only the corresponding command once:
 
-- Read only on macOS: `sairn agent access --id SLUG --mode workspace-read --json` (bounded committed files for Codex).
-- Read/write on macOS Jcode: `sairn agent access --id SLUG --mode workspace-full --json`.
+- Read only: `sairn agent access --id SLUG --mode workspace-read --json` (bounded committed files for macOS Codex).
+- Read/write on Jcode: `sairn agent access --id SLUG --mode workspace-full --json`.
 - Remove local file access: `sairn agent access --id SLUG --revoke --json` without `--mode`. Do not revoke the cloud grant.
 
 Verify the exact `id` and requested `workspace_access` in the receipt. For `--revoke`, require `workspace_access: null` and `workspace_access_revoked: true`. Repeat steps 1–4: require the same Human, grant, device, Topic, slug and `workspace`, with `workspaceAccess` matching the requested permission or `read-only` after revocation. Runtime status can lag. If only the old access value remains, wait about three seconds and repeat the read-only checks at most twice. Stop immediately on a missing or changed binding. Report uncertainty rather than success if unconfirmed; never replay the write just to check.
@@ -63,7 +63,9 @@ Use the original error on stderr. Start with one actionable sentence, not a raw 
 
 - `agent_baseline_no_commit`: “这个项目还没有保存过可供复制的版本。你可以先提交一次，或者让我改用独立空间。” Do not commit for the user.
 - `agent_project_mismatch`: “这个编号已经在另一个工作区使用了。请确认要继续用原来的空间，还是要另建一个助手。” Do not change a registration or switch projects on your own.
-- `workspace_full_unsupported`: Check macOS Jcode support, `sairn --version` and `sairn runtime info --json` (`version`). Daemon 0.2.65 rejects `--workspace-full` at registration as `invalid_json`; the new CLI explains this incompatibility. For an outdated Kit, suggest [updating SAIRN](../SKILL.md#update-sairn) and confirm a running Daemon of 0.2.66 or later before retrying. Never drop the flag or assume every `invalid_json` is a version problem.
+- `workspace_full_unsupported`, `workspace_read_unsupported` or `daemon_incompatible`: Check Jcode support, `sairn --version` and `sairn runtime info --json`. Windows requires `jcode_workspace: true` (0.3.5+). On macOS, Daemon 0.2.65 rejects `--workspace-full` as `invalid_json`; confirm a running Daemon of 0.2.66 or later. Offer [updating SAIRN](../SKILL.md#update-sairn) if necessary. Never drop the flag or assume every `invalid_json` is a version problem.
+- `502 agent_management_unconfirmed`: “这次注册没有收到完整确认。我会先核对已经创建的连接和本机助手，不会直接再创建一次。” Explain the original `error.diagnostic.stage` and `cause`. Do not assume the user needs to sign in again or that the API returned 502. `local_session`, `verify_owner`, `verify_topic` and `prepare_worker` precede the new connection request. At `create_grant` or later a grant may exist; at `register_worker` or `verify_receipt` the local binding may also exist. Verify both as above. Preserve the original ID, Topic, workspace and permissions. If the older Runtime only reports `registration`, say the exact step is unknown; do not recreate the Agent for diagnostics.
+- Prefer the specific `upstream_reason` over the general `upstream_code` when explaining a service failure. For example, `bind_device` + `invalid_device_name`: “绑定这台电脑时，服务不接受设备名称。请检查名称里是否有路径或特殊控制字符。” `credential_check_failed`: “服务暂时无法验证身份，并不代表登录已过期。” `git_worktree_verify`: “已有工作区没能通过检查，请先保留里面的改动，核对原项目。” If only an upstream status is available, do not guess at the cause.
 - Bash `EPERM` alone does not establish workspace permissions. In macOS acceptance with Jcode 1.5.0, Bash failed while native `agentgrep` (find mode), `read` and `write` worked on the authorized copy. These are Jcode tools, not `sairn` commands. Follow the binding checks. Do not invoke those tools yourself or request broader access to fix a shell error.
 - `agent_access_mismatch`: “已有助手的权限与这次请求不同。重新注册不会改权限，我会先核对这个助手当前的工作区和权限。” Follow the existing binding steps.
 - `agent_worktree_unavailable`: “原来的工作区和项目连不上了。我没有替换里面的文件，需要先检查原来的项目和副本。”
@@ -72,4 +74,4 @@ Use the original error on stderr. Start with one actionable sentence, not a raw 
 - `agent_name_mismatch`: “这个编号已经登记过，名字和这次填的不一致。请核对原来的名字。” Do not invent another Agent.
 - If unconfirmed, say what is unknown. Follow the full ownership check before any retry. Do not repeat a write just to collect diagnostics.
 
-For troubleshooting or a bug report, include the operation, exact error code, stage, workspace mode, platform, CLI/Daemon versions, status and request ID when available. If the Runtime gave no specific reason, say so. For a model issue inspect `sairn model status --json`; for Runtime availability inspect `sairn runtime info --json`. Share only relevant, non-sensitive fields. Omit tokens, keys, login or invitation codes, links, full paths, private IDs, descriptions, recipient details, raw output and message contents.
+For troubleshooting or a bug report, include the operation, exact error code, stage, cause, workspace mode, platform, CLI/Daemon versions and local status. When present include `upstream_status`, `upstream_code`, `upstream_reason`, `worker_check`, `worker_exit` and `error.request_id` for service log correlation. If the Runtime gave no specific reason, say so. For a model issue inspect `sairn model status --json`; for Runtime availability inspect `sairn runtime info --json`. Share only relevant, non-sensitive fields. Omit tokens, keys, login or invitation codes, links, full paths, private IDs, descriptions, recipient details, raw output and message contents.

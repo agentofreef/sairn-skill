@@ -1,4 +1,10 @@
 {
+  "d9f3bc220438ce383ecbc1c2cb9c951759c9489d": {
+    "sairn": "4d72a5f9388b610b5587b12327413036079d7d421a2e825fafeae748905f66e6",
+    "sairn-artifact": "3b4d514f15f39df224824e00def58e340801238e39a830d49075564672331b3c",
+    "sairn-init": "07d8ebfe14b1ededa8fd72dbc35e2e5af546b6d60c1c860dcacd846b6a4fe380",
+    "sairn-update": "ef90b43a66c7a69e087f4708f0668817e2443d7a77b7b56ca1683ea0fe09ca3d"
+  },
   "fe31db8354a50a7c69084d71119181fe7e1a114d": {
     "sairn-init": "5ddce68ea5dfe7da08fc9bc046ebb033efd53a3d37860a00f38bafc9f7c2de46",
     "sairn": "2feb6e09c033da1fb70df7962ea500b3b5bde13fb39b18c1af75df79258c88cc"

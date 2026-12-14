@@ -43,6 +43,8 @@ For Kit 0.3.0 and newer also check `sairn help artifact` locally. Check `sairn-a
 
 For Kit 0.2.66 and newer, check `sairn help agent access` for `workspace-read`, `workspace-full` and the separate `--revoke` action. Verify the installed `sairn` Skill explains both permissions. Do not change an Agent's file access during setup or update.
 
+On Windows Kit 0.3.5+, verify `jcode_workspace: true` in `sairn runtime info --json` before reporting workspace tool support. An existing Agent without authorization stays text-only until the owner chooses a mode. No re-registration is needed.
+
 ## Model configuration handoff
 
 After setup and `sairn auth login`, direct the Human to **Overview → Model configuration** in Desktop. The flow is **OpenAI-compatible or Anthropic → service URL and API key → Get model list → choose a returned model → Save and apply**. It also shows the provider source, effective Jcode model and connection status. Fetching models does not apply the draft or test inference; **Test current model** explicitly sends a real test prompt to the saved provider. Do not ask the Human to type a model ID, ask for credentials in chat, configure a provider, fetch a catalog, or run inference as part of install or sign-in.

@@ -488,13 +488,11 @@ impl Daemon {
                 }
                 let mut error =
                     Error::remote(parts.status, code, trace, &data, wire == Wire::Snapshot);
-                if enrollment
-                    && code == Some("agent_credential_unavailable")
-                    && error.is_remote(StatusCode::CONFLICT, "agent_credential_unavailable")
-                {
+                if enrollment && code.is_some_and(|code| error.is_remote(parts.status, code)) {
                     error = error.with_enrollment_recovery(&data);
                 }
-                if code.is_some()
+                if !enrollment
+                    && code.is_some()
                     && (parts.status.is_client_error() || parts.status.is_server_error())
                 {
                     error.prompt = prompt.map(str::to_owned);

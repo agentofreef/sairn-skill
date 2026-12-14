@@ -20,7 +20,7 @@ Select the Agent in **Devices** and look under **Profile**. Click its absolute p
 
 A project uses a dedicated Git worktree, not the original checkout. Without a project the Agent gets a separate, initially empty worktree that survives across conversations. Being online means the Agent can receive messages, not that it can access files.
 
-Under **File access**, choose **Read-only** or **Read/write** and confirm for this Agent. This change is separate from **Save settings**. Save or discard any profile edits first. On macOS, Jcode works only in its own copy; Codex can only read committed files, not uncommitted changes. On Windows you can open the folder yourself, but the Agent cannot access files. **Not granted** means the Agent cannot access files. Older configurations stay that way until you explicitly grant access.
+Under **File access**, choose **Read-only** or **Read/write** and confirm for this Agent. This change is separate from **Save settings**. Save or discard any profile edits first. Jcode works in its own copy; macOS Codex can only read committed files. On Windows (Kit 0.3.5+), both authorized modes support commands in a disposable copy. Only **Read/write** can save selected outputs to the Agent's workspace. **Not granted** disables files and commands. Updates preserve existing permissions; no re-registration is needed.
 
 To stop file access, choose **Revoke file access** and confirm. This works even if the directory is unavailable. It does not delete files or disconnect the Agent. Changing or revoking access requires an online connection and a verified device binding.
 

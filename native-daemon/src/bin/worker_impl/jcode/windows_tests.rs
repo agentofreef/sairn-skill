@@ -139,7 +139,7 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
 }
 
 #[tokio::test]
-async fn accepts_any_jcode_build_but_refuses_unsafe_prompts_and_workspace_tools() {
+async fn accepts_any_jcode_build_but_refuses_unsafe_prompts_and_missing_checkout() {
     let layout = Layout::new();
     write_private(
         &layout.provider,
@@ -159,16 +159,11 @@ async fn accepts_any_jcode_build_but_refuses_unsafe_prompts_and_workspace_tools(
         Ok(())
     );
     for access in [WorkspaceAccess::Read, WorkspaceAccess::Full] {
+        let mut turn = layout.turn("synthetic", None);
+        turn.workspace = None;
         assert_eq!(
-            crate::jcode::run(
-                layout.turn("synthetic", None),
-                access,
-                &layout.runtime,
-                &layout.repo,
-                true
-            )
-            .await,
-            Err(TurnError::ToolUnavailable)
+            crate::jcode::run(turn, access, &layout.runtime, &layout.repo, true).await,
+            Err(TurnError::WorkspaceRequired)
         );
     }
     for prompt in [" \n\t", "private fixture-key", &"x".repeat(MAX_PROMPT + 1)] {
@@ -403,6 +398,188 @@ fn text_only_relay_never_admits_tool_definitions_or_finishes() {
             .is_none()
     );
     assert!(!chat.confirmed());
+}
+
+#[tokio::test]
+async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_escapes() {
+    use crate::jcode::workspace_tools::Action;
+    let layout = Layout::new();
+    let mut workspace = tools::Workspace {
+        root: Arc::new(CheckedWorkspace::open(&layout.checkout).unwrap()),
+        access: WorkspaceAccess::Read,
+        scratch: layout.state.clone(),
+    };
+    fs::write(layout.checkout.join("source.txt"), "readable").unwrap();
+    fs::write(layout.checkout.join(".git"), "private git metadata").unwrap();
+    let run = |out: bool| Action::RunCli {
+        command: "type source.txt > result.txt && type result.txt".into(),
+        directory: None,
+        output: out.then(|| "result.txt".to_owned()),
+    };
+    let save = |path: &str| Action::WriteFile {
+        path: path.into(),
+        content: "new text".into(),
+    };
+    assert!(workspace.invoke(save("source.txt"), &[]).await["error"].is_string());
+    assert!(workspace.invoke(run(true), &[]).await["error"].is_string());
+    let result = workspace.invoke(run(false), &[]).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["output"], "readable");
+    assert!(!layout.checkout.join("result.txt").exists());
+    fs::write(layout.checkout.join("ignored.txt"), "do-not-copy").unwrap();
+    fs::write(layout.checkout.join("private.env"), "fixture").unwrap();
+    let listing = workspace
+        .invoke(Action::ListFiles { path: ".".into() }, &[])
+        .await;
+    assert_eq!(listing["entries"], json!(["ignored.txt", "source.txt"]));
+    let result = workspace
+        .invoke(
+            Action::RunCli {
+                command: "for %F in (*) do @echo %F".into(),
+                directory: None,
+                output: None,
+            },
+            &["do-not-copy"],
+        )
+        .await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let visible = result["output"].as_str().unwrap();
+    assert!(visible.contains("source.txt"), "{result}");
+    for omitted in [".git", "ignored.txt", "private.env"] {
+        assert!(!visible.contains(omitted));
+    }
+    workspace.access = WorkspaceAccess::Full;
+    let failed = workspace
+        .invoke(
+            Action::RunCli {
+                command: "echo not-saved > result.txt & exit /b 9".into(),
+                directory: None,
+                output: Some("result.txt".into()),
+            },
+            &[],
+        )
+        .await;
+    assert_eq!(failed["exit_code"], 9);
+    assert!(!layout.checkout.join("result.txt").exists());
+    let result = workspace.invoke(run(true), &[]).await;
+    assert_eq!(result["saved"], "result.txt", "{result}");
+    assert_eq!(
+        fs::read(layout.checkout.join("result.txt")).unwrap(),
+        b"readable"
+    );
+    assert_eq!(
+        workspace.invoke(save("folder/文件.txt"), &[]).await["bytes"],
+        8
+    );
+    assert_eq!(workspace.invoke(save("source.txt"), &[]).await["bytes"], 8);
+    let outside = layout.repo.join("owner.txt");
+    fs::write(&outside, "sensitive").unwrap();
+    fs::hard_link(&outside, layout.checkout.join("linked.txt")).unwrap();
+    let junction = layout.checkout.join("junction");
+    let dos = |path: &Path| {
+        path.to_str()
+            .unwrap()
+            .trim_start_matches(r"\\?\")
+            .to_owned()
+    };
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j"])
+            .arg(dos(&junction))
+            .arg(dos(&layout.repo))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for path in [
+        "../escape",
+        r"a\..\escape",
+        r"C:\escape",
+        r"\\host\share\file",
+        ".git",
+        ".GiT/config",
+        "GIT~1",
+        ".env",
+        "NUL.txt",
+        "source.txt:stream",
+        "linked.txt",
+        "junction/owner.txt",
+    ] {
+        assert!(
+            workspace.invoke(save(path), &[]).await["error"].is_string(),
+            "{path}"
+        );
+        assert!(
+            workspace
+                .invoke(Action::ReadFile { path: path.into() }, &[])
+                .await["error"]
+                .is_string(),
+            "{path}"
+        );
+    }
+    assert_eq!(fs::read(&outside).unwrap(), b"sensitive");
+    fs::remove_dir(junction).unwrap();
+    workspace.access = WorkspaceAccess::None;
+    assert!(workspace.invoke(run(false), &[]).await["error"].is_string());
+    layout.check_clean();
+}
+
+#[tokio::test]
+#[ignore = "requires a local official Jcode executable and a standard user"]
+async fn upstream_jcode_owner_turn_reads_writes_and_runs_a_command_then_revokes() {
+    let layout = Layout::new();
+    let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
+        .or_else(|| std::env::var_os("SAIRN_TEST_JCODE_ARM64"))
+        .unwrap();
+    fs::copy(harness, &layout.binary).unwrap();
+    fs::write(layout.checkout.join("source.txt"), "workspace input").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    write_private(&layout.provider, config(&base, FIXTURE_KEY).as_bytes()).unwrap();
+    let provider = tokio::spawn(async move {
+        let app = Router::new().route("/v1/chat/completions",post(|Json(body):Json<Value>| async move {
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            let tool = |name, id, input: Value| event(json!({"tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":input.to_string()}}]}),"tool_calls");
+            let payload = if body["tools"].as_array().is_none_or(Vec::is_empty) {
+                assert!(!body.to_string().contains("OWNER_TOOLS_OK"));
+                event(json!({"role":"assistant","content":"REVOKED_OK"}),"stop")
+            } else {
+                assert!(body["tools"].to_string().contains("run_cli"));
+                let result = last["content"].as_str().unwrap_or_default();
+                match last["tool_call_id"].as_str() {
+                    None => tool("list_files","ls",json!({"path":"."})),
+                    Some("ls") if result.contains("source.txt") => tool("read_file","read",json!({"path":"source.txt"})),
+                    Some("read") if result.contains("workspace input") => tool("write_file","write",json!({"path":"answer.txt","content":"edited by owner"})),
+                    Some("write") if result.contains("saved") => tool("run_cli","cli",json!({"command":"type answer.txt"})),
+                    Some("cli") if result.contains("edited by owner") => event(json!({"role":"assistant","content":"OWNER_TOOLS_OK"}),"stop"),
+                    _ => panic!("unexpected tool reply: {last}"),
+                }
+            };
+            ([(header::CONTENT_TYPE,"text/event-stream")],payload)
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let first = crate::jcode::run(
+        layout.turn("run authorized tools", None),
+        WorkspaceAccess::Full,
+        &layout.runtime,
+        &layout.repo,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.text.trim(), "OWNER_TOOLS_OK");
+    assert_eq!(
+        fs::read(layout.checkout.join("answer.txt")).unwrap(),
+        b"edited by owner"
+    );
+    let revoked = layout.run("no tools", Some(&first.session)).await.unwrap();
+    assert_eq!(revoked.text.trim(), "REVOKED_OK");
+    assert_ne!(first.session, revoked.session);
+    layout.check_clean();
+    provider.abort();
 }
 
 #[tokio::test]

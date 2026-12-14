@@ -94,10 +94,7 @@ pub(crate) async fn run_prepared(
     #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
     {
         let _ = (state_dir, repo);
-        if access != WorkspaceAccess::None {
-            return Err(TurnError::ToolUnavailable);
-        }
-        windows::run(turn, provider).await
+        windows::run(turn, access, provider).await
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -168,6 +165,13 @@ pub(crate) use chat::Chat;
 #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
 #[path = "jcode/windows.rs"]
 mod windows;
+
+#[cfg(any(
+    all(windows, target_pointer_width = "64", feature = "native-worker"),
+    all(test, target_os = "macos")
+))]
+#[path = "jcode/workspace_tools.rs"]
+mod workspace_tools;
 
 #[cfg(target_os = "macos")]
 #[path = "jcode/bridge.rs"]

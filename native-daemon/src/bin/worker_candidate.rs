@@ -168,6 +168,29 @@ fn run(arguments: &[std::ffi::OsString]) -> u8 {
                 Err(SetError::JcodeModelSettingsRequired) => 5,
                 Err(SetError::InvalidJcodeEnvFile) => 6,
                 Err(SetError::Changed) => 7,
+                Err(SetError::Registration(response, rejection)) => {
+                    let mut diagnostic = serde_json::json!({"cause":"api_response"});
+                    response.describe(&mut diagnostic);
+                    if let Some(id) = response.request_id() {
+                        diagnostic["request_id"] = serde_json::json!(id);
+                    }
+                    if let Some(reason) = rejection {
+                        diagnostic["rejection"] = serde_json::json!(reason);
+                    }
+                    let _ = serde_json::to_writer(&mut output, &diagnostic);
+                    if rejection.is_some() { 2 } else { 1 }
+                }
+                Err(SetError::Unconfirmed(cause)) => {
+                    let _ = serde_json::to_writer(&mut output, &cause);
+                    1
+                }
+                Err(SetError::State) => {
+                    let _ = serde_json::to_writer(
+                        &mut output,
+                        &agent_social_local_ipc::RegistrationCause::RuntimeStorage,
+                    );
+                    1
+                }
                 _ => 1,
             }
         }

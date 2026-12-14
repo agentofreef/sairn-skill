@@ -12,6 +12,7 @@ mod worker;
 
 use crate::{Failure, Profile, projection::Projection};
 use agent_social_local_ipc as ipc;
+use agent_social_runtime::registration_response;
 use axum::{
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
@@ -899,8 +900,11 @@ struct GrantPage {
 ))]
 async fn live_owner(remote: &reqwest::Client, profile: &Profile) -> Result<String, Failure> {
     let response = upstream(remote, profile, Method::GET, IDENTITY, None).await?;
+    let diagnostic = registration_response(&response);
     let identity: Identity = upstream_json(response).await?;
-    identity.owner().ok_or_else(unconfirmed)
+    identity
+        .owner()
+        .ok_or_else(|| unconfirmed().with_response(diagnostic))
 }
 
 #[cfg(any(
@@ -969,21 +973,21 @@ async fn upstream(
             request = request.query(&[("cursor", cursor)]);
         }
     }
-    let response = request.send().await.map_err(|_| unconfirmed())?;
+    let response = request.send().await.map_err(upstream_failure)?;
     let status = response.status();
     let headers = response.headers();
     if status == StatusCode::UNAUTHORIZED
         && single_header(headers, ipc::ERROR_CODE) == Some("unauthorized")
     {
-        return Err(unauthorized());
+        return Err(unauthorized().with_response(registration_response(&response)));
     }
     if single_header(headers, ipc::ACTOR) != Some("human") {
-        return Err(unconfirmed());
+        return Err(unconfirmed_actor(&response));
     }
     if status == StatusCode::NOT_FOUND
         && single_header(headers, ipc::ERROR_CODE) == Some("connection_not_found")
     {
-        return Err(connection_missing());
+        return Err(connection_missing().with_response(registration_response(&response)));
     }
     Ok(response)
 }
@@ -993,19 +997,40 @@ async fn upstream(
     all(windows, target_pointer_width = "64", feature = "native-worker")
 ))]
 async fn upstream_json<ValueType: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> Result<ValueType, Failure> {
     if response.status() != StatusCode::OK {
-        return Err(unconfirmed());
+        return Err(unconfirmed_status(&response));
     }
+    read_upstream_json(response, UPSTREAM_LIMIT).await
+}
+
+async fn read_upstream_json<ValueType: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<ValueType, Failure> {
+    let diagnostic = registration_response(&response);
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unconfirmed())? {
-        if chunk.len() > UPSTREAM_LIMIT - bytes.len() {
-            return Err(unconfirmed());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| upstream_failure(error).with_response(diagnostic))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(unconfirmed()
+                .because(ipc::RegistrationCause::ResponseTooLarge)
+                .with_response(diagnostic));
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| unconfirmed())
+    serde_json::from_slice(&bytes).map_err(|error| {
+        let failure = if error.is_data() {
+            unconfirmed()
+        } else {
+            unconfirmed().because(ipc::RegistrationCause::InvalidJson)
+        };
+        failure.with_response(diagnostic)
+    })
 }
 
 fn single_header<'headers>(headers: &'headers HeaderMap, name: &str) -> Option<&'headers str> {
@@ -1161,6 +1186,33 @@ fn incomplete() -> Failure {
 }
 fn unconfirmed() -> Failure {
     Failure::new(StatusCode::BAD_GATEWAY, "agent_management_unconfirmed")
+}
+
+fn upstream_failure(error: reqwest::Error) -> Failure {
+    unconfirmed().because(if error.is_timeout() {
+        ipc::RegistrationCause::Timeout
+    } else {
+        ipc::RegistrationCause::Transport
+    })
+}
+
+fn unconfirmed_status(response: &reqwest::Response) -> Failure {
+    unconfirmed()
+        .because(ipc::RegistrationCause::ApiResponse {
+            upstream_status: response.status().as_u16(),
+        })
+        .with_response(registration_response(response))
+}
+
+fn unconfirmed_actor(response: &reqwest::Response) -> Failure {
+    let status = response.status();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        unconfirmed_status(response)
+    } else {
+        unconfirmed()
+            .because(ipc::RegistrationCause::ActorMismatch)
+            .with_response(registration_response(response))
+    }
 }
 fn runtime_unavailable() -> Failure {
     Failure::new(StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")

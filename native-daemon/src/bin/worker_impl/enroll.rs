@@ -9,6 +9,7 @@ use super::{
 use agent_social_local_ipc as ipc;
 use agent_social_runtime::{EnrollmentRejection as Rejection, check_enrollment_support};
 use chrono::{DateTime, Utc};
+use ipc::RegistrationCause;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -82,10 +83,18 @@ fn private_credential(path: &Path, repo: &Path, directory: &Path) -> Result<Stri
 
 fn remote_error(error: RemoteError) -> SetError {
     match error {
+        RemoteError::Registration(diagnostic, rejection) => {
+            SetError::Registration(diagnostic, rejection)
+        }
+        RemoteError::RegistrationTimeout => SetError::Unconfirmed(RegistrationCause::Timeout),
         RemoteError::Unauthorized => Enrollment(Rejection::AuthorizationDenied),
         RemoteError::RouteUnavailable => Enrollment(Rejection::TopicNotOpen),
         RemoteError::InboxMismatch => Enrollment(Rejection::SubscriptionConflict),
-        _ => SetError::State,
+        RemoteError::Transport => SetError::Unconfirmed(RegistrationCause::Transport),
+        RemoteError::Rejected(status) => SetError::Unconfirmed(RegistrationCause::ApiResponse {
+            upstream_status: status.as_u16(),
+        }),
+        _ => SetError::Unconfirmed(RegistrationCause::InvalidReceipt),
     }
 }
 
@@ -110,11 +119,7 @@ pub(crate) fn manage(
         return Err(SetError::Invalid);
     }
     if request.action == "access" {
-        if request.reuse
-            || request.initialize_repo
-            || !request.initial_files.is_empty()
-            || (cfg!(windows) && request.mode != "read-only")
-        {
+        if request.reuse || request.initialize_repo || !request.initial_files.is_empty() {
             return Err(SetError::Invalid);
         }
         return management::access(
@@ -221,7 +226,7 @@ pub(crate) fn manage(
                     }
                     #[cfg(not(target_os = "macos"))]
                     codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
-                    codex::TurnError::TimedOut => SetError::State,
+                    codex::TurnError::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
                     _ => Enrollment(Rejection::InvalidHarness),
                 })?;
             (
@@ -238,7 +243,7 @@ pub(crate) fn manage(
                     codex::TurnError::InvalidProvider => Enrollment(Rejection::InvalidCodexEnvFile),
                     #[cfg(not(target_os = "macos"))]
                     codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
-                    codex::TurnError::TimedOut => SetError::State,
+                    codex::TurnError::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
                     _ => Enrollment(Rejection::InvalidHarness),
                 })?;
             (
@@ -263,7 +268,7 @@ pub(crate) fn manage(
             .build()
             .map_err(|_| SetError::State)?
             .block_on(async {
-                let client = RemoteClient::new(
+                let client = RemoteClient::for_enrollment(
                     base,
                     token.as_deref().ok_or(SetError::Invalid)?,
                     owner,
@@ -287,7 +292,7 @@ pub(crate) fn manage(
     }
     let _guard = state
         .lock(c"status.lock", Duration::from_secs(2))
-        .map_err(|_| SetError::State)?;
+        .map_err(|_| SetError::Unconfirmed(RegistrationCause::RegistryBusy))?;
     let configs = registry::configs(&directory).map_err(|_| SetError::State)?;
     let registered = configs.iter().find(|record| record["id"] == alias.as_str());
     let marker =
@@ -519,9 +524,10 @@ fn complete_enrollment(
             branch,
             EnrollmentState::Pending,
         )
-        .map_err(|_| SetError::State)?;
+        .map_err(|_| SetError::Unconfirmed(RegistrationCause::GitWorktreeVerify))?;
     } else {
-        worker_worktree::prepare(repo, baseline, checkout, branch).map_err(|_| SetError::State)?;
+        worker_worktree::prepare(repo, baseline, checkout, branch)
+            .map_err(|_| SetError::Unconfirmed(RegistrationCause::GitWorktreeCreate))?;
     }
     if !state
         .write_before(c"managed-agents.json", &configs, Some(deadline))
@@ -554,7 +560,10 @@ fn configured(
 
 fn baseline_error(error: std::io::Error) -> SetError {
     match error.kind() {
-        ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::InvalidData => SetError::State,
+        ErrorKind::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
+        ErrorKind::Interrupted | ErrorKind::InvalidData => {
+            SetError::Unconfirmed(RegistrationCause::GitWorktree)
+        }
         _ => worker_worktree::baseline_rejection(&error).map_or(SetError::Invalid, Enrollment),
     }
 }
@@ -773,13 +782,19 @@ pub(super) mod tests {
         ] {
             assert_eq!(remote_error(error), Enrollment(expected));
         }
+        assert_eq!(
+            remote_error(RemoteError::Transport),
+            SetError::Unconfirmed(RegistrationCause::Transport)
+        );
         for error in [
-            RemoteError::Transport,
             RemoteError::InvalidResponse,
             RemoteError::UnconfirmedWrite,
             RemoteError::IdentityMismatch,
         ] {
-            assert_eq!(remote_error(error), SetError::State);
+            assert_eq!(
+                remote_error(error),
+                SetError::Unconfirmed(RegistrationCause::InvalidReceipt)
+            );
         }
     }
 
@@ -1086,7 +1101,7 @@ pub(super) mod tests {
         fs::write(&unknown, "unknown workspace").unwrap();
         assert_eq!(
             complete_enrollment(&state, &checkout, marker, &[], &record, true, authorized),
-            Err(SetError::State)
+            Err(SetError::Unconfirmed(RegistrationCause::GitWorktreeVerify))
         );
         assert_eq!(fs::read_to_string(&unknown).unwrap(), "unknown workspace");
         assert!(registry::configs(&directory).unwrap().is_empty());
@@ -1138,7 +1153,7 @@ pub(super) mod tests {
         fs::write(&dirty, "uncommitted work").unwrap();
         assert_eq!(
             complete_enrollment(&state, &checkout, marker, &[], &record, true, authorized),
-            Err(SetError::State)
+            Err(SetError::Unconfirmed(RegistrationCause::GitWorktreeVerify))
         );
         assert_eq!(fs::read_to_string(&dirty).unwrap(), "uncommitted work");
         assert!(registry::configs(&directory).unwrap().is_empty());
@@ -1198,7 +1213,10 @@ pub(super) mod tests {
             ErrorKind::Interrupted,
             ErrorKind::InvalidData,
         ] {
-            assert!(matches!(baseline_error(kind.into()), SetError::State));
+            assert!(matches!(
+                baseline_error(kind.into()),
+                SetError::Unconfirmed(_)
+            ));
         }
         assert!(matches!(
             baseline_error(std::io::Error::other("not a direct local ref")),

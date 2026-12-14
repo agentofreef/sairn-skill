@@ -53,7 +53,7 @@ impl fmt::Display for TurnError {
             Self::Busy => "a Codex turn is already running in this state",
             Self::Isolation => "could not launch Codex with the required isolation",
             Self::WorkspaceRequired => {
-                "workspace-read requires a locally authorized committed worktree"
+                "workspace tools require a locally authorized committed worktree"
             }
             Self::ToolUnavailable => "the isolated Codex workspace-read tool is unavailable",
             Self::JcodeStockRequired => {

@@ -39,7 +39,7 @@ fn drive(path: &Path) -> Option<(u8, bool, usize)> {
     Some((letter, verbatim, prefix.as_os_str().len()))
 }
 
-fn valid_segment(part: &str) -> bool {
+pub(crate) fn valid_segment(part: &str) -> bool {
     if part.is_empty()
         || part.ends_with(['.', ' '])
         || part.chars().any(|character| {

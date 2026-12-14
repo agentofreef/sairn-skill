@@ -166,7 +166,12 @@ test('only the local inspector supplies workspace data, independent of legacy se
   assert.deepEqual(decoded.workspaces, { [agentId]: windows });
   assert.deepEqual(decoded.items, inspector().settings);
   assert.deepEqual(workspaceModes(windows), []);
-  assert.deepEqual(workspaceModes({ ...windows, capability: 'full' }), []);
+  const upgraded = { ...windows, capability: 'full', access: 'read-only' } as const;
+  assert.deepEqual(workspaceModes(upgraded), ['workspace-read', 'workspace-full']);
+  assert.deepEqual(workspaceModes({ ...upgraded, path: `\\\\?\\${windows.path}` }), ['workspace-read', 'workspace-full']);
+  assert.deepEqual(workspaceModes({ ...upgraded, path: '\\\\server\\share' }), []);
+  assert.deepEqual(workspaceModes({ ...upgraded, harness: 'codex' }), []);
+  assert.deepEqual(workspaceModes({ ...upgraded, available: false }), []);
   assert.deepEqual(workspaceModes(workspace), ['workspace-read', 'workspace-full']);
   assert.deepEqual(workspaceModes({ ...workspace, harness: 'codex' }), ['workspace-read']);
   assert.deepEqual(workspaceModes({ ...workspace, capability: 'read' }), ['workspace-read']);

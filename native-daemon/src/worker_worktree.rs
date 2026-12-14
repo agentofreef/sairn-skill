@@ -32,6 +32,8 @@ use std::{
 #[path = "worker_worktree/windows.rs"]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::valid_segment as valid_workspace_segment;
+#[cfg(windows)]
 use windows::{
     Directory, GitCommand, SnapshotStore, canonical_directory, directory, directory_identity,
     git_absolute_path, git_path_arg, open_snapshot_store, regular_file, snapshot_command,

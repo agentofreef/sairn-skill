@@ -50,7 +50,7 @@ use windows_sys::{
 
 static PROCESS_JOB: Mutex<Option<OwnedHandle>> = Mutex::new(None);
 
-fn new_job() -> io::Result<OwnedHandle> {
+pub(super) fn new_job() -> io::Result<OwnedHandle> {
     let raw = unsafe { CreateJobObjectW(null(), null()) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());

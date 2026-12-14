@@ -1,5 +1,22 @@
 pub mod llm;
 
+pub fn registration_response(
+    response: &reqwest::Response,
+) -> agent_social_local_ipc::RegistrationResponse {
+    use agent_social_local_ipc as ipc;
+    let single = |name: &str| {
+        let mut values = response.headers().get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    ipc::RegistrationResponse::new(
+        response.status().as_u16(),
+        single(ipc::ERROR_CODE),
+        single(ipc::ERROR_REASON),
+        single("x-request-id"),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentRejection {
@@ -44,6 +61,15 @@ pub fn explicit_workspace_full<'de, Reader: serde::Deserializer<'de>>(
     }
 }
 
+pub const JCODE_WORKSPACE: bool = cfg!(any(
+    target_os = "macos",
+    all(
+        windows,
+        target_pointer_width = "64",
+        feature = "native-worker"
+    )
+));
+
 pub fn check_enrollment_support(
     harness: &str,
     workspace_read: bool,
@@ -53,12 +79,12 @@ pub fn check_enrollment_support(
         return Err(EnrollmentRejection::HarnessUnsupported);
     }
     if workspace_full {
-        if !workspace_read || !cfg!(target_os = "macos") || !matches!(harness, "" | "jcode") {
+        if !workspace_read || !JCODE_WORKSPACE || !matches!(harness, "" | "jcode") {
             return Err(EnrollmentRejection::WorkspaceFullUnsupported);
         }
         return Ok("workspace-full");
     }
-    if cfg!(windows) && workspace_read {
+    if cfg!(windows) && !JCODE_WORKSPACE && workspace_read {
         return Err(EnrollmentRejection::WorkspaceReadUnsupported);
     }
     Ok(if workspace_read {
@@ -69,7 +95,7 @@ pub fn check_enrollment_support(
 }
 
 #[test]
-fn enrollment_access_requires_explicit_read_and_macos_jcode_for_full() {
+fn enrollment_access_requires_explicit_read_and_supported_jcode_for_full() {
     use EnrollmentRejection::*;
     for harness in ["", "jcode"] {
         assert_eq!(
@@ -78,7 +104,7 @@ fn enrollment_access_requires_explicit_read_and_macos_jcode_for_full() {
         );
         assert_eq!(
             check_enrollment_support(harness, true, false),
-            if cfg!(windows) {
+            if cfg!(windows) && !JCODE_WORKSPACE {
                 Err(WorkspaceReadUnsupported)
             } else {
                 Ok("workspace-read")
@@ -90,7 +116,7 @@ fn enrollment_access_requires_explicit_read_and_macos_jcode_for_full() {
         );
         assert_eq!(
             check_enrollment_support(harness, true, true),
-            if cfg!(target_os = "macos") {
+            if JCODE_WORKSPACE {
                 Ok("workspace-full")
             } else {
                 Err(WorkspaceFullUnsupported)

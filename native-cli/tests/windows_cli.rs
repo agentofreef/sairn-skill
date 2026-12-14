@@ -45,7 +45,7 @@ fn update_rejects_delegated_access_before_starting_node() {
 }
 
 #[test]
-fn windows_workspace_has_no_file_access() {
+fn windows_workspace_requires_a_choice_and_supports_both_modes() {
     let preview = Command::new(env!("CARGO_BIN_EXE_sairn"))
         .env_remove("AGENT_SOCIAL_AGENT_ONLY")
         .env_remove("AGENT_SOCIAL_TOKEN")
@@ -55,33 +55,24 @@ fn windows_workspace_has_no_file_access() {
     assert!(preview.status.success());
     let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(plan.get("workspace_access"), Some(&Value::Null));
-    assert!(plan.get("workspace_access_required").is_none());
+    assert_eq!(plan["workspace_access_required"], true);
     assert!(
         plan["workspace_summary"]
             .as_str()
             .unwrap()
-            .contains("does not support file access")
+            .contains("File permission pending")
     );
-    for action in ["workspace", "create", "access"] {
-        for (flag, code) in [
-            ("--workspace-read", "workspace_read_unsupported"),
-            ("--workspace-full", "workspace_full_unsupported"),
-        ] {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_sairn"));
-            command
-                .env_remove("AGENT_SOCIAL_AGENT_ONLY")
-                .env_remove("AGENT_SOCIAL_TOKEN")
-                .args(["agent", action, "--json"]);
-            if action == "access" {
-                command.args(["--id=calendar", "--mode", flag.trim_start_matches("--")]);
-            } else {
-                command.arg(flag);
-            }
-            let output = command.output().unwrap();
-            assert_eq!(output.status.code(), Some(2));
-            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-            assert_eq!(error["error"]["code"], code);
-        }
+    for mode in ["workspace-read", "workspace-full"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+            .env_remove("AGENT_SOCIAL_AGENT_ONLY")
+            .env_remove("AGENT_SOCIAL_TOKEN")
+            .args(["agent", "workspace", "--json", &format!("--{mode}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preview["workspace_access"], mode);
+        assert!(preview.get("workspace_access_required").is_none());
     }
 }
 

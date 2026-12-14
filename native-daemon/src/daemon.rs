@@ -68,6 +68,9 @@ pub(crate) struct Failure {
     pub(crate) status: StatusCode,
     pub(crate) code: &'static str,
     pub(crate) connection_id: Option<String>,
+    pub(crate) registration: Option<ipc::RegistrationStage>,
+    pub(crate) cause: ipc::RegistrationCause,
+    pub(crate) upstream: Option<Box<ipc::RegistrationResponse>>,
 }
 
 impl Failure {
@@ -76,7 +79,25 @@ impl Failure {
             status,
             code,
             connection_id: None,
+            registration: None,
+            cause: ipc::RegistrationCause::default(),
+            upstream: None,
         }
+    }
+
+    pub(crate) fn because(mut self, cause: ipc::RegistrationCause) -> Self {
+        self.cause = cause;
+        self
+    }
+
+    pub(crate) fn with_response(mut self, response: ipc::RegistrationResponse) -> Self {
+        if self.code != "agent_management_unconfirmed" {
+            self.cause = ipc::RegistrationCause::ApiResponse {
+                upstream_status: response.status,
+            };
+        }
+        self.upstream = Some(Box::new(response));
+        self
     }
 }
 
@@ -113,10 +134,10 @@ impl IntoResponse for Failure {
                 "This Runtime does not support the selected harness. Use --harness jcode on Windows or choose jcode or codex on macOS."
             }
             "workspace_read_unsupported" => {
-                "Windows Agents do not support workspace file access. Omit --workspace-read to continue without file access."
+                "This Runtime cannot grant --workspace-read. On Windows update the SAIRN Agent Kit to 0.3.5 or later and use Jcode."
             }
             "workspace_full_unsupported" => {
-                "Read and write access requires Jcode on macOS. Only request --workspace-full on a supported device with the owner's permission."
+                "Read and write access requires Jcode (Windows Kit 0.3.5+ or macOS). Only request --workspace-full with the owner's permission."
             }
             "invalid_agent_harness" => {
                 "The Agent harness is unavailable or misconfigured. Check the executable and use only flags for the selected --harness."
@@ -266,6 +287,23 @@ impl IntoResponse for Failure {
             _ => "The local Daemon could not complete this request.",
         };
         let mut error = json!({"code":self.code,"message":message});
+        if let Some(stage) = self.registration {
+            if self.code == "agent_management_unconfirmed" {
+                error["message"] = json!(ipc::registration_message(
+                    stage,
+                    self.cause,
+                    self.upstream.as_deref()
+                ));
+            }
+            error["registration"] = json!(self.cause);
+            error["registration"]["stage"] = json!(stage);
+            if let Some(upstream) = self.upstream {
+                upstream.describe(&mut error["registration"]);
+                if let Some(id) = upstream.request_id() {
+                    error["request_id"] = json!(id);
+                }
+            }
+        }
         if let Some(id) = self.connection_id {
             error["connection_id"] = json!(id);
         }
@@ -729,7 +767,8 @@ async fn serve_locked(directory: PathBuf) -> Result<(), Box<dyn std::error::Erro
         projection,
         remote,
         agents: Agents::new(directory),
-        info: json!({"version": VERSION, "protocol":1, "instance":uuid::Uuid::new_v4().to_string(), "pid":std::process::id(), "managed_enrollment":MANAGED_ENROLLMENT, "grant_start_guard":true}),
+        info: json!({"version": VERSION, "protocol":1, "instance":uuid::Uuid::new_v4().to_string(), "pid":std::process::id(), "managed_enrollment":MANAGED_ENROLLMENT, "grant_start_guard":true,
+            "jcode_workspace": MANAGED_ENROLLMENT && agent_social_runtime::JCODE_WORKSPACE}),
         wake: Notify::new(),
         scheduled: Mutex::new(HashMap::new()),
     });
