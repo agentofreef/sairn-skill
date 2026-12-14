@@ -306,7 +306,7 @@ async fn saas(State(state): State<Arc<Mutex<Fixture>>>, request: Request<Body>) 
         ("agent", &Method::GET, path)
             if path == format!("{topic_detail}/agents/{AGENT}/reply-policy") =>
         {
-            json!({"configured":true,"revision":POLICY})
+            json!({"configured":true,"defaulted":true,"mode":"passive","revision":POLICY})
         }
         ("agent", _, path) if state.processed < state.offered => {
             return delivery(&mut state, path, &parts, &body);

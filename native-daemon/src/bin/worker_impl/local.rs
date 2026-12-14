@@ -162,7 +162,9 @@ impl Local {
             json!(self.config["senderId"].as_str() == Some(sender)),
             json!(self.may_read_worktree(lane, sender)),
         ];
-        if self.config["harness"] == "jcode" && !self.may_read_worktree(lane, sender) {
+        if !self.owner_request(lane, sender)
+            || (self.config["harness"] == "jcode" && !self.may_read_worktree(lane, sender))
+        {
             scope.extend([json!("private-cwd"), json!(sender)]);
         }
         fingerprint(&json!(scope))
@@ -332,6 +334,10 @@ mod tests {
         assert_ne!(
             scope,
             local.scope(primary, generation(10), &Value::Null, "other")
+        );
+        assert_ne!(
+            local.scope(primary, generation(10), &Value::Null, "guest-one"),
+            local.scope(primary, generation(10), &Value::Null, "guest-two")
         );
         local.config["harness"] = json!("jcode");
         assert_ne!(

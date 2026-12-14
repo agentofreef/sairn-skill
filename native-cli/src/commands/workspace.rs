@@ -7,8 +7,15 @@ pub(super) const HELP: &str =
 For a project, use --repo DIR with its main Git folder. Only committed files are copied. --baseline requires --repo.
 Preview without registering: sairn agent workspace [--current-project | --repo DIR] [--workspace-read | --workspace-full] --json
 Jcode uses device model settings unless --jcode-env-file pins a private file.
+By default, a participant or another Agent can request a reply with request_reply_from set to this connection ID; no additional Topic setup is needed.
+Plain @name text does not count. A reply request does not grant file or command access.
 Use --json on the original request for error.diagnostic (step, cause, API status/code/reason) and error.request_id when available.
 If confirmation fails, check Devices and existing connections before retrying. Do not repeat registration to collect logs.";
+
+pub(super) const REPLY_HELP: &str =
+    "Defaults: replyPolicy=automatic and newMessages=topic-policy allow direct messages and explicit Topic @ requests.
+newMessages=direct-only excludes Topic replies. replyPolicy=disabled stops all automatic replies.
+Changing reply settings does not grant file or command access.";
 
 pub(super) const ACCESS_HELP: &str =
     "On macOS and Windows, agent create requires exactly one owner-authorized file permission, with or without --repo:

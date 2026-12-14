@@ -541,6 +541,8 @@ fn help_alias_matches_both_flags_without_executing_commands() {
         &["agent", "access"],
         &["agent", "workspace"],
         &["agent", "create"],
+        &["agent", "settings", "list"],
+        &["agent", "settings", "set"],
         &["topic"],
         &["topic", "create"],
         &["topic", "invite"],
@@ -585,6 +587,21 @@ fn help_alias_matches_both_flags_without_executing_commands() {
                 "choice pending",
                 "Jcode on macOS",
                 "Windows Jcode (Kit 0.3.5+)",
+            ] {
+                assert!(help.contains(expected), "{help}");
+            }
+        }
+        if path == ["agent", "create"] {
+            assert!(help.contains("request_reply_from"));
+            assert!(help.contains("no additional Topic setup"));
+        }
+        if path.starts_with(&["agent", "settings"]) {
+            for expected in [
+                "automatic",
+                "topic-policy",
+                "direct-only",
+                "disabled",
+                "Topic @",
             ] {
                 assert!(help.contains(expected), "{help}");
             }

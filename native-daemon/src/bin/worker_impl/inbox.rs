@@ -377,7 +377,7 @@ pub(crate) fn admit(
 pub(crate) enum ReplyPolicy {
     Disabled,
     OwnerOnly,
-    ConfiguredTopic,
+    DirectedTopic,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +407,7 @@ enum ActorType {
 #[serde(rename_all = "snake_case")]
 enum Authorship {
     HumanAuthored,
+    AgentSent,
     #[serde(other)]
     Other,
 }
@@ -458,18 +459,28 @@ impl Admission {
         {
             return Decision::Reject(Rejection::RouteMismatch);
         }
-        if policy == ReplyPolicy::Disabled
-            || source.actor_type != ActorType::Human
-            || source.actor_id == self.enrollment.connection_id
-            || source
-                .authorship
-                .as_ref()
-                .is_some_and(|kind| *kind != Authorship::HumanAuthored)
-        {
+        if policy == ReplyPolicy::Disabled || source.actor_id == self.enrollment.connection_id {
             return Decision::Ignore;
         }
-        if !valid_id(&source.actor_id, "usr_") || source.actor_id != source.principal_user_id {
-            return Decision::Reject(Rejection::InvalidActor);
+        match (&source.actor_type, &source.authorship) {
+            (ActorType::Human, None | Some(Authorship::HumanAuthored)) => {
+                if !valid_id(&source.actor_id, "usr_")
+                    || source.actor_id != source.principal_user_id
+                {
+                    return Decision::Reject(Rejection::InvalidActor);
+                }
+            }
+            (ActorType::Agent, Some(Authorship::AgentSent))
+                if policy == ReplyPolicy::DirectedTopic
+                    && matches!(&self.event.data, EventData::Topic(topic) if topic.reply_requested_from.is_some()) =>
+            {
+                if !valid_id(&source.actor_id, "agtc_")
+                    || !valid_id(&source.principal_user_id, "usr_")
+                {
+                    return Decision::Reject(Rejection::InvalidActor);
+                }
+            }
+            _ => return Decision::Ignore,
         }
         let text = source.payload.text.trim();
         let text = match (&self.event.data, self.generation) {
@@ -494,8 +505,8 @@ impl Admission {
                 text
             }
             (EventData::Topic(topic), Generation::Topic { .. }) => {
-                let configured = policy == ReplyPolicy::ConfiguredTopic;
-                if !configured && source.actor_id != self.enrollment.owner_id {
+                let directed = policy == ReplyPolicy::DirectedTopic;
+                if !directed && source.actor_id != self.enrollment.owner_id {
                     return Decision::Ignore;
                 }
                 match (&topic.reply_requested_from, &source.reply_request) {
@@ -505,7 +516,7 @@ impl Admission {
                         if request.answered_by.is_some() {
                             return Decision::DiscardStale;
                         }
-                        if configured {
+                        if directed {
                             let title = source.payload.title.as_deref().unwrap_or("").trim();
                             let combined = format!("{title}\n{text}");
                             let text = combined.trim();
@@ -521,7 +532,7 @@ impl Admission {
                         }
                         text
                     }
-                    (None, None) if !configured => {
+                    (None, None) if !directed => {
                         let command = ["/agent ", "/claude "].into_iter().find_map(|prefix| {
                             text.strip_prefix(prefix)?
                                 .strip_prefix(self.enrollment.slug.as_str())?

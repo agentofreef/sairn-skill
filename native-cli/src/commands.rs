@@ -489,6 +489,7 @@ fn help(group: &str) -> Reply {
             Action::CreateAgent => workspace::HELP,
             Action::ManagedAgent(ACCESS_AGENT) => workspace::CHANGE_HELP,
             Action::RemoveAgent => "Detaches the local Worker and removes the roster entry.",
+            Action::Get(LOCAL_AGENTS) => workspace::REPLY_HELP,
             Action::SetAgentSettings => {
                 "Replace local settings with a JSON object that includes the previous settings in expected."
             }
@@ -509,6 +510,9 @@ fn help(group: &str) -> Reply {
         };
         if !description.is_empty() {
             let _ = writeln!(text, "\n{description}");
+        }
+        if matches!(spec.action, Action::SetAgentSettings) {
+            let _ = writeln!(text, "\n{}", workspace::REPLY_HELP);
         }
         if matches!(spec.action, Action::Workspace | Action::CreateAgent) {
             let _ = writeln!(text, "\n{}", workspace::ACCESS_HELP);

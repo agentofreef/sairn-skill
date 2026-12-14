@@ -641,6 +641,17 @@ test('Devices inspector flags line breaks and offers to join the introduction in
   }
 });
 
+test('Devices inspector explains when a Topic mention gets a reply', () => {
+  const enabled = renderDeviceInspector();
+  assert.match(enabled, /Direct messages and Topic @ requests/);
+  assert.match(enabled, /No separate Topic setup/);
+  const localized = renderDeviceInspector({}, { locale: 'zh-CN' });
+  assert.match(localized, /在 @ 列表中选中/);
+  assert.match(localized, /无需在话题中另行开启/);
+  assert.match(renderDeviceInspector({ newMessages: 'direct-only' }), /Topic @ requests will not get a reply/);
+  assert.match(renderDeviceInspector({ replyPolicy: 'disabled' }), /Automatic replies are off/);
+});
+
 test('Devices inspector turns off automatic replies without resetting scope or disabling lazy loading', () => {
   for (const replyPolicy of ['automatic', 'disabled'] as const) {
     const rendered = renderDeviceInspector({ replyPolicy, newMessages: 'direct-only' });

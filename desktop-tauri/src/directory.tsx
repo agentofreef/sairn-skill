@@ -706,7 +706,9 @@ function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout,
           <input id={reply} type="checkbox" role="switch" className="inspector-switch" aria-describedby={`${reply}-hint`}
             checked={automatic} disabled={busy} onChange={event => update({ replyPolicy: event.target.checked ? 'automatic' : 'disabled' })} />
         </HStack>
-        <p id={`${reply}-hint`} className="inspector-field-hint">{t('settingsReplyHint')}</p>
+        <p id={`${reply}-hint`} className="inspector-field-hint" aria-live="polite">
+          {t(!automatic ? 'settingsReplyDisabled' : values.newMessages === 'direct-only' ? 'settingsReplyDirectOnly' : 'settingsReplyHint')}
+        </p>
       </VStack>
       <VStack gap={1.5}>
         <label className="inspector-label" htmlFor={scope}>{t('newMessages')}</label>
@@ -714,6 +716,7 @@ function SettingsForm({ current, id, t, desktop, locked, reportActivity, layout,
           <select
             id={scope}
             className="inspector-control inspector-select"
+            aria-describedby={`${reply}-hint`}
             value={values.newMessages}
             disabled={busy || !automatic}
             onChange={event => update({ newMessages: event.target.value === 'direct-only' ? 'direct-only' : 'topic-policy' })}

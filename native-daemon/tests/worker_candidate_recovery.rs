@@ -42,6 +42,8 @@ enum Recovery {
     Direct,
     Started,
     DirectedTopic,
+    LegacyPolicy,
+    DirectedWorkspaceFailure,
     Supervised,
 }
 
@@ -117,6 +119,16 @@ async fn previously_started_turn_reports_unconfirmed_without_running_a_harness()
 #[tokio::test]
 async fn directed_topic_recovers_a_lost_receipt_after_the_source_shows_answered() {
     recover_turn(Recovery::DirectedTopic).await;
+}
+
+#[tokio::test]
+async fn directed_request_without_a_server_revision_is_not_acknowledged() {
+    recover_turn(Recovery::LegacyPolicy).await;
+}
+
+#[tokio::test]
+async fn new_directed_agent_request_reports_workspace_failure_and_recovers_lost_receipts() {
+    recover_turn(Recovery::DirectedWorkspaceFailure).await;
 }
 
 #[tokio::test]
@@ -261,9 +273,14 @@ async fn closing_control_pipe_clears_an_active_preparation_with_an_unconfirmed_r
 
 async fn recover_turn(recovery: Recovery) {
     let interrupted = recovery == Recovery::Started;
-    let topic = recovery == Recovery::DirectedTopic;
+    let failed_workspace = recovery == Recovery::DirectedWorkspaceFailure;
+    let legacy_policy = recovery == Recovery::LegacyPolicy;
+    let fresh_request = failed_workspace || legacy_policy;
+    let topic = recovery == Recovery::DirectedTopic || fresh_request;
     let supervised = recovery == Recovery::Supervised;
-    let expected = if interrupted {
+    let expected = if failed_workspace {
+        "我收到了请求，但无法安全访问所需的工作区或工具。请 Agent 所有者检查本机环境和授权。"
+    } else if interrupted {
         "本机授权任务未能确认完成，可能已经产生部分改动。请在工作区检查；这条请求不会自动重跑。"
     } else {
         RESPONDED
@@ -330,7 +347,9 @@ async fn recover_turn(recovery: Recovery) {
     };
     let saved = json!({"binding":binding, "base":"", "completed":0, "sessions":{},
         "pending":{"event":event, "sequence":1, "scope":scope, "stage":stage}});
-    private_write(&state.join(JOURNAL), saved.to_string());
+    if !fresh_request {
+        private_write(&state.join(JOURNAL), saved.to_string());
+    }
 
     let observed = Arc::new(Mutex::new(Observation::default()));
     let server = Router::new().fallback({
@@ -338,6 +357,7 @@ async fn recover_turn(recovery: Recovery) {
         move |request: Request<Body>| {
             let observed = observed.clone();
             let token = token.clone();
+            let event = event.clone();
             async move {
                 assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {token}"));
                 assert_eq!(request.headers()["x-agent-social-expect-actor"], "agent");
@@ -351,6 +371,13 @@ async fn recover_turn(recovery: Recovery) {
                     let sequence = observed.lock().unwrap().checkpoint();
                     return payload(StatusCode::OK, json!({"subscribed":true,"types":["topic.message.created","dm.agent.message.created"],
                         "checkpoint":URL_SAFE_NO_PAD.encode(format!("{AGENT}:{sequence}")), "checkpoint_sequence":sequence,"expired_through":0,"webhook_configured":false}));
+                }
+                if fresh_request && method == Method::GET && path == "/v1/agent/events" {
+                    let mut observed = observed.lock().unwrap();
+                    observed.pulls += 1;
+                    assert_eq!(observed.pulls, 1);
+                    return payload(StatusCode::OK, json!({"items":[event],"has_more":false,"retry_pending":false,
+                        "next_cursor":URL_SAFE_NO_PAD.encode(format!("{AGENT}:1"))}));
                 }
                 if supervised && method == Method::GET && path == "/v1/agent/events" {
                     assert!(request.uri().query().unwrap().contains("pull_only=true"));
@@ -401,7 +428,10 @@ async fn recover_turn(recovery: Recovery) {
                         "state":"open","participation_updated_at":PARTICIPATION,"message_deletion_revision":3}));
                 }
                 if topic && method == Method::GET && path == format!("/v1/topics/{TOPIC}/agents/{AGENT}/reply-policy") {
-                    return payload(StatusCode::OK, json!({"configured":true,"revision":POLICY}));
+                    if legacy_policy {
+                        return payload(StatusCode::OK, json!({"configured":false,"mode":"passive"}));
+                    }
+                    return payload(StatusCode::OK, json!({"configured":true,"defaulted":true,"mode":"passive","revision":POLICY}));
                 }
                 let messages = if topic { format!("/v1/topics/{TOPIC}/messages") } else { format!("/v1/dm/{CONVERSATION}/messages") };
                 if method == Method::GET && path == format!("{messages}/{SOURCE}") {
@@ -409,6 +439,11 @@ async fn recover_turn(recovery: Recovery) {
                         "actor_type":"human","actor_id":OWNER,"principal_user_id":OWNER,"authorship":"human_authored","payload":{"text":"Fixture request"}});
                     if topic {
                         source["reply_request"] = json!({"id":AGENT,"type":"agent"});
+                        if failed_workspace {
+                            source["actor_type"] = json!("agent");
+                            source["actor_id"] = json!("agtc_12121212121212121212121212121212");
+                            source["authorship"] = json!("agent_sent");
+                        }
                         if observed.lock().unwrap().stored.is_some() {
                             source["reply_request"]["answered_by"] = json!(REPLY);
                         }
@@ -440,6 +475,10 @@ async fn recover_turn(recovery: Recovery) {
                 if method == Method::POST && path == format!("/v1/agent/events/{EVENT}/ack") {
                     let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
                     let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    if failed_workspace && body == json!({"stage":"accepted"}) {
+                        assert_eq!(observed.lock().unwrap().sends, 0);
+                        return empty(StatusCode::NO_CONTENT);
+                    }
                     assert_eq!(body, json!({"stage":"processed"}));
                     let mut observed = observed.lock().unwrap();
                     observed.processed += 1;
@@ -453,6 +492,19 @@ async fn recover_turn(recovery: Recovery) {
     let task = tokio::spawn(async { axum::serve(listener, server).await.unwrap() });
     let read = || serde_json::from_slice::<Value>(&fs::read(state.join(JOURNAL)).unwrap()).unwrap();
 
+    if legacy_policy {
+        let stopped = run_worker(&state, &base).await;
+        assert!(!stopped.status.success());
+        assert!(String::from_utf8_lossy(&stopped.stderr).contains("request remains pending"));
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.pulls, 1);
+        assert_eq!(
+            (observed.sends, observed.processed, observed.launches),
+            (0, 0, 0)
+        );
+        task.abort();
+        return;
+    }
     let recovered = if supervised {
         let mut worker = start_worker(&state, &base, "run");
         let control = worker.stdin.take().unwrap();
@@ -495,7 +547,7 @@ async fn recover_turn(recovery: Recovery) {
         String::from_utf8_lossy(&recovered.stderr)
     );
     assert_eq!(read()["completed"], if supervised { 3 } else { 1 });
-    if interrupted {
+    if interrupted || failed_workspace {
         assert_eq!(read()["sessions"], json!({}));
     } else {
         assert_eq!(read()["sessions"][scope]["native"], SESSION);

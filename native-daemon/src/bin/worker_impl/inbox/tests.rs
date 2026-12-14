@@ -387,7 +387,7 @@ fn topic_checks_exact_topic_and_pins_both_participation_and_extra_grant() {
 }
 
 #[test]
-fn only_exact_human_source_and_authoritative_request_can_trigger() {
+fn only_exact_source_and_authoritative_request_can_trigger() {
     let enrollment = enrollment();
     let mut tagged = topic(PRIMARY);
     tagged["data"]["reply_requested_from"] = json!(AGENT);
@@ -409,7 +409,7 @@ fn only_exact_human_source_and_authoritative_request_can_trigger() {
         ready(trigger(
             &admission,
             exact.clone(),
-            ReplyPolicy::ConfiguredTopic
+            ReplyPolicy::DirectedTopic
         ))
         .text,
         "Subject\nquestion"
@@ -421,13 +421,13 @@ fn only_exact_human_source_and_authoritative_request_can_trigger() {
     let mut answered = exact.clone();
     answered["reply_request"]["answered_by"] = json!(OTHER_MESSAGE);
     assert_eq!(
-        trigger(&admission, answered, ReplyPolicy::ConfiguredTopic),
+        trigger(&admission, answered, ReplyPolicy::DirectedTopic),
         Decision::DiscardStale
     );
     let mut mismatched = exact.clone();
     mismatched["reply_request"]["id"] = json!(SIBLING);
     assert_eq!(
-        trigger(&admission, mismatched, ReplyPolicy::ConfiguredTopic),
+        trigger(&admission, mismatched, ReplyPolicy::DirectedTopic),
         Decision::Ignore
     );
     for (field, invalid) in [
@@ -438,14 +438,14 @@ fn only_exact_human_source_and_authoritative_request_can_trigger() {
         let mut forged = exact.clone();
         forged[field] = invalid;
         assert_eq!(
-            trigger(&admission, forged, ReplyPolicy::ConfiguredTopic),
+            trigger(&admission, forged, ReplyPolicy::DirectedTopic),
             Decision::Reject(Rejection::RouteMismatch)
         );
     }
     let mut invalid_principal = exact.clone();
     invalid_principal["principal_user_id"] = json!(OTHER);
     assert_eq!(
-        trigger(&admission, invalid_principal, ReplyPolicy::ConfiguredTopic),
+        trigger(&admission, invalid_principal, ReplyPolicy::DirectedTopic),
         Decision::Reject(Rejection::InvalidActor)
     );
     for actor in [AGENT, SIBLING] {
@@ -453,13 +453,34 @@ fn only_exact_human_source_and_authoritative_request_can_trigger() {
         automated["actor_id"] = json!(actor);
         automated["actor_type"] = json!("agent");
         assert_eq!(
-            trigger(&admission, automated, ReplyPolicy::ConfiguredTopic),
+            trigger(&admission, automated.clone(), ReplyPolicy::DirectedTopic),
             Decision::Ignore
         );
+        automated["authorship"] = json!("agent_sent");
+        assert_eq!(
+            trigger(&admission, automated.clone(), ReplyPolicy::OwnerOnly),
+            Decision::Ignore
+        );
+        let result = trigger(&admission, automated.clone(), ReplyPolicy::DirectedTopic);
+        if actor == AGENT {
+            assert_eq!(result, Decision::Ignore);
+        } else {
+            assert_eq!(ready(result).text, "Subject\nquestion");
+            automated["reply_request"]["answered_by"] = json!(OTHER_MESSAGE);
+            assert_eq!(
+                trigger(&admission, automated.clone(), ReplyPolicy::DirectedTopic),
+                Decision::DiscardStale
+            );
+            automated["reply_request"] = Value::Null;
+            assert_eq!(
+                trigger(&admission, automated, ReplyPolicy::DirectedTopic),
+                Decision::Ignore
+            );
+        }
     }
     exact["authorship"] = json!("system_generated");
     assert_eq!(
-        trigger(&admission, exact, ReplyPolicy::ConfiguredTopic),
+        trigger(&admission, exact, ReplyPolicy::DirectedTopic),
         Decision::Ignore
     );
 }
@@ -503,7 +524,7 @@ fn only_exact_owner_command_triggers_in_default_topic_policy() {
         trigger(
             &admission,
             source(OWNER, "/agent fixture-agent hello"),
-            ReplyPolicy::ConfiguredTopic
+            ReplyPolicy::DirectedTopic
         ),
         Decision::Ignore
     );

@@ -38,6 +38,7 @@ pub(crate) enum RemoteError {
     RouteUnavailable,
     StaleGrant,
     TopicSuperseded,
+    DirectedRepliesUnavailable,
     IdempotencyConflict,
     DeviceUnbound,
     Rejected(StatusCode),
@@ -50,6 +51,9 @@ pub(crate) enum RemoteError {
 
 impl fmt::Display for RemoteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::DirectedRepliesUnavailable {
+            return formatter.write_str("The server did not issue a directed reply revision. Update the server or save this Agent's Topic settings. The request remains pending.");
+        }
         write!(formatter, "worker remote: {self:?}")
     }
 }
@@ -237,7 +241,7 @@ pub(crate) struct TopicAccess {
     pub(crate) conversation_id: String,
     pub(crate) participation_since: DateTime<Utc>,
     pub(crate) extra_grant_started_at: Option<DateTime<Utc>>,
-    pub(crate) policy_revision: Option<String>,
+    pub(crate) policy_revision: String,
     pub(crate) message_deletion_revision: i64,
 }
 
@@ -337,9 +341,17 @@ struct Message {
     principal_user_id: String,
     authorship: String,
     reply_to: Option<String>,
+    reply_request: Option<ReplyTarget>,
     #[serde(default, deserialize_with = "present_utc_stamp")]
     membership_since: Option<DateTime<Utc>>,
     payload: MessagePayload,
+}
+
+#[derive(Deserialize)]
+struct ReplyTarget {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -886,11 +898,11 @@ impl RemoteClient {
                 MAX_JSON,
             )
             .await?;
-        match (policy.configured, policy.revision.as_deref()) {
-            (true, Some(revision)) if valid_revision(revision) => {}
-            (false, None) => {}
+        let policy_revision = match (policy.configured, policy.revision) {
+            (true, Some(revision)) if valid_revision(&revision) => revision,
+            (false, None) => return Err(RemoteError::DirectedRepliesUnavailable),
             _ => return Err(RemoteError::InvalidResponse),
-        }
+        };
         let extra_grant_started_at = if topic_id == self.identity.primary_topic {
             None
         } else {
@@ -901,7 +913,7 @@ impl RemoteClient {
             conversation_id: topic.conversation_id,
             participation_since,
             extra_grant_started_at,
-            policy_revision: policy.revision,
+            policy_revision,
             message_deletion_revision: topic.message_deletion_revision,
         })
     }
@@ -962,9 +974,24 @@ impl RemoteClient {
     ) -> RemoteResult<ReplyReceipt> {
         self.require_delivery(delivery)?;
         let text = reply.text.trim();
+        let authorized_source = match (
+            source.wire.actor_type.as_str(),
+            source.wire.authorship.as_str(),
+        ) {
+            ("human", "human_authored") => true,
+            ("agent", "agent_sent") => {
+                matches!(
+                    delivery.route(),
+                    DeliveryRoute::Topic { directed: true, .. }
+                ) && source.wire.actor_id != self.identity.connection
+                    && source.wire.reply_request.as_ref().is_some_and(|target| {
+                        target.kind == "agent" && target.id == self.identity.connection
+                    })
+            }
+            _ => false,
+        };
         if source.binding != delivery.binding
-            || source.wire.actor_type != "human"
-            || source.wire.authorship != "human_authored"
+            || !authorized_source
             || text.is_empty()
             || text.contains('\0')
             || text.chars().take(10001).count() > 10000
@@ -1837,6 +1864,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directed_agent_request_gets_a_guarded_quote_without_a_new_mention() {
+        let path = format!("/v1/topics/{TOPIC}/messages");
+        let source_path = format!("{path}/{MESSAGE}");
+        let mut question = source(PEER);
+        question["actor_id"] = json!(OTHER_CONNECTION);
+        question["actor_type"] = json!("agent");
+        question["authorship"] = json!("agent_sent");
+        question["reply_request"] = json!({"type":"agent","id":CONNECTION});
+        let mut own = question.clone();
+        own["actor_id"] = json!(CONNECTION);
+        let mut elsewhere = question.clone();
+        elsewhere["reply_request"]["id"] = json!(OTHER_CONNECTION);
+        let expected = json!({"reply_to":MESSAGE,"text":"Reply",
+            "reply_policy_guard":{"revision":REVISION,"message_deletion_revision":3}});
+        let (fixture, client) = Fixture::start(vec![
+            Exchange::get(&source_path, own),
+            Exchange::get(&source_path, elsewhere),
+            Exchange::get(&source_path, question),
+            Exchange::call(
+                Method::POST,
+                path,
+                json_response(StatusCode::CREATED, reply_receipt()),
+            )
+            .with_json(expected)
+            .reply(None),
+        ])
+        .await;
+        let delivery = restored(&client, topic(TOPIC, true));
+        for _ in 0..2 {
+            let source = client.exact_message(&delivery).await.unwrap();
+            assert_eq!(
+                client
+                    .post_reply(&delivery, &source, topic_reply(None, None, false))
+                    .await,
+                Err(RemoteError::InvalidInput)
+            );
+        }
+        let source = client.exact_message(&delivery).await.unwrap();
+        client
+            .post_reply(&delivery, &source, topic_reply(None, None, false))
+            .await
+            .unwrap();
+        fixture.finish();
+    }
+
+    #[tokio::test]
     async fn extra_topic_access_checks_canonical_grant_before_guarded_reply() {
         let path = format!("/v1/topics/{EXTRA}");
         let policy = format!("{path}/agents/{CONNECTION}/reply-policy");
@@ -1866,7 +1939,7 @@ mod tests {
             parse_stamp(MEMBER_AT, true).unwrap()
         );
         assert_eq!(access.extra_grant_started_at, parse_stamp(GRANT_AT, true));
-        assert_eq!(access.policy_revision.as_deref(), Some(REVISION));
+        assert_eq!(access.policy_revision, REVISION);
         assert_eq!(access.message_deletion_revision, 3);
         let exact = client.exact_message(&delivery).await.unwrap();
         assert_eq!(
@@ -1921,6 +1994,11 @@ mod tests {
             Exchange::get(&policy, json!({"configured":true})),
             Exchange::get(&path, topic_detail(TOPIC)),
             Exchange::get(&policy, json!({"configured":false})),
+            Exchange::get(&path, topic_detail(TOPIC)),
+            Exchange::get(
+                &policy,
+                json!({"configured":true,"defaulted":true,"mode":"passive","revision":REVISION}),
+            ),
         ])
         .await;
         let delivery = restored(&client, topic(TOPIC, true));
@@ -1934,8 +2012,12 @@ mod tests {
         ] {
             assert_eq!(client.topic_access(&delivery).await, Err(expected));
         }
+        assert_eq!(
+            client.topic_access(&delivery).await,
+            Err(RemoteError::DirectedRepliesUnavailable)
+        );
         let access = client.topic_access(&delivery).await.unwrap();
-        assert_eq!(access.policy_revision, None);
+        assert_eq!(access.policy_revision, REVISION);
         assert_eq!(access.extra_grant_started_at, None);
         fixture.finish();
     }

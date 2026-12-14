@@ -294,14 +294,13 @@ async fn process(
             membership_since, ..
         } if checkpoint.agent_dm => (Generation::Direct { membership_since }, None),
         DeliveryRoute::Topic { directed: true, .. } => match remote.topic_access(&delivery).await {
-            Ok(access) if access.policy_revision.is_some() => (
+            Ok(access) => (
                 Generation::Topic {
                     participation_since: access.participation_since,
                     grant_started_at: access.extra_grant_started_at,
                 },
                 Some(access),
             ),
-            Ok(_) => return discard_delivery(local, remote, &delivery, &mut journal).await,
             Err(error) if stale(error) => {
                 return discard_delivery(local, remote, &delivery, &mut journal).await;
             }
@@ -345,7 +344,7 @@ async fn process(
     {
         ReplyPolicy::Disabled
     } else if topic_access.is_some() {
-        ReplyPolicy::ConfiguredTopic
+        ReplyPolicy::DirectedTopic
     } else {
         ReplyPolicy::OwnerOnly
     };
@@ -404,83 +403,76 @@ async fn process(
             .await?
         };
         turn_guard = guard;
-        let applied = applied?;
-        journal.data.base = applied.base;
-        local.still_current()?;
-        let fresh = recheck(remote, &delivery, topic_access.as_ref()).await?;
-        if fresh.raw() != exact.raw() {
-            return Err("request changed before model execution".into());
-        }
-        let (executable, provider_file) = match harness {
-            "codex" => (
-                Path::new(field(local, "codex")?).canonicalize()?,
-                Path::new(field(local, "codexEnvFile")?),
-            ),
-            "jcode" => (
-                Path::new(field(local, "jcode")?).to_owned(),
-                jcode_provider_file(local),
-            ),
-            _ => return Err("unsupported Worker harness".into()),
-        };
-        let snapshot = if harness == "jcode" {
-            Some(jcode::prepare_provider(
+        let result: Result<TurnResult> = async {
+            let applied = applied.map_err(|_| codex::TurnError::WorkspaceRequired)?;
+            journal.data.base = applied.base;
+            local.still_current()?;
+            let fresh = recheck(remote, &delivery, topic_access.as_ref()).await?;
+            if fresh.raw() != exact.raw() {
+                return Err("request changed before model execution".into());
+            }
+            let (executable, provider_file) = match harness {
+                "codex" => (
+                    Path::new(field(local, "codex")?)
+                        .canonicalize()
+                        .map_err(|_| codex::TurnError::ToolUnavailable)?,
+                    Path::new(field(local, "codexEnvFile")?),
+                ),
+                "jcode" => (
+                    Path::new(field(local, "jcode")?).to_owned(),
+                    jcode_provider_file(local),
+                ),
+                _ => return Err("unsupported Worker harness".into()),
+            };
+            let snapshot = if harness == "jcode" {
+                Some(jcode::prepare_provider(
+                    provider_file,
+                    &local.directory,
+                    Path::new(field(local, "repo")?),
+                    Some(admission.worktree()),
+                    loopback(field(local, "apiOrigin")?),
+                )?)
+            } else {
+                None
+            };
+            let model_session = snapshot.as_ref().map(|provider| {
+                journal.model_session(&scope, &provider.fingerprint(), delivery.sequence())
+            });
+            let previous = journal
+                .previous(&scope, model_session.as_ref())
+                .map(str::to_owned);
+            let state = local.harness_state(
+                model_session
+                    .as_ref()
+                    .map_or(&scope, |session| &session.state),
+            )?;
+            let prompt = model_prompt(
+                harness,
+                &trigger.text,
+                &local.settings,
+                &local.token,
+                access,
+                local.owner_request(event.lane(), exact.actor_id()),
+            )?;
+            let turn = Turn {
+                executable: &executable,
+                workspace: Some(admission.worktree()),
+                snapshot: applied.snapshot,
+                state: &state,
                 provider_file,
-                &local.directory,
-                Path::new(field(local, "repo")?),
-                Some(admission.worktree()),
-                loopback(field(local, "apiOrigin")?),
-            )?)
-        } else {
-            None
-        };
-        let model_session = snapshot.as_ref().map(|provider| {
-            journal.model_session(&scope, &provider.fingerprint(), delivery.sequence())
-        });
-        let previous = journal
-            .previous(&scope, model_session.as_ref())
-            .map(str::to_owned);
-        let state = local.harness_state(
-            model_session
-                .as_ref()
-                .map_or(&scope, |session| &session.state),
-        )?;
-        let prompt = model_prompt(
-            harness,
-            &trigger.text,
-            &local.settings,
-            &local.token,
-            access,
-            local.owner_request(event.lane(), exact.actor_id()),
-        )?;
-        let turn = Turn {
-            executable: &executable,
-            workspace: Some(admission.worktree()),
-            snapshot: applied.snapshot,
-            state: &state,
-            provider_file,
-            previous: previous.as_deref(),
-            prompt: &prompt,
-        };
-        let prepared = async {
+                previous: previous.as_deref(),
+                prompt: &prompt,
+            };
             remote.ack(&delivery, AckStage::Accepted).await?;
             *preparing = Some(delivery.raw().to_vec());
-            remote.preparation(&delivery, Preparation::Start).await
-        };
-        match prepared.await {
-            Ok(()) => (),
-            Err(error) if stale(error) || error == RemoteError::PreparationFinished => {
-                return discard_delivery(local, remote, &delivery, &mut journal).await;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        journal.start(
-            serde_json::from_slice(delivery.raw())?,
-            scope,
-            model_session,
-        )?;
-        journal.save(&local.state)?;
-        local.still_current()?;
-        let result = {
+            remote.preparation(&delivery, Preparation::Start).await?;
+            journal.start(
+                serde_json::from_slice(delivery.raw())?,
+                scope.clone(),
+                model_session,
+            )?;
+            journal.save(&local.state)?;
+            local.still_current()?;
             let provider = invoke(local, harness, turn, access, snapshot);
             tokio::pin!(provider);
             let mut monitor = time::interval(Duration::from_secs(1));
@@ -509,7 +501,8 @@ async fn process(
                     result = &mut provider => break result,
                 }
             }
-        };
+        }
+        .await;
         match result {
             Ok(result) => {
                 let session = if harness == "codex" {
@@ -518,12 +511,27 @@ async fn process(
                     result.session
                 };
                 journal.ready(&result.text, Some(session))?;
-                journal.save(&local.state)?;
+            }
+            Err(error)
+                if error.downcast_ref::<RemoteError>().is_some_and(|reason| {
+                    stale(*reason) || *reason == RemoteError::PreparationFinished
+                }) =>
+            {
+                return discard_delivery(local, remote, &delivery, &mut journal).await;
             }
             Err(error) => {
-                return Err(error);
+                let Some(reason) = error.downcast_ref::<codex::TurnError>() else {
+                    return Err(error);
+                };
+                local.still_current()?;
+                if journal.data.pending.is_none() {
+                    remote.ack(&delivery, AckStage::Accepted).await?;
+                    journal.start(serde_json::from_slice(delivery.raw())?, scope, None)?;
+                }
+                journal.ready(turn_failure_message(reason), None)?;
             }
         }
+        journal.save(&local.state)?;
     } else if journal
         .data
         .pending
@@ -548,10 +556,7 @@ async fn process(
             Some(access) => ReplyMode::Topic {
                 extra_grant_started_at: access.extra_grant_started_at,
                 guard: TopicGuard {
-                    revision: access
-                        .policy_revision
-                        .as_deref()
-                        .ok_or(RemoteError::InvalidInput)?,
+                    revision: &access.policy_revision,
                     message_deletion_revision: access.message_deletion_revision,
                     timeline_cursor: None,
                 },
@@ -593,6 +598,28 @@ async fn recheck(
         return Err(RemoteError::TopicSuperseded);
     }
     remote.exact_message(delivery).await
+}
+
+fn turn_failure_message(reason: &codex::TurnError) -> &'static str {
+    use codex::TurnError;
+    match reason {
+        TurnError::ModelSettings | TurnError::InvalidProvider => {
+            "我收到了请求，但目前无法连接配置的模型。请 Agent 所有者检查模型设置。"
+        }
+        TurnError::WorkspaceRequired | TurnError::ToolUnavailable | TurnError::Isolation => {
+            "我收到了请求，但无法安全访问所需的工作区或工具。请 Agent 所有者检查本机环境和授权。"
+        }
+        TurnError::JcodeStockRequired => {
+            "我收到了请求，但本机无法启动 Jcode。请 Agent 所有者检查安装。"
+        }
+        TurnError::InvalidPrompt => "我无法安全处理这条请求。请移除敏感信息或缩短内容后重新发送。",
+        TurnError::TimedOut => {
+            "模型响应超时，无法确认任务是否完成。为避免重复操作，我不会自动重试。"
+        }
+        _ => {
+            "本机模型未能完成回复，无法确认任务执行结果。请 Agent 所有者检查运行状态，避免重复操作。"
+        }
+    }
 }
 
 fn model_prompt(
@@ -664,6 +691,22 @@ async fn invoke(
         )
         .await?),
         _ => Err("unsupported Worker harness".into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_turn_explains_the_next_step_without_exposing_local_details() {
+    use codex::TurnError;
+    for (reason, explanation) in [
+        (TurnError::ModelSettings, "模型设置"),
+        (TurnError::InvalidProvider, "模型设置"),
+        (TurnError::Isolation, "授权"),
+        (TurnError::TimedOut, "不会自动重试"),
+        (TurnError::InvalidPrompt, "移除敏感信息"),
+        (TurnError::Execution, "避免重复操作"),
+    ] {
+        assert!(turn_failure_message(&reason).contains(explanation));
     }
 }
 

@@ -16,6 +16,7 @@ const owner = id('usr', 1);
 const peer = id('usr', 2);
 const agent = id('agtc', 3);
 const topic = id('topic', 4);
+const otherAgent = id('agtc', 7);
 const humanToken = `as_h_${'A'.repeat(43)}`;
 const agentToken = `as_a_${'B'.repeat(42)}A`;
 const deviceCode = `as_d_${'C'.repeat(42)}A`;
@@ -33,6 +34,8 @@ const user = { id: owner, display_name: 'Windows Smoke', email: 'smoke@example.i
 const turns = [
   { lane: 'topic', sender: owner, prompt: 'Synthetic Windows topic: 主题\nsecond line', reply: 'WINDOWS_TOPIC_OK' },
   { lane: 'dm', sender: peer, prompt: 'Synthetic Windows peer DM: 私信\nwith "quotes"', reply: 'WINDOWS_PEER_DM_OK' },
+  { lane: 'topic', sender: peer, prompt: 'Synthetic Windows peer mention: 参与者', reply: 'WINDOWS_PEER_TOPIC_OK' },
+  { lane: 'topic', sender: otherAgent, prompt: 'Synthetic Windows Agent mention: 另一个助手', reply: 'WINDOWS_AGENT_TOPIC_OK' },
   { lane: 'topic', sender: owner, prompt: 'stale-topic-must-not-reach-model', reply: null },
 ].map((turn, index) => ({ ...turn, event: id('evt', index + 1), source: id('msg', index * 2 + 1),
   conversation: id('conv', turn.lane === 'topic' ? 5 : 6), sequence: index + 1,
@@ -210,11 +213,14 @@ async function main() {
         status.online = body.active;
         return ok({ status: 'recorded' });
       }
-      if (method === 'GET' && path === `${topicRoute}/agents/${agent}/reply-policy`) return ok({ configured: true, revision: policy });
+      if (method === 'GET' && path === `${topicRoute}/agents/${agent}/reply-policy`) return ok({ configured: true, defaulted: true, mode: 'passive', revision: policy });
       if (current && status.checkpoint < status.offered) {
         const { lane, sender, conversation, source, event, sequence, reply } = current;
         const message = { message_id: source, conversation_id: conversation, sequence: sequence * 2 - 1,
-          actor_type: 'human', actor_id: sender, principal_user_id: sender, authorship: 'human_authored', payload: { text: current.prompt },
+          actor_id: sender, payload: { text: current.prompt },
+          ...(sender === otherAgent
+            ? { actor_type: 'agent', principal_user_id: owner, authorship: 'agent_sent' }
+            : { actor_type: 'human', principal_user_id: sender, authorship: 'human_authored' }),
           ...(lane === 'topic' ? { reply_request: { id: agent, type: 'agent' } } : { membership_since: generation }) };
         if (method === 'GET' && path === `${current.messages}/${source}`) { assert.ok(reply); return ok(message); }
         if (path === `/v1/agent/events/${event}/ack` && method === 'POST') {
@@ -361,10 +367,10 @@ async function main() {
     workerPid = firstWorker;
     console.log(`PASS: saved Human login, grant, device, subscription, separate Git worktree, private Daemon child, ${permission}.`);
 
-    status.offered = 2;
-    await waitFor('Topic + peer DM processed ACKs', () => status.checkpoint === 2, failures, 90000);
-    assert.deepEqual(turns.slice(0, 2).map(turn => [turn.modelCalls, turn.posts]), [[1, 1], [1, 2]]);
-    console.log('PASS: Jcode replied to UTF-8 Topic and peer DM; real text stayed in the private relay. Lost DM receipt retried with the same key and one model run.');
+    status.offered = turns.length - 1;
+    await waitFor('Topic + peer DM processed ACKs', () => status.checkpoint === status.offered, failures, 120000);
+    assert.deepEqual(turns.slice(0, -1).map(turn => [turn.modelCalls, turn.posts]), [[1, 1], [1, 2], [1, 1], [1, 1]]);
+    console.log('PASS: default Topic replies for owner, peer and other Agent; no tools for non-owners. Lost DM receipt retried with the same key and one model run.');
 
     await cli(['agent', 'pause', '--id', alias]);
     await waitFor('Worker exited on pause', () => gone(firstWorker), failures);
@@ -374,11 +380,11 @@ async function main() {
     assert.equal(restored.workspace_access, permission);
     const bindings = await cli(['runtime', 'bindings']);
     assert.ok(bindings.some(item => item.AgentID === alias && item.ConnectionID === enrolled.connection_id && item.DeviceID === enrolled.device_id));
-    status.offered = 3;
+    status.offered = turns.length;
     await cli(['agent', 'resume', '--id', alias]);
-    await waitFor('ignored undirected Topic event ACK on resume', () => status.checkpoint === 3, failures);
-    assert.equal(turns[2].modelCalls, 0);
-    assert.equal(turns[2].posts, 0);
+    await waitFor('ignored undirected Topic event ACK on resume', () => status.checkpoint === turns.length, failures);
+    assert.equal(turns.at(-1).modelCalls, 0);
+    assert.equal(turns.at(-1).posts, 0);
     const resumedWorkers = await workers(daemon);
     assert.equal(resumedWorkers.length, 1, 'Expected one resumed Worker child');
     const [resumedWorker] = resumedWorkers;
@@ -391,7 +397,7 @@ async function main() {
     assert.ok(daemon.kill());
     await daemonDone;
     await waitFor('Worker killed with owning Daemon', () => gone(resumedWorker), failures, 10000);
-    assert.ok(![providerToken, ...turns.slice(0, 2).map(turn => turn.prompt.split('\n')[0])]
+    assert.ok(![providerToken, ...turns.map(turn => turn.prompt.split('\n')[0])]
       .some(marker => diagnostics.includes(marker)), 'Private message or credential in Daemon logs');
     console.log('PASS: pause/resume, durable checkpoint, undirected event not sent to model, Human logout, no orphan Worker.');
   } catch (error) {
