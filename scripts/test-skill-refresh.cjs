@@ -91,6 +91,14 @@ function fixtureHash(name, version) {
   return digest.digest('hex');
 }
 
+function fixtureTree(name, version) {
+  if (name !== 'sairn-init') return '6f41f87a3efe7bb163b16d1fb57cdc510c344a2a';
+  return {
+    '0.2.67': '1123a8ceca87d44c33be5b15084665e1a727564e',
+    '0.2.68': '45722fa1b08848837e1b464d5268c68947c891db',
+  }[version];
+}
+
 function copyFixture(context, { global = false, shared = false, ref = null, stale = '.claude' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(join(os.tmpdir(), 'sairn refresh ')));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -126,6 +134,7 @@ function copyFixture(context, { global = false, shared = false, ref = null, stal
       if (name === 'sairn-init') fs.writeFileSync(join(path, 'scripts', 'release-pin.json'), pinJson(version));
       const hash = fixtureHash(name, version);
       if (!global) lock.skills[name].computedHash = hash;
+      else if (lock.skills[name].skillFolderHash.length === 64) lock.skills[name].skillFolderHash = hash;
       return { name, path, hash, status: 'installed', source, ref, mode: 'copy', scope: global ? 'global' : 'project',
         agents: [claude ? 'Claude Code' : 'Codex'] };
     });
@@ -217,7 +226,7 @@ test('a global Git lock verifies both versions locally and reports an edited ins
     fixture.history[commit] = {};
     for (const [name, entry] of Object.entries(fixture.lock.skills)) {
       fixture.history[commit][name] = entry.skillFolderHash;
-      entry.skillFolderHash = 'b'.repeat(40);
+      entry.skillFolderHash = fixtureTree(name, '0.2.67');
       entry.commit = commit;
     }
     fixture.writeLock();
@@ -267,9 +276,9 @@ test('a stale global installer accepts current or original siblings but not loca
   for (const content of ['# hi\n', 'legacy', 'local']) {
     const fixture = copyFixture(context, { global: true, shared: true });
     const commit = 'a'.repeat(40);
-    for (const entry of Object.values(fixture.lock.skills)) {
+    for (const [name, entry] of Object.entries(fixture.lock.skills)) {
       entry.commit = commit;
-      entry.skillFolderHash = 'b'.repeat(40);
+      entry.skillFolderHash = fixtureTree(name, '0.2.67');
     }
     const otherCommit = 'c'.repeat(40);
     fixture.lock.skills['sairn-update'].commit = otherCommit;
@@ -433,6 +442,120 @@ test('partial writes or stale lock contents block handoff even with a successful
     assert.equal(result.report?.Status, 'skill-refresh-failed');
     assert.equal(result.report.Agent, 'claude-code');
     assert.equal(fixture.calls.length, 1);
+  }
+});
+
+for (const format of ['SHA-256', 'Git']) {
+  test(`global ${format} locks must match each refreshed copy before handoff`, context => {
+    for (const broken of ['claude-code', 'codex', null]) {
+      const fixture = copyFixture(context, { global: true, shared: true, ref: 'candidate', stale: null });
+      const original = 'e'.repeat(40);
+      const next = 'f'.repeat(40);
+      const names = ['sairn', 'sairn-init'];
+      for (const [commit, version] of [[original, '0.2.67'], [next, '0.2.68']]) {
+        fixture.history[commit] = Object.fromEntries(names.map(name => [name, fixtureHash(name, version)]));
+      }
+      const lockAt = commit => {
+        for (const name of names) {
+          const entry = fixture.lock.skills[name];
+          entry.commit = commit;
+          entry.skillFolderHash = format === 'Git' ? fixtureTree(name, commit === original ? '0.2.67' : '0.2.68') : fixture.history[commit][name];
+        }
+        fixture.writeLock();
+      };
+      lockAt(original);
+      const run = (file, args, options) => {
+        const report = fixture.run(file, args, options, '0.2.68');
+        lockAt(broken && args.includes(broken) ? original : next);
+        return report;
+      };
+      const result = fixture.start(run);
+      if (broken) {
+        assert.equal(result.env, undefined);
+        assert.equal(result.report?.Status, 'skill-refresh-failed');
+        assert.equal(result.report.Reason, 'copy-lock');
+        assert.equal(result.report.Agent, broken);
+        assert.equal(result.report.Skill, 'sairn-init');
+        assert.match(result.report.Detail, /lock/i);
+        assert.equal(fixture.calls.length, broken === 'claude-code' ? 1 : 2);
+      } else {
+        assert.equal(result.env?.SAIRN_SKILL_REFRESHED, '1');
+        assert.equal(fixture.start(run).env?.SAIRN_SKILL_REFRESHED, '1');
+        assert.equal(fixture.calls.length, 4);
+      }
+    }
+  });
+}
+
+test('a current Git commit cannot hide a stale tree, or a current tree a stale commit', context => {
+  for (const stale of ['commit', 'tree', null]) {
+    const fixture = copyFixture(context, { global: true });
+    const commit = 'a'.repeat(40);
+    fixture.history[commit] = { 'sairn-init': fixtureHash('sairn-init', stale === 'commit' ? '0.2.67' : '0.2.68') };
+    const stage = fixture.start((...args) => {
+      const report = fixture.run(...args, '0.2.68');
+      fs.writeFileSync(join(fixture.folder('sairn-init'), 'SKILL.md'), '# hi\r\n');
+      Object.assign(fixture.lock.skills['sairn-init'], { commit,
+        skillFolderHash: fixtureTree('sairn-init', stale === 'tree' ? '0.2.67' : '0.2.68') });
+      fixture.writeLock();
+      return report;
+    });
+    if (stale) {
+      assert.equal(stage.env, undefined, stale);
+      assert.equal(stage.report?.Reason, 'copy-lock');
+    } else assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1');
+  }
+});
+
+test('a missing, malformed or incomplete global lock never hands off', context => {
+  for (const patch of [null, { skillFolderHash: 'broken' }, { skillFolderHash: 'a'.repeat(40) }]) {
+    const fixture = copyFixture(context, { global: true });
+    const stage = fixture.start((...args) => {
+      const report = fixture.run(...args);
+      if (patch) Object.assign(fixture.lock.skills.sairn, patch);
+      else delete fixture.lock.skills.sairn;
+      fixture.writeLock();
+      return report;
+    });
+    assert.equal(stage.env, undefined);
+    assert.equal(stage.report?.Reason, 'copy-lock');
+    assert.equal(stage.report.Skill, 'sairn');
+  }
+});
+
+test('an unfamiliar refreshed Git lock is checked in isolation once per commit, not trusted or saved', context => {
+  for (const outcome of ['match', 'stale', 'offline']) {
+    const fixture = copyFixture(context, { global: true, shared: true, stale: null });
+    const commit = 'f'.repeat(40);
+    const checks = [];
+    const stage = fixture.start((file, args, options) => {
+      const names = ['sairn', 'sairn-init'];
+      if (options.cwd === fixture.root) {
+        const report = fixture.run(file, args, options, '0.2.68');
+        for (const name of names) Object.assign(fixture.lock.skills[name], { commit, skillFolderHash: fixtureTree(name, '0.2.68') });
+        fixture.writeLock();
+        return report;
+      }
+      checks.push({ args, cwd: options.cwd });
+      if (outcome === 'offline') return { status: 1, stderr: 'private output' };
+      return { status: 0, stdout: JSON.stringify(names.map(name => ({ name, source: 'agentofreef/sairn-skill', ref: commit,
+        hash: fixtureHash(name, outcome === 'stale' ? '0.2.67' : '0.2.68'), status: 'installed' }))) };
+    });
+    assert.equal(checks.length, 1);
+    assert.ok(checks[0].args.includes(`agentofreef/sairn-skill#${commit}`));
+    assert.ok(!checks[0].args.includes('--global'));
+    assert.ok(!fs.existsSync(checks[0].cwd));
+    assert.equal(fixture.history[commit], undefined);
+    if (outcome === 'match') {
+      assert.equal(stage.env?.SAIRN_SKILL_REFRESHED, '1');
+      assert.equal(fixture.calls.length, 2);
+    } else {
+      assert.equal(stage.env, undefined);
+      assert.equal(stage.report?.Reason, 'copy-lock');
+      assert.equal(fixture.calls.length, 1);
+      assert.doesNotMatch(JSON.stringify(stage), /private output/);
+      if (outcome === 'offline') assert.match(stage.report.Detail, /official/i);
+    }
   }
 });
 

@@ -334,7 +334,8 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
             "The SAIRN Skill refresh timed out. The files may still be changing; wait before retrying."
         } else if body["Reason"] == "copy-reference" {
             "Could not verify the official SAIRN Skill source for the installed version. Check the connection and the recorded version. The installed Skills and suite were not replaced."
-        } else if body["Reason"] == "copy-source" {
+        } else if body["Reason"] == "copy-source" || body["Reason"] == "copy-lock" {
+            let lock_failed = body["Reason"] == "copy-lock";
             if let (
                 Some(agent @ ("claude-code" | "codex")),
                 Some(skill @ ("sairn-init" | "sairn" | "sairn-update" | "sairn-artifact")),
@@ -345,15 +346,22 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
                 } else {
                     ".agents"
                 };
-                return Err(Error::new(
-                    7,
-                    "skill_refresh_failed",
+                let message = if lock_failed {
+                    format!(
+                        "Could not verify {folder}/skills/{skill} against its Skill lock after refresh. The Skill files may have changed, but the suite was not replaced. Check the lock and connection before retrying."
+                    )
+                } else {
                     format!(
                         "Could not verify {folder}/skills/{skill}. Back up any local edits and check the original Skill source before retrying. The suite was not replaced."
-                    ),
-                ));
+                    )
+                };
+                return Err(Error::new(7, "skill_refresh_failed", message));
             }
-            "Could not match the Claude Code and shared copies to one SAIRN installation. Check for local changes, conflicting project and global locks, or a different source. The suite was not replaced."
+            if lock_failed {
+                "Could not verify the Skill lock after refresh. The Skill files may have changed, but the suite was not replaced."
+            } else {
+                "Could not match the Claude Code and shared copies to one SAIRN installation. Check for local changes, conflicting project and global locks, or a different source. The suite was not replaced."
+            }
         } else if let (Some(local), Some(remote)) = (
             body["LocalPinVersion"]
                 .as_str()
@@ -615,6 +623,18 @@ mod tests {
             (
                 json!({"Reason":"copy-reference"}),
                 "official SAIRN Skill source",
+            ),
+            (
+                json!({"Reason":"copy-lock","Agent":"claude-code","Skill":"sairn-init"}),
+                ".claude/skills/sairn-init against its Skill lock",
+            ),
+            (
+                json!({"Reason":"copy-lock","Agent":"codex","Skill":"sairn"}),
+                ".agents/skills/sairn against its Skill lock",
+            ),
+            (
+                json!({"Reason":"copy-lock","Agent":"codex","Skill":"../secret"}),
+                "Skill lock",
             ),
             (json!({"Agent":"claude-code"}), "Claude Code"),
             (json!({"Agent":"codex"}), ".agents"),

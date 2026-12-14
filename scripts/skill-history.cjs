@@ -10,8 +10,9 @@ const { installedHash } = require('../skills/sairn-init/scripts/skill-refresh.cj
 
 function snapshot(commit) {
   assert.match(commit, /^[a-f0-9]{40}$/, 'Use a full reviewed Git commit SHA');
+  const cwd = join(__dirname, '..');
   const archive = execFileSync('git', ['archive', '--format=tar', commit, 'skills'], {
-    cwd: join(__dirname, '..'), maxBuffer: 16 * 1024 * 1024,
+    cwd, maxBuffer: 16 * 1024 * 1024,
   });
   const temp = fs.mkdtempSync(join(tmpdir(), 'sairn-history-'));
   try {
@@ -21,8 +22,9 @@ function snapshot(commit) {
     for (const name of fs.readdirSync(skills)) {
       const folder = join(skills, name);
       if (!fs.existsSync(join(folder, 'SKILL.md'))) continue;
-      hashes[name] = installedHash(folder);
-      assert.ok(hashes[name], `Cannot verify ${name} at ${commit}`);
+      const tree = execFileSync('git', ['rev-parse', `${commit}:skills/${name}`], { cwd, encoding: 'utf8' }).trim();
+      hashes[name] = installedHash(folder, tree);
+      assert.ok(hashes[name], `Cannot reproduce the Git tree for ${name} at ${commit}`);
     }
     assert.ok(hashes['sairn-init'], `No sairn-init at ${commit}`);
     return hashes;

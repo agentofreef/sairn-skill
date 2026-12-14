@@ -42,6 +42,7 @@ After refreshing, the helper compares the version in the refreshed release pin w
 `sairn update` requires an existing per-user installation and its receipt. If the receipt is missing or another `sairn` comes first on `PATH`, report the problem and stop. Use `where.exe sairn` in a new terminal to identify the active CLI. Only the older direct helper invocation (`--update` above) treats a missing receipt as fresh setup. It never stops a process or overwrites a Desktop that SAIRN did not install.
 
 - **Skill refresh failed:** the suite has not been replaced. Report the affected copy, the local and published versions, and the command and directory when provided. If the refresh timed out, files may still be changing. Wait for it to finish before considering another attempt.
+- **Skill lock verification failed after refresh:** Skill files may already have changed. Report the affected Skill and check the original project `skills-lock.json` or global `.agents/.skill-lock.json` and the connection to the official source. Preserve the lock and any local edits. Do not proceed to suite installation until the refreshed copy can be verified.
 - **PowerShell failure:** report the operation and timeout if shown, not raw logs. For `update_recovery_unconfirmed` or “Recovery is unconfirmed”, keep the setup lock and backup intact. Do not retry or reinstall. The installed files and running processes must be verified before recovery.
 
 ### Repair an older Claude Code copy

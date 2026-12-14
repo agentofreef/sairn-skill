@@ -67,6 +67,17 @@ function installerCopy(dir) {
   } catch { return { hash }; }
 }
 
+function lockedContent(entry, name, global, history) {
+  const locked = global ? entry.skillFolderHash : entry.computedHash;
+  if (typeof locked !== 'string') return {};
+  if (/^[a-f0-9]{64}$/.test(locked)) return { expected: locked };
+  if (global && /^[a-f0-9]{40}$/.test(locked) && typeof entry.commit === 'string' && /^[a-f0-9]{40}$/.test(entry.commit)) {
+    const expected = history[entry.commit]?.[name];
+    return expected ? { expected, tree: locked } : { commit: entry.commit, tree: locked };
+  }
+  return {};
+}
+
 function copyPlan(scriptDir, scope, home = os.homedir(), history = skillHistory) {
   const root = path.resolve(scriptDir, '../../../..');
   const claude = path.join(root, '.claude', 'skills');
@@ -97,21 +108,18 @@ function copyPlan(scriptDir, scope, home = os.homedir(), history = skillHistory)
       const folder = path.join(dir, name);
       if (!officialEntry(entry, name) || !standalone(folder)) continue;
       const hash = name === 'sairn-init' ? installer.hash : installedHash(folder);
-      const locked = global ? entry.skillFolderHash : entry.computedHash;
-      const commit = global && /^[a-f0-9]{40}$/.test(locked) && /^[a-f0-9]{40}$/.test(entry.commit) ? entry.commit : null;
-      if (!hash || (!commit && !/^[a-f0-9]{64}$/.test(locked))) {
+      const { expected, commit } = lockedContent(entry, name, global, history);
+      if (!hash || (!expected && !commit)) {
         invalid.push({ agent, name });
         continue;
       }
-      const expected = commit ? history[commit]?.[name] : locked;
       if (hash !== expected && hash !== snapshot?.[name]) {
         const previous = older && name !== 'sairn-init' && !snapshot?.[name] && !entry.ref && `source-v${installer.version}`;
-        const remote = expected ? null : commit;
-        if (!remote && !previous) {
+        if (!commit && !previous) {
           invalid.push({ agent, name });
           continue;
         }
-        references.push({ agent, name, hash, commit: remote, previous });
+        references.push({ agent, name, hash, commit, previous });
       }
       const source = entry.ref ? `${repository}#${entry.ref}` : repository;
       const key = `${agent}:${source}:${entry.installMode ?? ''}`;
@@ -125,39 +133,77 @@ function copyPlan(scriptDir, scope, home = os.homedir(), history = skillHistory)
   return { groups: targets, references };
 }
 
-function installedHash(dir) {
+function gitObject(type, data) {
+  return createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest();
+}
+
+function gitTree(sortedFiles) {
+  const entries = new Map();
+  for (const [name, content] of sortedFiles) {
+    const slash = name.indexOf('/');
+    if (slash < 0) {
+      entries.set(`100644 ${name}\0`, gitObject('blob', content));
+    } else {
+      const directory = `40000 ${name.slice(0, slash)}\0`;
+      if (!entries.has(directory)) entries.set(directory, []);
+      entries.get(directory).push([name.slice(slash + 1), content]);
+    }
+  }
+  const parts = [];
+  for (const [header, value] of entries) parts.push(Buffer.from(header), Array.isArray(value) ? gitTree(value) : value);
+  return gitObject('tree', Buffer.concat(parts));
+}
+
+function installedHash(dir, expectedTree) {
   const files = fs.readdirSync(dir, { withFileTypes: true, recursive: true });
   if (files.some(file => file.isSymbolicLink())) return null;
   const names = files.filter(file => file.isFile() && file.name !== 'metadata.json')
     .map(file => path.relative(dir, path.join(file.parentPath, file.name)).split(path.sep).join('/'))
     .filter(name => !/(^|\/)(\.git|__pycache__|__pypackages__)\//.test(name));
   const digest = createHash('sha256');
+  const treeFiles = expectedTree ? [] : null;
   for (const name of names.sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))) {
     const data = fs.readFileSync(path.join(dir, name));
     const content = data.includes(0) ? data : Buffer.from(data.toString('latin1').replaceAll('\r\n', '\n'), 'latin1');
     digest.update(`${name}\0${content.length}\0`).update(content);
+    if (treeFiles) treeFiles.push([name, content]);
   }
+  if (treeFiles && gitTree(treeFiles).toString('hex') !== expectedTree) return null;
   return digest.digest('hex');
 }
 
-function verifiedCopies(stdout, group, scope, hashes) {
+function verifyCopies(ctx, stdout, scope, options) {
+  const { group, hashes, history } = options;
+  const references = [];
+  const mismatch = { ok: false, detail: 'The installed Skill files did not match the requested copy.' };
+  const lockFailure = (skill, detail) => ({ ok: false, reason: 'copy-lock', skill,
+    detail: `Could not verify ${skill} against ${path.basename(group.file)} after refresh. ${detail || 'Check the Skill lock before retrying.'}` });
   try {
     const results = JSON.parse(stdout);
     const entries = readLock(group.file);
-    return Array.isArray(results) && results.length === group.names.length && group.names.every(name => {
+    if (!Array.isArray(results) || results.length !== group.names.length) return mismatch;
+    for (const name of group.names) {
       const result = results.find(item => item.name === name);
       const dir = path.join(group.dir, name);
       const entry = entries[name];
-      if (hashes.has(name) && hashes.get(name) !== result?.hash) return false;
+      if (hashes.has(name) && hashes.get(name) !== result?.hash) return mismatch;
       const verified = result?.status === 'installed' && result.mode === 'copy' && result.source === repository &&
         result.ref === group.ref && result.scope === scope.flag.slice(2) && samePath(result.path, dir) &&
-        officialEntry(entry, name) && (entry.ref ?? null) === group.ref &&
-        (scope.flag === '--global' || entry.computedHash === result.hash) &&
-        standalone(dir) && result.hash && installedHash(dir) === result.hash;
-      if (verified) hashes.set(name, result.hash);
-      return verified;
-    });
-  } catch { return false; }
+        standalone(dir) && result.hash;
+      if (!verified) return mismatch;
+      if (!officialEntry(entry, name) || (entry.ref ?? null) !== group.ref) return lockFailure(name);
+      const { expected, commit, tree } = lockedContent(entry, name, scope.flag === '--global', history);
+      const actual = installedHash(dir, tree);
+      if (tree && !actual) return lockFailure(name);
+      if (actual !== result.hash) return mismatch;
+      if (commit) references.push({ name, hash: result.hash, commit });
+      else if (expected !== result.hash) return lockFailure(name);
+      hashes.set(name, result.hash);
+    }
+  } catch { return mismatch; }
+  const { pending, detail } = verifyReferences(ctx, references, history, options);
+  if (pending.length) return lockFailure(pending[0].name, detail);
+  return { ok: true, detail: 'The skills command completed.' };
 }
 
 function failed(scope, fields, group) {
@@ -184,10 +230,10 @@ function runSkills(ctx, scope, args, { execPath = process.execPath, exists = fs.
 }
 
 function refreshSkill(ctx, scope, options = {}) {
-  const { group, hashes } = options;
+  const { group } = options;
   const result = runSkills(ctx, scope, group?.args ?? ['update', ...skillNames, scope.flag, '-y'], options);
   if (!result.ok) return result;
-  if (group && !verifiedCopies(result.stdout, group, scope, hashes)) return { ok: false, detail: 'The installed Skill files did not match the requested copy.' };
+  if (group) return verifyCopies(ctx, result.stdout, scope, options);
   return { ok: true, detail: 'The skills command completed.' };
 }
 
@@ -218,10 +264,7 @@ function unknownCopy(copies = []) {
     Detail: 'Cannot match the Claude Code and shared Skill copies to one SAIRN installation. Check for local changes or conflicting project and global locks before updating.' } };
 }
 
-function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill, history, ...options } = {}) {
-  const scope = skillScope(scriptDir, undefined, home);
-  const { groups, references = [], report } = copyPlan(scriptDir, scope, home, history);
-  if (report) return { report };
+function verifyReferences(ctx, references, history, options) {
   let pending = references;
   const refs = [...pending.map(check => check.commit), ...pending.map(check => check.previous)];
   for (const ref of new Set(refs.filter(Boolean))) {
@@ -229,16 +272,28 @@ function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill
     const names = new Set(pending.filter(applies).map(check => check.name));
     if (!names.size) continue;
     const reference = referenceHashes(ctx, ref, names, options);
-    if (!reference.ok) return { report: { Status: 'skill-refresh-failed', Reason: 'copy-reference',
-      Detail: `Could not verify the official SAIRN Skill source at ${ref}. ${reference.detail || 'Check the connection and the recorded version.'}` } };
+    if (!reference.ok) return { pending: pending.filter(applies),
+      detail: `Could not verify the official SAIRN Skill source at ${ref}. ${reference.detail || 'Check the connection and the recorded version.'}` };
+    history[ref] = { ...history[ref], ...Object.fromEntries(reference.hashes) };
     pending = pending.filter(check => !applies(check) || reference.hashes.get(check.name) !== check.hash);
   }
-  if (pending.length) return unknownCopy(pending);
+  return { pending };
+}
+
+function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill, history = skillHistory, ...options } = {}) {
+  const scope = skillScope(scriptDir, undefined, home);
+  const { groups, references = [], report } = copyPlan(scriptDir, scope, home, history);
+  if (report) return { report };
+  const known = { ...history };
+  const checked = verifyReferences(ctx, references, known, options);
+  if (checked.detail) return { report: { Status: 'skill-refresh-failed', Reason: 'copy-reference', Detail: checked.detail } };
+  if (checked.pending.length) return unknownCopy(checked.pending);
   const hashes = new Map();
   let detail;
   for (const group of groups ?? [null]) {
-    const result = refresh(ctx, scope, { ...options, group, hashes });
-    if (!result.ok) return { report: failed(scope, { Detail: result.detail || 'The skills command failed.', Agent: group?.agent }, group) };
+    const result = refresh(ctx, scope, { ...options, group, hashes, history: known });
+    if (!result.ok) return { report: failed(scope, { Detail: result.detail || 'The skills command failed.', Agent: group?.agent,
+      Reason: result.reason, Skill: result.skill }, group) };
     detail = result.detail;
   }
   return { env: { [refreshed]: '1', [refreshDetail]: detail || 'no output' } };
