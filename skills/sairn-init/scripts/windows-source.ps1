@@ -16,7 +16,7 @@ function Get-WindowsSourcePlan([ValidateSet('arm64', 'x64')][string] $Platform, 
         Target = $target; HostTarget = $hostTarget; Machine = $machine
         HostVcvars = $hostVcvars; Vcvars = $vcvars; MsvcComponents = $components
         Repository = 'https://github.com/agentofreef/sairn-skill.git'; Rust = '1.100.1'
-        SourceTag = 'source-v0.3.3'; SourceCommit = '7c04c3c7014d64c6c04104a8420db8977f585632'
+        SourceTag = 'source-v0.3.4'; SourceCommit = '0b4fc9edf6654ca9bfa01eb8be59cbf1283d16f4'
         Prerequisites = $prerequisites
     }
 }
