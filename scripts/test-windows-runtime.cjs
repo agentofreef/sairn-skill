@@ -32,16 +32,22 @@ const scopes = ['conversation.read', 'event.ack', 'event.read', 'message.send', 
 const types = ['topic.message.created', 'dm.agent.message.created'];
 const user = { id: owner, display_name: 'Windows Smoke', email: 'smoke@example.invalid', status: 'active' };
 const turns = [
+  { lane: 'dm', sender: owner, prompt: '给我讲一下这个项目' },
   { lane: 'topic', sender: owner, prompt: 'Synthetic Windows topic: 主题\nsecond line', reply: 'WINDOWS_TOPIC_OK' },
   { lane: 'dm', sender: peer, prompt: 'Synthetic Windows peer DM: 私信\nwith "quotes"', reply: 'WINDOWS_PEER_DM_OK' },
   { lane: 'topic', sender: peer, prompt: 'Synthetic Windows peer mention: 参与者', reply: 'WINDOWS_PEER_TOPIC_OK' },
   { lane: 'topic', sender: otherAgent, prompt: 'Synthetic Windows Agent mention: 另一个助手', reply: 'WINDOWS_AGENT_TOPIC_OK' },
   { lane: 'topic', sender: owner, prompt: 'stale-topic-must-not-reach-model', reply: null },
-].map((turn, index) => ({ ...turn, event: id('evt', index + 1), source: id('msg', index * 2 + 1),
-  conversation: id('conv', turn.lane === 'topic' ? 5 : 6), sequence: index + 1,
-  messages: turn.lane === 'topic' ? `/v1/topics/${topic}/messages` : `/v1/dm/${id('conv', 6)}/messages`,
-  accepted: false, leased: false, modelCalls: 0, posts: 0, receiptSent: false,
-}));
+].map((turn, index) => {
+  const inTopic = turn.lane === 'topic';
+  const peerDm = !inTopic && turn.sender === peer;
+  const conversation = id('conv', inTopic ? 5 : peerDm ? 6 : 8);
+  return { ...turn, event: id('evt', index + 1), source: id('msg', index * 2 + 1),
+    conversation, peerDm, sequence: index + 1,
+    messages: inTopic ? `/v1/topics/${topic}/messages` : `/v1/dm/${conversation}/messages`,
+    accepted: false, leased: false, modelCalls: 0, posts: 0, receiptSent: false,
+  };
+});
 
 function json(response, status, actor, data, headers = {}) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'x-agent-social-actor': actor, ...headers });
@@ -61,11 +67,17 @@ async function waitFor(label, condition, failures, timeout = 30000) {
 
 async function main() {
   assert.equal(process.platform, 'win32');
-  const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch, mode = 'project'] = process.argv.slice(2);
-  const permission = mode === 'project' ? 'workspace-full' : 'workspace-read';
+  const [binArg, jcodeArg, version, jcodeSha256, architecture = process.arch, source = 'project'] = process.argv.slice(2);
+  const folder = source === 'folder';
+  const mode = folder ? 'project' : source;
+  const permission = source === 'project' ? 'workspace-full' : 'workspace-read';
   const machine = { arm64: 0xaa64, x64: 0x8664 }[architecture];
   assert.ok(binArg && jcodeArg && version && machine && ['project', 'standalone'].includes(mode) && /^[a-f0-9]{64}$/i.test(jcodeSha256 ?? ''),
-    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64] [project|standalone]');
+    'Usage: node test-windows-runtime.cjs BIN JCODE VERSION JCODE_SHA256 [arm64|x64] [project|folder|standalone]');
+  const projectName = folder ? '松果' : '星桥';
+  const entry = folder ? 'indexNotesByTag' : 'groupCalendarEventsByWeek';
+  turns[0].reply = mode === 'standalone' ? '当前未关联项目，请指定仓库或文件夹。'
+    : folder ? '松果把读书笔记整理成标签索引，入口是 src/main.js。' : '星桥把日历事件整理成每周日程，入口是 src/main.js。';
   const bin = resolve(binArg);
   const cliPath = join(bin, 'sairn.exe');
   const daemonPath = join(bin, 'agent-social-runtime.exe');
@@ -86,7 +98,7 @@ async function main() {
   const root = await mkdtemp(join(tmpdir(), 'sairn-windows-runtime-'));
   const config = join(root, 'private config');
   const state = join(root, 'private runtime');
-  const repo = join(config, 'project with spaces');
+  const repo = join(root, '项目 with spaces');
   const provider = join(config, 'jcode.env');
   const failures = [];
   const requests = [];
@@ -117,15 +129,21 @@ async function main() {
       assert.ok(![humanToken, agentToken, '# Session Context', 'uncommitted host canary']
         .some(marker => payload.includes(marker)));
       assert.ok(current?.leased && current.reply);
-      assert.equal(current.modelCalls++, 0);
+      assert.equal(current.modelCalls, 0);
       assert.equal(body.model, model);
       assert.ok(body.stream);
       const tools = (body.tools || []).map(tool => tool.function.name).sort();
       assert.deepEqual(tools, current.sender !== owner ? [] : permission === 'workspace-full'
         ? ['list_files', 'read_file', 'run_cli', 'write_file'] : ['list_files', 'read_file', 'run_cli']);
       const last = body.messages.at(-1);
-      assert.equal(last.role, 'user');
-      const text = typeof last.content === 'string' ? last.content : last.content.map(part => part.text).join('');
+      const requestMessage = body.messages.findLast(message => message.role === 'user');
+      const text = typeof requestMessage.content === 'string' ? requestMessage.content : requestMessage.content.map(part => part.text).join('');
+      assert.equal(text.includes('"workspace":{'), current.sender === owner);
+      if (current.sender === owner) {
+        assert.ok(text.includes(`"mode":${JSON.stringify(mode)}`));
+        assert.equal(text.includes('"project_source":"folder"'), folder);
+        assert.ok(text.includes(`"access":${JSON.stringify(permission)}`));
+      }
       assert.ok(text.includes(`"request":${JSON.stringify(current.prompt)}`) &&
         text.includes(`"introduction":${JSON.stringify(description)}`), 'The UTF-8 request or introduction changed in transport');
       assert.ok(Number.isInteger(workerPid));
@@ -134,9 +152,37 @@ async function main() {
       assert.ok(!payload.includes('sairn-prompt-ref-'), 'Opaque launch references must not reach the provider');
       assert.ok(![current.prompt.split('\n')[0], description, humanToken, agentToken, providerToken]
         .some(marker => commandLine.includes(marker)), 'Private message or credential on command line');
+      let tool;
+      if (current === turns[0]) {
+        const inspect = (id, path, name = 'read_file') => ({ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify({ path }) } });
+        if (last.role === 'user') {
+          tool = inspect('list_root', '.', 'list_files');
+        } else if (last.tool_call_id === 'list_root') {
+          const { entries } = JSON.parse(last.content);
+          assert.ok(entries.includes('Agent.md'));
+          assert.equal(entries.includes('README.md'), mode === 'project');
+          assert.equal(entries.includes('src/'), mode === 'project');
+          assert.ok(!entries.some(name => ['untouched.txt', '.env', '.git/', 'credentials.json'].includes(name)));
+          tool = inspect('read_guide', 'Agent.md');
+        } else if (last.tool_call_id === 'read_guide') {
+          assert.ok(last.content.includes(description));
+          assert.ok(last.content.includes(mode === 'standalone' ? '未关联项目' : folder ? '文件夹快照' : '已关联项目'));
+          if (mode === 'project') tool = inspect('read_overview', 'README.md');
+        } else if (last.tool_call_id === 'read_overview') {
+          assert.ok(last.content.includes(projectName));
+          tool = inspect('read_source', 'src/main.js');
+        } else {
+          assert.equal(last.tool_call_id, 'read_source');
+          assert.ok(last.content.includes(entry));
+        }
+      } else {
+        assert.equal(last.role, 'user');
+      }
+      if (!tool) current.modelCalls++;
+      const delta = tool ? { role: 'assistant', tool_calls: [tool] } : { role: 'assistant', content: current.reply };
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const chunk = { id: 'chatcmpl-arm64', object: 'chat.completion.chunk', model,
-        choices: [{ index: 0, delta: { role: 'assistant', content: current.reply }, finish_reason: 'stop' }] };
+        choices: [{ index: 0, delta, finish_reason: tool ? 'tool_calls' : 'stop' }] };
       return response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
     }
     if (method === 'POST' && path === '/v1/auth/device') {
@@ -204,7 +250,7 @@ async function main() {
           version: '1.0', recipient: { user_id: owner }, type: types[Number(next.lane === 'dm')],
           data: { conversation_id: next.conversation, message_id: next.source, ...(next.lane === 'topic'
             ? (next.reply ? { topic_id: topic, reply_requested_from: agent } : { topic_id: topic })
-            : { target_agent_id: agent, peer_user_id: peer, membership_since: generation }) } }];
+            : { target_agent_id: agent, ...(next.peerDm && { peer_user_id: peer, membership_since: generation }) }) } }];
         return ok({ items, next_cursor: cursor(status.checkpoint + items.length), has_more: false, retry_pending: false });
       }
       if (method === 'PUT' && path === '/v1/agent/runtime/heartbeat') {
@@ -215,13 +261,14 @@ async function main() {
       }
       if (method === 'GET' && path === `${topicRoute}/agents/${agent}/reply-policy`) return ok({ configured: true, defaulted: true, mode: 'passive', revision: policy });
       if (current && status.checkpoint < status.offered) {
-        const { lane, sender, conversation, source, event, sequence, reply } = current;
+        const { lane, sender, conversation, source, event, sequence, reply, peerDm } = current;
         const message = { message_id: source, conversation_id: conversation, sequence: sequence * 2 - 1,
           actor_id: sender, payload: { text: current.prompt },
           ...(sender === otherAgent
             ? { actor_type: 'agent', principal_user_id: owner, authorship: 'agent_sent' }
             : { actor_type: 'human', principal_user_id: sender, authorship: 'human_authored' }),
-          ...(lane === 'topic' ? { reply_request: { id: agent, type: 'agent' } } : { membership_since: generation }) };
+          ...(lane === 'topic' && { reply_request: { id: agent, type: 'agent' } }),
+          ...(peerDm && { membership_since: generation }) };
         if (method === 'GET' && path === `${current.messages}/${source}`) { assert.ok(reply); return ok(message); }
         if (path === `/v1/agent/events/${event}/ack` && method === 'POST') {
           assert.equal(searchParams.get('pull_only'), 'true');
@@ -244,14 +291,14 @@ async function main() {
           assert.ok(current.leased && !current.receiptSent);
           assert.equal(current.modelCalls, 1);
           assert.equal(headers['idempotency-key'], `runtime-${event}`);
-          assert.equal(headers['x-agent-social-grant-start'], lane === 'dm' ? generation : undefined);
+          assert.equal(headers['x-agent-social-grant-start'], peerDm ? generation : undefined);
           assert.deepEqual(body, { text: reply, reply_to: source, ...(lane === 'topic'
             && { reply_policy_guard: { revision: policy, message_deletion_revision: 3 } }) });
-          if (++current.posts === 1 && lane === 'dm') return json(response, 503, actor);
+          if (++current.posts === 1 && peerDm) return json(response, 503, actor);
           current.receiptSent = true;
           return json(response, 201, actor, { ...message, message_id: id('msg', sequence * 2), sequence: sequence * 2,
             actor_type: 'agent', actor_id: agent, principal_user_id: owner, authorship: 'agent_sent', reply_to: source,
-            payload: { text: reply }, ...(lane === 'dm' && { membership_since: generation }) });
+            payload: { text: reply }, ...(peerDm && { membership_since: generation }) });
         }
       }
     }
@@ -328,15 +375,36 @@ async function main() {
     const projectGit = (...args) => execute(git, ['-C', repo, '-c', 'core.hooksPath=NUL', ...args], {
       env: { ...env, GIT_CONFIG_GLOBAL: 'NUL', GIT_CONFIG_NOSYSTEM: '1' }, windowsHide: true, timeout: 10000,
     });
-    await projectGit('init', '-b', 'main', '--template=');
     await writeFile(join(repo, 'known.txt'), 'committed baseline');
-    await projectGit('add', 'known.txt');
-    await projectGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '-m', 'Fixture baseline');
+    await mkdir(join(repo, 'src'));
+    await writeFile(join(repo, 'README.md'), `# ${projectName}\n${folder ? '整理读书笔记' : '整理日历事件'}`);
+    await writeFile(join(repo, 'src', 'main.js'), `export const main = data => ${entry}(data);`);
+    if (folder) {
+      await writeFile(join(repo, '.gitignore'), 'untouched.txt\n');
+      await writeFile(join(repo, '.env'), 'not for import');
+      await writeFile(join(repo, 'credentials.json'), 'not for import');
+    } else {
+      await projectGit('init', '-b', 'main', '--template=');
+      await projectGit('add', 'known.txt', 'README.md', 'src/main.js');
+      await projectGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '-m', 'Fixture baseline');
+      await writeFile(join(repo, 'README.md'), 'uncommitted host canary');
+    }
     await writeFile(join(repo, 'untouched.txt'), 'uncommitted host canary');
     const args = ['agent', 'create', '--id', alias, '--topic-id', topic, '--description', description,
       '--jcode', jcode, '--jcode-env-file', provider];
-    const projectArgs = [...args, '--repo', repo, '--baseline', 'main'];
+    const projectArgs = folder ? [...args, '--folder', repo] : [...args, '--repo', repo, '--baseline', 'main'];
     await assert.rejects(cli(projectArgs), error => JSON.parse(error.stderr).error.code === 'invalid_usage');
+    if (folder) {
+      const filtered = join(root, 'filtered');
+      await mkdir(filtered);
+      await writeFile(join(filtered, '.env'), 'not for import');
+      for (const [path, code] of [[filtered, 'folder_snapshot_empty'], [config, 'workspace_storage_overlap'],
+        [state, 'workspace_storage_overlap'], [process.env.USERPROFILE, 'project_too_broad'], [resolve(root, '/'), 'project_too_broad']]) {
+        await assert.rejects(cli([...args, '--workspace-read', '--folder', path]), error => JSON.parse(error.stderr).error.code === code);
+      }
+    } else {
+      await assert.rejects(cli([...args, '--workspace-read', '--folder', repo]), error => JSON.parse(error.stderr).error.code === 'folder_in_repository');
+    }
     const preview = await cli(['agent', 'workspace']);
     assert.equal(preview.workspace_mode, 'standalone');
     assert.equal(preview.workspace_access_required, true);
@@ -354,6 +422,21 @@ async function main() {
       return failure.code === 'agent_project_mismatch' && failure.diagnostic.workspace_mode === (mode === 'project' ? 'standalone' : 'project');
     });
     assert.equal(await realpath(dirname(enrolled.workspace)), await realpath(state));
+    const guide = await readFile(join(enrolled.workspace, 'Agent.md'), 'utf8');
+    for (const detail of [description, mode === 'project' ? '项目副本' : '未关联项目', permission === 'workspace-full' ? '读写' : '只读']) {
+      assert.ok(guide.includes(detail), `Agent.md missing ${detail}`);
+    }
+    await assert.rejects(access(join(repo, 'Agent.md')), { code: 'ENOENT' });
+    if (folder) {
+      assert.equal(enrolled.project_source, 'folder');
+      assert.equal(enrolled.snapshot_files, 3);
+      assert.equal(enrolled.snapshot_reused, false);
+      assert.ok(guide.includes('文件夹快照'));
+      await assert.rejects(access(join(repo, '.git')), { code: 'ENOENT' });
+      await assert.rejects(access(join(enrolled.workspace, '.env')), { code: 'ENOENT' });
+      await assert.rejects(access(join(enrolled.workspace, 'credentials.json')), { code: 'ENOENT' });
+      await writeFile(join(repo, 'README.md'), 'changed after enrollment');
+    }
     if (mode === 'project') {
       assert.equal(await readFile(join(enrolled.workspace, 'known.txt'), 'utf8'), 'committed baseline');
     } else {
@@ -368,12 +451,17 @@ async function main() {
     console.log(`PASS: saved Human login, grant, device, subscription, separate Git worktree, private Daemon child, ${permission}.`);
 
     status.offered = turns.length - 1;
-    await waitFor('Topic + peer DM processed ACKs', () => status.checkpoint === status.offered, failures, 120000);
-    assert.deepEqual(turns.slice(0, -1).map(turn => [turn.modelCalls, turn.posts]), [[1, 1], [1, 2], [1, 1], [1, 1]]);
+    await waitFor('Owner DM, Topic and peer DM processed ACKs', () => status.checkpoint === status.offered, failures, 120000);
+    for (const turn of turns.slice(0, -1)) {
+      assert.equal(turn.modelCalls, 1);
+      assert.equal(turn.posts, turn.peerDm ? 2 : 1);
+    }
+    console.log(`PASS: first owner DM (${source}): ${turns[0].prompt} → ${turns[0].reply}`);
     console.log('PASS: default Topic replies for owner, peer and other Agent; no tools for non-owners. Lost DM receipt retried with the same key and one model run.');
 
     await cli(['agent', 'pause', '--id', alias]);
     await waitFor('Worker exited on pause', () => gone(firstWorker), failures);
+    await rm(join(enrolled.workspace, 'Agent.md'));
     const revoked = await cli(['agent', 'access', '--id', alias, '--revoke']);
     assert.equal(revoked.workspace_access_revoked, true);
     const restored = await cli(['agent', 'access', '--id', alias, '--mode', permission]);
@@ -383,6 +471,7 @@ async function main() {
     status.offered = turns.length;
     await cli(['agent', 'resume', '--id', alias]);
     await waitFor('ignored undirected Topic event ACK on resume', () => status.checkpoint === turns.length, failures);
+    assert.equal(await readFile(join(enrolled.workspace, 'Agent.md'), 'utf8'), guide);
     assert.equal(turns.at(-1).modelCalls, 0);
     assert.equal(turns.at(-1).posts, 0);
     const resumedWorkers = await workers(daemon);

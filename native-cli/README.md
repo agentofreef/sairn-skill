@@ -220,7 +220,7 @@ explicit authorization for file access. Only the owner's requests in a private
 DM or the bound Topic can use it, not requests from other participants.
 
 On macOS and Windows, `agent create` requires exactly one of these permissions, with or
-without `--repo`. Neither is a default. Ask the owner if the choice is unclear.
+without a project. Neither is a default. Ask the owner if the choice is unclear.
 
 | Choice | `workspace_access` | Access to the Agent's own worktree |
 | --- | --- | --- |
@@ -246,17 +246,32 @@ sairn agent create --id "$AGENT_SLUG" --description 'Helps with discussions' \
   --topic-id "$TOPIC_ID" --workspace-full --json
 ```
 
-Without `--repo`, **0.2.65 and newer** use a separate empty worktree, even from
+Without `--repo` or `--folder`, **0.2.65 and newer** use a separate worktree with no linked project, even from
 the home folder, drive root or inside another project. The CLI creates a private
 empty Git baseline under the SAIRN configuration folder for this account, Topic
 and Agent ID. It does not initialize, commit or import the launch folder. Older
 versions assumed the current directory. For a retry, keep the original project.
 
-**With a project:** preview its primary Git folder. Only committed files are
-copied; changes in the Agent's worktree do not edit the original checkout.
-If the owner means the current project, use
-`sairn agent workspace --current-project --workspace-full --json` for the preview
-instead, even from a subfolder. Use the returned `project_root` as `REPO`:
+**Agent.md (Kit 0.3.7+).** At registration SAIRN places a short guide in the
+Agent's own worktree, including its name, role, project status and file access.
+The Worker fills in missing guides on startup after an update (on resume for
+paused Agents). This also works with read-only access. It never imports the
+launch folder, modifies the original project or grants new permissions.
+Existing project documents and edited copies are preserved. The generated
+file is local and untracked: do not stage it. SAIRN recognizes its unchanged
+copy during synchronization and defers to a file added by the project. Local
+edits still receive normal Git conflict protection. The current request's
+Runtime authorization always takes precedence over document contents.
+
+**With a project:** when the owner requests the current project, preview
+`sairn agent workspace --current-project --json`. Kit 0.3.7+ returns
+`workspace_mode: project` and a `project_source`. Confirm the selection before
+creating: a Git subfolder points to its containing repository; a non-Git
+folder selects only that directory. Use the returned `project_root` below.
+
+**Git (`project_source: git`):** only committed files are copied. Changes in
+the Agent's worktree do not edit the original checkout. Use `--baseline`
+only with `--repo`.
 
 ```sh
 sairn agent workspace --repo "$REPO" --workspace-full --json
@@ -264,9 +279,29 @@ sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' 
   --topic-id "$TOPIC_ID" --repo "$REPO" --workspace-full --json
 ```
 
+**Ordinary folder (`project_source: folder`, Kit 0.3.7+):** confirm the owner
+wants a one-time local snapshot. SAIRN does not initialize Git in the source,
+sync later changes or write back to it. The same ID, account, API and Topic
+reuse the first private snapshot on retry. Verify `snapshot_files` and
+`snapshot_reused` in the receipt. An update never imports files into an
+existing standalone workspace.
+
+```sh
+sairn agent workspace --folder "$FOLDER" --workspace-read --json
+sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' \
+  --topic-id "$TOPIC_ID" --folder "$FOLDER" --workspace-read --json
+```
+
+Review the folder before sharing it. SAIRN respects `.gitignore` and skips
+dotfiles, links, common credential names, dependencies and build directories.
+This is not a scan of file contents. Empty selections, home or drive roots,
+SAIRN data directories, folders inside Git projects and oversized snapshots
+(10,000 files, 100 MiB total, 4 MiB of names) are rejected, not silently
+substituted. Copies are stored under the private SAIRN configuration folder.
+
 An unavailable project is an error, not permission to switch workspaces.
-Check `workspace_mode`, `workspace_summary`, `workspace_access` and `project_root`
-(project only) against the preview.
+Check `workspace_mode`, `workspace_summary`, `workspace_access`, `project_source`
+and `project_root` (last two for projects only) against the preview.
 `workspace` is the Agent's actual worktree.
 The CLI rejects a missing or different access receipt as `request_unconfirmed`.
 If either command's help lacks the requested option or the Runtime reports

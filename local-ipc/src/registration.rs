@@ -50,6 +50,7 @@ pub fn registration_message(
         GitWorktree => "Git could not create or verify the managed worktree".into(),
         GitWorktreeCreate => "Git could not create the worktree. Check the selected branch and write access to the project and Runtime folders".into(),
         GitWorktreeVerify => "Git could not verify the pending worktree. Preserve any local edits and check its link to the original project".into(),
+        WorkspaceGuide => "SAIRN could not initialize Agent.md in the Agent's worktree. Check for a conflicting directory or link, disk space and local folder permissions. Do not grant the Agent more access".into(),
         InvalidReceipt => "the reply was incomplete or did not match the request".into(),
         InvalidJson => "the API reply was not valid JSON".into(),
         ResponseTooLarge => "the API reply exceeded the registration size limit".into(),
@@ -274,6 +275,15 @@ impl RegistrationResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_failure_identifies_the_local_file_without_suggesting_more_access() {
+        let cause = crate::RegistrationCause::WorkspaceGuide;
+        assert_eq!(json!(cause), json!({"cause":"workspace_guide"}));
+        let message = registration_message(crate::RegistrationStage::RegisterWorker, cause, None);
+        assert!(message.contains("Agent.md"));
+        assert!(message.contains("Do not grant the Agent more access"));
+    }
 
     #[test]
     fn registration_response_only_retains_consistent_public_fields() {

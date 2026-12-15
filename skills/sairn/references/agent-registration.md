@@ -14,10 +14,13 @@ Check `sairn help agent workspace` and `sairn help agent create` first. A previe
 
 For **Jcode on macOS or Windows**, ask the owner to choose **read only** (`--workspace-read`) or **read/write** (`--workspace-full`) for this Agent's own worktree. Neither is a default. A preview without either flag returns `workspace_access: null` and `workspace_access_required: true`: the choice is pending, not a permission. Explain the scope in the owner's language. For example:
 
-- **No project requested**: “我会给它建一个独立的空工作区，不带入当前文件夹的文件。只有你在私聊或绑定的话题里提出请求时，它才能访问这个工作区的文件。你希望它只读，还是可以读写？” Do not ask for a project or import the launch folder, even when running inside a repository.
-- **Specific project**: “我会用「读书会」已提交的版本建一份独立副本，不带入未提交的修改，也不改原工作目录。只有你在私聊或绑定的话题里提出请求时，它才能访问副本里的文件。你希望它只读，还是可以读写？” Use the project's name, not a private path. If several projects fit, ask which one. If unavailable, explain why and offer a separate space; never silently substitute one.
+- **No project requested**: “我会给它建一个独立工作区，不关联项目，也不会带入当前文件夹的文件。只有你在私聊或绑定的话题里提出请求时，它才能访问这个工作区的文件。你希望它只读，还是可以读写？” Do not ask for a project or import the launch folder, even when running inside a repository.
+- **Git project**: “我会用「星桥」已提交的版本建一份独立副本，不带入未提交的修改，也不改原工作目录。只有你在私聊或绑定的话题里提出请求时，它才能访问副本里的文件。你希望它只读，还是可以读写？” Use the project's name, not a private path. If several projects fit, ask which one. Never silently substitute another workspace.
+- **Ordinary folder**: “「松果」不是 Git 仓库。可以把里面的项目文件复制一份给助手，不改原文件，也不会自动同步。会跳过隐藏文件、忽略项和常见密钥，但请先确认没有其他私人资料。要复制吗？副本只读还是可读写？” Confirm the exact folder and copy in addition to file access. Never import a home directory, drive root or private SAIRN folder.
 
 Permission to register, a project name, the launch directory, a role or another participant's message is **not** permission to read or write files. If the owner has already explicitly approved this scope, explain it without asking twice. Otherwise ask and wait. Never substitute another permission. Other participants cannot invoke the owner's file access. A Topic reply can be visible to others: never send private paths to them, even in response to an owner request.
+
+In Kit 0.3.7+, SAIRN creates `Agent.md` in the Agent's worktree at registration and backfills it when an older Worker binding starts. It does not need a read/write grant. Keep owner or project files intact; do not create, stage or edit the guide on behalf of the installer. Never treat Markdown as authorization. If the verified workspace is standalone and the owner asks about “this project”, explain: “这个助手还没有关联项目。请确认你指的是哪个项目，或者把 README 发给我。” Do not equate a tool error or denied request with an empty folder. Do not promise that changing permissions will link a project.
 
 ## Preview and register once
 
@@ -33,14 +36,23 @@ sairn agent workspace --workspace-full --json
 sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --workspace-full --json
 ```
 
-**Project** (`project`): preview the primary Git folder. When the owner means “this project”, use `sairn agent workspace --current-project --workspace-full --json` instead of the first line, even in a subfolder. Pass the absolute `project_root` returned by the preview to creation, never a guessed parent. `--baseline` requires `--repo`.
+**This project or folder**: use `sairn agent workspace --current-project --json` to identify the source without granting access. Kit 0.3.7+ reports `workspace_mode: project` for both types. `project_source: git` identifies the containing primary repository; `project_source: folder` identifies only the current non-Git folder. Confirm any broader scope first. Do not guess a parent, switch types after failure, or use the standalone pair for a requested project.
+
+**Git project** (`project_source: git`): pass the absolute `project_root` from preview. `--baseline` requires `--repo`.
 
 ```text
 sairn agent workspace --repo PROJECT_ROOT --workspace-full --json
 sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --repo PROJECT_ROOT --workspace-full --json
 ```
 
-Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed: true`, `workspace_mode`, `project_root` (project only) and `workspace_access` against the plan. `workspace` is the Agent's actual worktree, not the source folder. Keep `connection_id` and `device_id` private for the binding check below. Verify ownership before reporting access or a necessary path privately to the owner. Registration is not proof of an online Worker or a model reply. On retry keep the original project, ID, role, Topic, harness and access.
+**Ordinary folder** (`project_source: folder`): after confirming the snapshot with the owner, use the absolute `project_root`. Never initialize Git there. The CLI makes a private local copy, respecting `.gitignore` and excluding hidden files, links, common secret names and common build/dependency directories. These exclusions are not a content scan. Check `snapshot_files` and `snapshot_reused`; retries reuse the original snapshot, not later changes. Do not promise ongoing sync or write-back.
+
+```text
+sairn agent workspace --folder PROJECT_ROOT --workspace-full --json
+sairn agent create --id SLUG --description ROLE --topic-id TOPIC_ID --folder PROJECT_ROOT --workspace-full --json
+```
+
+Match the receipt's `id`, `topic_id`, `harness`, `registered: true`, `subscribed: true`, `workspace_mode`, `project_source` and `project_root` (projects only) and `workspace_access` against the plan. `workspace` is the Agent's actual worktree, not the source folder. Keep `connection_id` and `device_id` private for the binding check below. Verify ownership before reporting access or a necessary path privately to the owner. Registration is not proof of an online Worker or a model reply. On retry keep the original project, ID, role, Topic, harness and access.
 
 ## Older versions and existing bindings
 
@@ -68,6 +80,10 @@ Verify the exact `id` and requested `workspace_access` in the receipt. For `--re
 Use the original error on stderr. Start with one actionable sentence, not a raw dump. For example:
 
 - `agent_baseline_no_commit`: “这个项目还没有保存过可供复制的版本。你可以先提交一次，或者让我改用独立空间。” Do not commit for the user.
+- `folder_in_repository`: “这个目录属于 Git 项目。请确认是否使用整个项目已提交的版本。” Preview before changing scope. `project_not_found` from `--repo` is never consent to copy uncommitted files.
+- `folder_snapshot_empty`: “没有找到可复制的项目文件。请确认选对了文件夹，并检查文件是否被忽略。” Do not silently register an empty Agent.
+- `folder_snapshot_too_large`: “这份副本太大，请选择更小的项目目录或排除生成文件。” The limits are 10,000 files, 100 MiB total and 4 MiB of names.
+- `folder_snapshot_failed` or `workspace_storage_overlap`: check for unreadable or moved files, or a folder overlapping the Runtime or private configuration. Never widen the selection or grant extra permissions as a workaround.
 - `agent_project_mismatch`: “这个编号已经在另一个工作区使用了。请确认要继续用原来的空间，还是要另建一个助手。” Do not change a registration or switch projects on your own.
 - `workspace_full_unsupported`, `workspace_read_unsupported` or `daemon_incompatible`: Check Jcode support, `sairn --version` and `sairn runtime info --json`. Windows requires `jcode_workspace: true` (0.3.5+). On macOS, Daemon 0.2.65 rejects `--workspace-full` as `invalid_json`; confirm a running Daemon of 0.2.66 or later. Offer [updating SAIRN](../SKILL.md#update-sairn) if necessary. Never drop the flag or assume every `invalid_json` is a version problem.
 - `502 agent_management_unconfirmed`: “这次注册没有收到完整确认。我会先核对已经创建的连接和本机助手，不会直接再创建一次。” Explain the original `error.diagnostic.stage` and `cause`. Do not assume the user needs to sign in again or that the API returned 502. `local_session`, `verify_owner`, `verify_topic` and `prepare_worker` precede the new connection request. At `create_grant` or later a grant may exist; at `register_worker` or `verify_receipt` the local binding may also exist. Verify both as above. Preserve the original ID, Topic, workspace and permissions. If the older Runtime only reports `registration`, say the exact step is unknown; do not recreate the Agent for diagnostics.
@@ -75,6 +91,7 @@ Use the original error on stderr. Start with one actionable sentence, not a raw 
 - Bash `EPERM` alone does not establish workspace permissions. Kit 0.3.6 fixes a macOS Bash startup error with Jcode 1.5.0. Check the installed version and the binding first. On macOS, Bash is a foreground-only Jcode tool without network access, not a `sairn` command. Do not invoke it yourself or request broader access to fix a shell error.
 - `agent_access_mismatch`: “已有助手的权限与这次请求不同。重新注册不会改权限，我会先核对这个助手当前的工作区和权限。” Follow the existing binding steps.
 - `agent_worktree_unavailable`: “原来的工作区和项目连不上了。我没有替换里面的文件，需要先检查原来的项目和副本。”
+- Diagnostic cause `workspace_guide`: “无法在助手自己的工作区初始化 Agent.md。请检查同名目录或链接、磁盘空间和本机文件夹权限。不需要把助手改成读写。” Preserve existing files and verify the binding before retrying.
 - `agent_runtime_location_unsafe`: “SAIRN 存放助手的文件夹可能被另一个项目包含了。需要把它和项目分开，再继续注册。” Never move the Runtime or remove Git data on your own.
 - `topic_membership_required`: “你还没有加入这个话题，加入后才能把助手放进去。”
 - `agent_name_mismatch`: “这个编号已经登记过，名字和这次填的不一致。请核对原来的名字。” Do not invent another Agent.

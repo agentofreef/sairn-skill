@@ -1309,12 +1309,25 @@ fn workspace_preview_only_discovers_the_current_project_on_request() {
             plan["workspace_summary"]
                 .as_str()
                 .unwrap()
+                .contains("Agent.md")
+        );
+        assert!(
+            plan["workspace_summary"]
+                .as_str()
+                .unwrap()
                 .contains("No files")
         );
     }
     let plan = stdout_json(preview(&nested, &["--current-project"]));
     assert_eq!(plan["project_root"], json!(project));
     assert_eq!(plan["workspace_mode"], "project");
+    assert_eq!(plan["project_source"], "git");
+    assert!(
+        plan["workspace_summary"]
+            .as_str()
+            .unwrap()
+            .contains("Agent.md")
+    );
     assert!(
         plan["workspace_summary"]
             .as_str()
@@ -1342,6 +1355,72 @@ fn workspace_preview_only_discovers_the_current_project_on_request() {
         2,
         "project_not_primary",
     );
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
+}
+
+#[test]
+fn folder_preview_discovers_only_an_explicit_project_and_never_imports_it() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let folder = home.join("读书笔记");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("README.md"), "松果").unwrap();
+    let preview = |flags: &[&str]| {
+        fixture
+            .command(&["agent", "workspace", "--json"])
+            .current_dir(&folder)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let plan = stdout_json(preview(&["--current-project"]));
+    assert_eq!(plan["workspace_mode"], "project");
+    assert_eq!(plan["project_root"], json!(folder.canonicalize().unwrap()));
+    assert_eq!(plan["project_source"], "folder");
+    assert_eq!(plan["workspace_access_required"], true);
+    assert!(
+        plan["workspace_summary"]
+            .as_str()
+            .unwrap()
+            .contains("snapshot")
+    );
+    assert_eq!(plan, stdout_json(preview(&["--folder", "."])));
+    assert_eq!(stdout_json(preview(&[]))["workspace_mode"], "standalone");
+    error_json(preview(&["--repo", "."]), 2, "project_not_found");
+    error_json(
+        preview(&["--folder", ".", "--current-project"]),
+        2,
+        "invalid_usage",
+    );
+    for flags in [["--folder", "/"], ["--folder", ".."]] {
+        error_json(preview(&flags), 2, "project_too_broad");
+    }
+    for flags in [
+        &["--folder", ".", "--repo", "."][..],
+        &["--folder", ".", "--baseline", "main"],
+        &["--folder", "."],
+    ] {
+        let mut command = fixture.command(CREATE_AGENT);
+        if flags.len() > 2 {
+            command.arg("--workspace-read");
+        }
+        error_json(
+            command.current_dir(&folder).args(flags).output().unwrap(),
+            2,
+            "invalid_usage",
+        );
+    }
+    let repo = fixture_project(&fixture);
+    fs::create_dir(repo.join("nested")).unwrap();
+    for path in [repo, home.join("project/nested")] {
+        error_json(
+            preview(&["--folder", path.to_str().unwrap()]),
+            2,
+            "folder_in_repository",
+        );
+    }
+    assert!(!folder.join(".git").exists());
     assert!(!home.join("config/agent-repositories").exists());
     fixture.no_connection();
 }
@@ -1715,6 +1794,182 @@ fn standalone_enrollment_uses_a_private_empty_baseline_and_preserves_it_on_retry
 }
 
 #[test]
+fn folder_enrollment_imports_a_private_snapshot_once_and_preserves_the_source() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let home = fixture.root.path();
+    let folder = home.join("书单 project");
+    fs::create_dir_all(folder.join("src")).unwrap();
+    fs::write(folder.join("README.md"), "松果").unwrap();
+    fs::write(folder.join("src/索引.js"), "indexNotesByTag()").unwrap();
+    fs::write(folder.join(".gitignore"), "ignored.txt\n").unwrap();
+    for name in [
+        ".env",
+        "src/.private",
+        "key.pem",
+        "credentials.json",
+        "ignored.txt",
+        "jcode.env",
+        "auth-local.txt",
+    ] {
+        fs::write(folder.join(name), "not shared").unwrap();
+    }
+    fs::create_dir(folder.join("node_modules")).unwrap();
+    fs::write(folder.join("node_modules/dependency.js"), "not shared").unwrap();
+    fs::write(home.join("private.txt"), "outside").unwrap();
+    symlink(home.join("private.txt"), folder.join("link")).unwrap();
+    symlink(home, folder.join("ancestor")).unwrap();
+    fs::hard_link(home.join("private.txt"), folder.join("hardlink")).unwrap();
+    fs::rename(fixture_project(&fixture), folder.join("nested")).unwrap();
+    fs::write(folder.join("nested/private.txt"), "not shared").unwrap();
+    let create = |source: &std::path::Path| {
+        let mut command = fixture.create_read_agent();
+        command
+            .current_dir(source)
+            .args(["--folder", ".", "--jcode-env-file"])
+            .arg(folder.join("auth-local.txt"));
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.managed_owner(HUMAN);
+        (child, peer)
+    };
+    let mut first = None;
+    for reused in [false, true] {
+        let (child, mut peer) = create(&folder);
+        let request = peer.request("POST", "/local/v1/managed-agents/create");
+        let submitted: Value = serde_json::from_slice(&request.body).unwrap();
+        let fields = &submitted["options"];
+        assert_eq!(fields["baseline"], "main");
+        assert_eq!(fields["workspaceRead"], true);
+        let repo = PathBuf::from(fields["repo"].as_str().unwrap());
+        assert!(
+            repo.starts_with(
+                home.canonicalize()
+                    .unwrap()
+                    .join("config/agent-repositories")
+            )
+        );
+        ipc::private_dir(&repo, false).unwrap();
+        let tree = Command::new("/usr/bin/git")
+            .env_clear()
+            .current_dir(&repo)
+            .args(["ls-tree", "-r", "-z", "--name-only", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(tree.status.success());
+        assert_eq!(tree.stdout, "README.md\0src/索引.js\0".as_bytes());
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "松果");
+        assert_eq!(
+            fs::read_to_string(repo.join("src/索引.js")).unwrap(),
+            "indexNotesByTag()"
+        );
+        let fingerprint = (
+            repo.clone(),
+            fs::read(repo.join(".git/refs/heads/main")).unwrap(),
+        );
+        assert_eq!(
+            *first.get_or_insert_with(|| fingerprint.clone()),
+            fingerprint
+        );
+        peer.json(
+            "200 OK",
+            Some("human"),
+            jcode_receipt(&fixture, "workspace-read"),
+        );
+        peer.done();
+        let receipt = stdout_json(child.wait_with_output().unwrap());
+        assert_eq!(receipt["workspace_mode"], "project");
+        assert_eq!(receipt["project_source"], "folder");
+        assert_eq!(receipt["snapshot_files"], 2);
+        assert_eq!(receipt["snapshot_reused"], reused);
+        assert_eq!(
+            receipt["project_root"],
+            json!(folder.canonicalize().unwrap())
+        );
+        assert!(!folder.join(".git").exists());
+        assert!(!folder.join("Agent.md").exists());
+        fs::write(folder.join("README.md"), "newer").unwrap();
+    }
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    let (child, mut peer) = create(&other);
+    peer.done();
+    error_json(
+        child.wait_with_output().unwrap(),
+        2,
+        "agent_project_mismatch",
+    );
+    let repo = first.unwrap().0;
+    fs::remove_file(repo.join(".git/refs/heads/main")).unwrap();
+    let (child, mut peer) = create(&folder);
+    peer.done();
+    error_json(
+        child.wait_with_output().unwrap(),
+        1,
+        "workspace_baseline_changed",
+    );
+    fixture.no_connection();
+}
+
+#[test]
+fn folder_enrollment_rejects_unapproved_empty_oversize_and_private_sources_before_registration() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let folder = home.join("plain");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(".env"), "not for import").unwrap();
+    let mut command = fixture.create_read_agent();
+    command.arg("--folder").arg(&folder);
+    error_json(command.output().unwrap(), 3, "unauthenticated");
+    fixture.session(BASE, HUMAN, FUTURE);
+    let (child, mut peer) = fixture.connect(&mut command);
+    peer.managed_info();
+    peer.managed_owner_request(HUMAN);
+    peer.json(
+        "200 OK",
+        Some("human"),
+        json!({"actor":{"type":"human","id":CONNECTION}}),
+    );
+    peer.done();
+    error_json(child.wait_with_output().unwrap(), 4, "actor_mismatch");
+    assert!(!home.join("config/agent-repositories").exists());
+    let rejected = |source: &std::path::Path, code| {
+        let mut command = fixture.create_read_agent();
+        command.arg("--folder").arg(source);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.managed_owner(HUMAN);
+        peer.done();
+        let failure = error_json(child.wait_with_output().unwrap(), 2, code);
+        let diagnostic = &failure["error"]["diagnostic"];
+        assert_eq!(diagnostic["workspace_mode"], "project");
+        assert_eq!(diagnostic["stage"], "prepare_workspace");
+        assert!(!failure.to_string().contains(home.to_str().unwrap()));
+    };
+    rejected(&home.join("config"), "workspace_storage_overlap");
+    rejected(&home.join("runtime"), "workspace_storage_overlap");
+    rejected(&folder, "folder_snapshot_empty");
+    fs::write(
+        folder.join("README.md"),
+        "partial snapshots are not allowed",
+    )
+    .unwrap();
+    fs::File::create(folder.join("too-large.txt"))
+        .unwrap()
+        .set_len(101 * 1024 * 1024)
+        .unwrap();
+    rejected(&folder, "folder_snapshot_too_large");
+    assert_eq!(
+        fs::read_dir(home.join("config/agent-repositories"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!folder.join(".git").exists());
+    fixture.no_connection();
+}
+
+#[test]
 fn enrollment_does_not_create_a_workspace_without_a_verified_operator_or_in_an_invalid_project() {
     let fixture = Fixture::new();
     let home = fixture.root.path();
@@ -1903,9 +2158,10 @@ fn managed_agent_create_defaults_to_native_jcode_and_sends_only_paths() {
         let output = stdout_json(child.wait_with_output().unwrap());
         let mut expected = receipt.clone();
         expected["workspace_mode"] = json!("project");
+        expected["project_source"] = json!("git");
         expected["project_root"] = json!(repo);
         expected["workspace_summary"] = json!(
-            "Separate copy of the project's committed files. The Agent may read files here only for the owner's requests in a private DM or the bound Topic. It cannot edit them."
+            "Separate copy of the project's committed files. SAIRN adds Agent.md in this copy only if missing. The Agent may read files here only for the owner's requests in a private DM or the bound Topic. It cannot edit them."
         );
         assert_eq!(output, expected);
     }

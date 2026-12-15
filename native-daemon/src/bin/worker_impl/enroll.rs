@@ -397,6 +397,10 @@ pub(crate) fn manage(
                     &state, &checkout, &marker, &configs, pending, true, deadline,
                 )?;
             } else {
+                let _turn = state
+                    .turn_lock(alias)
+                    .map_err(|_| SetError::Unconfirmed(RegistrationCause::RegistryBusy))?;
+                ensure_guide(&checkout, record)?;
                 confirm_existing_enrollment(&state, &marker)?;
             }
             return Ok(configured(
@@ -529,6 +533,7 @@ fn complete_enrollment(
         worker_worktree::prepare(repo, baseline, checkout, branch)
             .map_err(|_| SetError::Unconfirmed(RegistrationCause::GitWorktreeCreate))?;
     }
+    ensure_guide(checkout, record)?;
     if !state
         .write_before(c"managed-agents.json", &configs, Some(deadline))
         .map_err(|_| SetError::State)?
@@ -537,6 +542,12 @@ fn complete_enrollment(
     }
     let _ = state.write(marker, &Value::Null);
     Ok(())
+}
+
+fn ensure_guide(checkout: &Path, record: &Value) -> Result<(), SetError> {
+    let profile = registry::workspace_profile(record).map_err(|_| SetError::Invalid)?;
+    worker_worktree::guide::ensure(checkout, &profile)
+        .map_err(|_| SetError::Unconfirmed(RegistrationCause::WorkspaceGuide))
 }
 
 fn confirm_existing_enrollment(state: &State, marker: &CStr) -> Result<(), SetError> {
@@ -1019,6 +1030,13 @@ pub(super) mod tests {
         assert!(registry::configs(&directory).unwrap().is_empty());
         let receipt = full("add").unwrap();
         assert_eq!(receipt["workspaceAccess"], "workspace-full");
+        let guide = directory.join("worktree-calendar/Agent.md");
+        let document = fs::read_to_string(&guide).unwrap();
+        for detail in ["calendar", "Answer questions", "项目副本", "读写"] {
+            assert!(document.contains(detail), "missing {detail}");
+        }
+        assert!(!document.contains(root.to_str().unwrap()));
+        assert!(!repo.join("Agent.md").exists());
         assert_eq!(
             receipt["workspace"],
             json!(directory.join("worktree-calendar"))
@@ -1046,6 +1064,21 @@ pub(super) mod tests {
             assert_eq!(full("add").unwrap(), receipt);
             assert_eq!(registry::configs(&directory).unwrap(), configs);
         }
+        let backfill = || {
+            let local = crate::local::Local::claim(&directory, &base, CONNECTION).unwrap();
+            local.backfill_guide().unwrap();
+            fs::read_to_string(&guide).unwrap()
+        };
+        fs::remove_file(&guide).unwrap();
+        fs::create_dir(&guide).unwrap();
+        assert_eq!(
+            full("add"),
+            Err(SetError::Unconfirmed(RegistrationCause::WorkspaceGuide))
+        );
+        assert!(guide.is_dir());
+        assert_eq!(registry::configs(&directory).unwrap(), configs);
+        fs::remove_dir(&guide).unwrap();
+        assert_eq!(backfill(), document);
         let target = json!({"id":"calendar","connectionId":CONNECTION,"expectedRevision":0});
         management::access(
             &directory,
@@ -1057,6 +1090,9 @@ pub(super) mod tests {
         )
         .unwrap();
         let downgraded = registry::configs(&directory).unwrap();
+        assert!(backfill().contains("只读"));
+        fs::write(&guide, "owner notes").unwrap();
+        assert_eq!(backfill(), "owner notes");
         assert!(downgraded[0].get("workspaceFull").is_none());
         for action in ["prepare", "add"] {
             assert_eq!(full(action), Err(Enrollment(Rejection::AccessMismatch)));

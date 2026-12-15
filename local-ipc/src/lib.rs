@@ -70,6 +70,7 @@ pub enum RegistrationCause {
     GitWorktree,
     GitWorktreeCreate,
     GitWorktreeVerify,
+    WorkspaceGuide,
 }
 
 mod registration;
@@ -214,6 +215,10 @@ pub fn digest(value: &str) -> String {
 
 pub fn standalone_repo_key(base: &str, owner: &str, topic: &str, slug: &str) -> String {
     digest(&format!("{base}\0{owner}\0{topic}\0{slug}"))[..32].to_owned()
+}
+
+pub fn folder_repo_key(base: &str, owner: &str, topic: &str, slug: &str) -> String {
+    format!("folder-{}", standalone_repo_key(base, owner, topic, slug))
 }
 
 pub fn actor_kind(token: &str) -> Option<&'static str> {

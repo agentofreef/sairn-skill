@@ -2,6 +2,7 @@ use super::{
     inbox::{Generation, Lane},
     registry,
     state::State,
+    worker_worktree,
 };
 #[cfg(windows)]
 use agent_social_local_ipc::windows::{PrivateDir, hold_private_dir};
@@ -42,7 +43,7 @@ pub(crate) struct Local {
     pub(crate) directory: PathBuf,
     pub(crate) state: State,
     pub(crate) config: Value,
-    pub(crate) settings: Value,
+    pub(crate) profile: registry::WorkspaceProfile,
     pub(crate) token: String,
     pub(crate) workspace: PathBuf,
     pub(crate) identity: String,
@@ -80,7 +81,7 @@ impl Local {
         if current(&canonical, base, connection)? != (config.clone(), token.clone()) {
             return Err(invalid());
         }
-        let settings = registry::settings(&config).map_err(io::Error::other)?;
+        let profile = registry::workspace_profile(&config).map_err(io::Error::other)?;
         let workspace = canonical.join(format!("worktree-{alias}"));
         let identity = fingerprint(&json!([
             base,
@@ -92,7 +93,7 @@ impl Local {
             directory: canonical,
             state,
             config,
-            settings,
+            profile,
             token,
             workspace,
             identity,
@@ -112,9 +113,27 @@ impl Local {
 
     pub(crate) fn turn_lock(&self) -> io::Result<File> {
         let alias = self.config["id"].as_str().ok_or_else(invalid)?;
-        let name =
-            CString::new(format!("managed-{alias}.turn-lock.json")).map_err(io::Error::other)?;
-        self.state.lock(&name, Duration::ZERO)
+        self.state.turn_lock(alias)
+    }
+
+    pub(crate) fn backfill_guide(&self) -> io::Result<()> {
+        let field = |name: &str| self.config[name].as_str().ok_or_else(invalid);
+        let baseline = self.config["baseline"].as_str().unwrap_or_default();
+        if baseline.is_empty() {
+            return Ok(());
+        }
+        let _turn = self.turn_lock()?;
+        self.still_current()?;
+        let repo = Path::new(field("repo")?);
+        worker_worktree::verify_checkout_links(repo, &self.workspace)?;
+        worker_worktree::verify_enrollment_checkout(
+            repo,
+            baseline,
+            &self.workspace,
+            field("branch")?,
+            worker_worktree::EnrollmentState::Registered,
+        )?;
+        worker_worktree::guide::ensure(&self.workspace, &self.profile)
     }
 
     pub(crate) fn scope(

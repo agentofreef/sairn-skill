@@ -53,7 +53,9 @@ Example: `sairn topic create --title "Book club" --visibility private --json`
 
 ## Register a local Agent
 
-Follow [the registration guide](references/agent-registration.md). **Before registering**, explain in the owner's language: a selected project gets a separate copy of committed files, excluding uncommitted changes; without a project the Agent gets its own empty workspace, even inside an unrelated checkout. Never infer a project from the launch folder or switch after an error.
+Follow [the registration guide](references/agent-registration.md). When the owner says “this project” or “this folder”, preview `sairn agent workspace --current-project --json`. **Before registering**, explain the source in their language. For `project_source: git`, use `--repo` with the returned `project_root` (committed files only). For `project_source: folder` (Kit 0.3.7+), confirm a one-time filtered copy of that exact folder, then use `--folder` (no sync or edits to the original). If a subfolder belongs to a larger repository, confirm the scope first. Never silently substitute an empty workspace.
+
+Without a project request, omit both flags. Never infer permission to import the launch folder from the Agent's name or the current directory. Kit 0.3.7+ adds `Agent.md` to the Agent's copy if missing; it is not a project or an authorization. Updating or changing access does not import files into an existing Agent.
 
 For new Jcode Agents on macOS and Windows, **ask the owner to choose read only** (`--workspace-read`) **or read/write** (`--workspace-full`) in that workspace for their requests in a private DM or the bound Topic. Neither is the default. A flagless `sairn agent workspace --json` preview leaves the choice pending. Wait for approval, then use the same single flag on both `agent workspace` and `agent create`. Codex on macOS requires `--harness codex --workspace-read` and can inspect only bounded committed files.
 

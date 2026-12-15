@@ -2,10 +2,15 @@ use super::{Error, Options, Path, PathBuf, Result, Value, env, ipc, json};
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
 
+mod snapshot;
+
 pub(super) const HELP: &str =
-    "Without --repo, use a separate, empty workspace. No files from this folder are included.
-For a project, use --repo DIR with its main Git folder. Only committed files are copied. --baseline requires --repo.
-Preview without registering: sairn agent workspace [--current-project | --repo DIR] [--workspace-read | --workspace-full] --json
+    "Without --repo or --folder, use a separate workspace with Agent.md and no linked project. No files from this folder are included.
+SAIRN creates Agent.md only in the Agent's worktree when missing. Existing documents and file permissions are preserved.
+For Git, use --repo DIR with its main folder. Only committed files are copied. --baseline requires --repo.
+For an explicitly approved non-Git folder, use --folder DIR. This takes a one-time local snapshot, not a live sync. Retries reuse the first snapshot.
+Review the folder first: hidden, ignored, linked and common secret files are skipped, but other files may contain private data. Limit: 10,000 files, 100 MiB.
+Preview without registering: sairn agent workspace [--current-project | --repo DIR | --folder DIR] [--workspace-read | --workspace-full] --json
 Jcode uses device model settings unless --jcode-env-file pins a private file.
 By default, a participant or another Agent can request a reply with request_reply_from set to this connection ID; no additional Topic setup is needed.
 Plain @name text does not count. A reply request does not grant file or command access.
@@ -18,7 +23,7 @@ newMessages=direct-only excludes Topic replies. replyPolicy=disabled stops all a
 Changing reply settings does not grant file or command access.";
 
 pub(super) const ACCESS_HELP: &str =
-    "On macOS and Windows, agent create requires exactly one owner-authorized file permission, with or without --repo:
+    "On macOS and Windows, agent create requires exactly one owner-authorized file permission, with or without a project:
   --workspace-read  Read files without edits. Codex can only inspect bounded committed files.
   --workspace-full  Read and write files in the Agent's own worktree (Jcode on macOS or Windows).
 Preview may omit both flags to leave the choice pending. Registration never changes an existing Agent's access.
@@ -82,8 +87,21 @@ pub(super) fn change_mode(options: &Options<'_>) -> Result<&'static str> {
     Ok(access.name())
 }
 
+pub(super) enum Project {
+    Git(PathBuf),
+    Folder(PathBuf),
+}
+
+impl Project {
+    pub(super) fn root(&self) -> &Path {
+        match self {
+            Self::Git(root) | Self::Folder(root) => root,
+        }
+    }
+}
+
 pub(super) struct Plan {
-    pub(super) project: Option<PathBuf>,
+    pub(super) project: Option<Project>,
     pub(super) harness: &'static str,
     access: Option<Access>,
 }
@@ -124,22 +142,8 @@ impl Plan {
                 "--workspace-full requires Jcode on macOS or Windows. Codex supports only --workspace-read for bounded committed-file inspection.",
             ));
         }
-        let project = match (options.get("repo"), options.contains_key("current-project")) {
-            (Some(_), true) => {
-                return Err(Error::usage(
-                    "Choose --current-project or --repo, not both.",
-                ));
-            }
-            (Some(directory), false) => {
-                if directory.trim().is_empty() {
-                    return Err(Error::usage("--repo needs a project folder."));
-                }
-                Some(project_root(Path::new(directory), false)?)
-            }
-            (None, true) => Some(project_root(Path::new("."), true)?),
-            (None, false) => None,
-        };
-        if project.is_none() && options.contains_key("baseline") {
+        let project = select_project(options)?;
+        if !matches!(project, Some(Project::Git(_))) && options.contains_key("baseline") {
             return Err(Error::usage(
                 "--baseline requires a project selected with --repo.",
             ));
@@ -187,10 +191,16 @@ impl Plan {
     }
 
     pub(super) fn summary(&self) -> String {
-        let source = if self.project.is_some() {
-            "Separate copy of the project's committed files."
-        } else {
-            "Separate empty workspace. No files from this folder are included."
+        let source = match &self.project {
+            Some(Project::Git(_)) => {
+                "Separate copy of the project's committed files. SAIRN adds Agent.md in this copy only if missing."
+            }
+            Some(Project::Folder(_)) => {
+                "One-time snapshot of the approved folder. No sync or writes to the original. Hidden, ignored, linked and common secret files are excluded; check for other private data before sharing. SAIRN adds Agent.md in this copy only if missing."
+            }
+            None => {
+                "Separate workspace with Agent.md and no linked project. No files from this folder are included."
+            }
         };
         let permission = match self.access {
             None => self.pending_message(),
@@ -228,13 +238,35 @@ impl Plan {
         } else {
             "standalone"
         });
-        if let Some(root) = &self.project {
-            value["project_root"] = json!(root);
+        if let Some(project) = &self.project {
+            value["project_root"] = json!(project.root());
+            value["project_source"] = json!(match project {
+                Project::Git(_) => "git",
+                Project::Folder(_) => "folder",
+            });
         }
     }
 }
 
-fn project_root(directory: &Path, discover: bool) -> Result<PathBuf> {
+fn select_project(options: &Options<'_>) -> Result<Option<Project>> {
+    let (directory, discover, folder) = match (
+        options.get("repo"),
+        options.get("folder"),
+        options.contains_key("current-project"),
+    ) {
+        (None, None, false) => return Ok(None),
+        (None, None, true) => (".", true, false),
+        (Some(path), None, false) => (*path, false, false),
+        (None, Some(path), false) => (*path, true, true),
+        _ => {
+            return Err(Error::usage(
+                "Choose only one project source: --current-project, --repo or --folder.",
+            ));
+        }
+    };
+    if directory.trim().is_empty() {
+        return Err(Error::usage("Supply a nonempty project folder."));
+    }
     let inaccessible = || {
         Error::new(
             2,
@@ -242,7 +274,9 @@ fn project_root(directory: &Path, discover: bool) -> Result<PathBuf> {
             "The project folder is missing or cannot be opened. Check its location and permissions.",
         )
     };
-    let start = directory.canonicalize().map_err(|_| inaccessible())?;
+    let start = Path::new(directory)
+        .canonicalize()
+        .map_err(|_| inaccessible())?;
     if !start.is_dir()
         || start
             .to_str()
@@ -259,11 +293,20 @@ fn project_root(directory: &Path, discover: bool) -> Result<PathBuf> {
             return Err(Error::new(
                 2,
                 "project_too_broad",
-                "A home folder or drive root cannot be used as a project. Choose a specific project or omit --repo for a separate workspace.",
+                "A home folder or drive root cannot be used as a project. Choose a specific project or omit both --repo and --folder for a separate workspace.",
             ));
         }
         match root.join(".git").symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() => return Ok(root.to_owned()),
+            Ok(metadata) if metadata.is_dir() => {
+                if folder {
+                    return Err(Error::new(
+                        2,
+                        "folder_in_repository",
+                        "This folder belongs to a Git project. Preview it with --current-project and use --repo with the primary folder. No files were imported.",
+                    ));
+                }
+                return Ok(Some(Project::Git(root.to_owned())));
+            }
             Ok(_) => {
                 return Err(Error::new(
                     2,
@@ -276,10 +319,13 @@ fn project_root(directory: &Path, discover: bool) -> Result<PathBuf> {
             Err(_) => return Err(inaccessible()),
         }
     }
+    if discover {
+        return Ok(Some(Project::Folder(start)));
+    }
     Err(Error::new(
         2,
         "project_not_found",
-        "No Git project was found here. Choose the project's main folder or omit --repo to start separately. No files were changed.",
+        "No Git project was found here. Choose its primary folder or, for an approved non-Git snapshot, preview --folder DIR. No files were changed.",
     ))
 }
 
@@ -330,8 +376,9 @@ fn git_program() -> Result<Command> {
     Ok(command)
 }
 
-fn git(repo: &Path, arguments: &[&str], failure: fn() -> Error) -> Result<()> {
-    let output = git_program()?
+fn git_command(repo: &Path) -> Result<Command> {
+    let mut command = git_program()?;
+    command
         .current_dir(repo)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -351,7 +398,12 @@ fn git(repo: &Path, arguments: &[&str], failure: fn() -> Error) -> Result<()> {
             "protocol.allow=never",
             "-c",
             "maintenance.auto=false",
-        ])
+        ]);
+    Ok(command)
+}
+
+fn git(repo: &Path, arguments: &[&str], failure: fn() -> Error) -> Result<()> {
+    let output = git_command(repo)?
         .args(arguments)
         .output()
         .map_err(|_| git_missing())?;
@@ -369,13 +421,18 @@ fn invalid_source() -> Error {
     )
 }
 
-pub(super) fn standalone(
+pub(super) struct PrivateRepository {
+    pub(super) path: PathBuf,
+    pub(super) snapshot: Option<(usize, bool)>,
+}
+
+pub(super) fn private_repository(
     base: &str,
     owner: &str,
-    topic: &str,
-    slug: &str,
+    options: &Options<'_>,
     runtime: &Path,
-) -> Result<PathBuf> {
+    folder: Option<&Path>,
+) -> Result<PrivateRepository> {
     let config = env::var_os("AGENT_SOCIAL_CONFIG_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -383,11 +440,12 @@ pub(super) fn standalone(
         .filter(|path| path.is_absolute() && path.parent().is_some())
         .ok_or_else(storage_error)?;
     ipc::private_dir(&config, false).map_err(|_| storage_error())?;
-    let parent = config
-        .canonicalize()
-        .map_err(|_| storage_error())?
-        .join("agent-repositories");
+    let config = config.canonicalize().map_err(|_| storage_error())?;
+    let parent = config.join("agent-repositories");
     let runtime = runtime.canonicalize().map_err(|_| storage_error())?;
+    if let Some(folder) = folder {
+        snapshot::check_location(folder, &config, &runtime)?;
+    }
     if parent.starts_with(&runtime) || runtime.starts_with(&parent) {
         return Err(Error::new(
             2,
@@ -396,7 +454,13 @@ pub(super) fn standalone(
         ));
     }
     ipc::private_dir(&parent, true).map_err(|_| storage_error())?;
-    let repo = parent.join(ipc::standalone_repo_key(base, owner, topic, slug));
+    let key = if folder.is_some() {
+        ipc::folder_repo_key
+    } else {
+        ipc::standalone_repo_key
+    };
+    let repo = parent.join(key(base, owner, options["topic-id"], options["id"]));
+    let mut reused = true;
     match repo.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let staging = tempfile::Builder::new()
@@ -405,6 +469,10 @@ pub(super) fn standalone(
                 .map_err(|_| storage_error())?;
             let source = staging.path().join("source");
             ipc::private_dir(&source, true).map_err(|_| storage_error())?;
+            #[cfg(windows)]
+            if folder.is_some() {
+                ipc::private_dir(&source.join(".git"), true).map_err(|_| storage_error())?;
+            }
             git(
                 &source,
                 &["init", "--quiet", "--template=", "--initial-branch=main"],
@@ -416,6 +484,9 @@ pub(super) fn standalone(
                     )
                 },
             )?;
+            let snapshot = folder
+                .map(|folder| snapshot::stage(&source, folder, options))
+                .transpose()?;
             git(
                 &source,
                 &[
@@ -428,17 +499,25 @@ pub(super) fn standalone(
                     "--allow-empty",
                     "--no-gpg-sign",
                     "-m",
-                    "Start a separate SAIRN workspace",
+                    if folder.is_some() {
+                        "Start from a SAIRN folder snapshot"
+                    } else {
+                        "Start a separate SAIRN workspace"
+                    },
                 ],
                 || {
                     Error::new(
                         1,
                         "workspace_commit_failed",
-                        "Git could not save the empty starting point. Check available disk space and retry.",
+                        "Git could not save the workspace starting point. Check available disk space and retry.",
                     )
                 },
             )?;
-            if std::fs::rename(&source, &repo).is_err() && !repo.is_dir() {
+            if let Some(snapshot) = snapshot {
+                snapshot.save(&source)?;
+            }
+            reused = std::fs::rename(&source, &repo).is_err();
+            if reused && !repo.is_dir() {
                 return Err(storage_error());
             }
         }
@@ -453,10 +532,18 @@ pub(super) fn standalone(
     {
         return Err(invalid_source());
     }
-    git(
-        &repo,
-        &["ls-tree", "--name-only", "refs/heads/main"],
-        invalid_source,
-    )?;
-    repo.canonicalize().map_err(|_| storage_error())
+    let snapshot = if let Some(folder) = folder {
+        Some((snapshot::verify(&repo, folder)?, reused))
+    } else {
+        git(
+            &repo,
+            &["ls-tree", "--name-only", "refs/heads/main"],
+            invalid_source,
+        )?;
+        None
+    };
+    Ok(PrivateRepository {
+        path: repo.canonicalize().map_err(|_| storage_error())?,
+        snapshot,
+    })
 }

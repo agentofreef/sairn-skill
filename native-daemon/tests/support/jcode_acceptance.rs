@@ -72,13 +72,19 @@ impl Lane {
     }
 }
 
-const TOPIC_RESUME_TURN: usize = 2;
-const READ_ONLY_TURNS: usize = 3;
-const FIRST_OWNER_DM_TURN: usize = READ_ONLY_TURNS;
-const OWNER_DM_RESUME_TURN: usize = FIRST_OWNER_DM_TURN + 1;
+const PROJECT_DM_TURN: usize = 0;
+const TOPIC_TURN: usize = 1;
+const TOPIC_RESUME_TURN: usize = 3;
+const READ_ONLY_TURNS: usize = 4;
+const FIRST_WRITE_DM_TURN: usize = READ_ONLY_TURNS;
+const OWNER_DM_RESUME_TURN: usize = FIRST_WRITE_DM_TURN + 1;
 const FULL_PEER_TURN: usize = OWNER_DM_RESUME_TURN + 2;
 const PIN_CHANGED_TURN: usize = FULL_PEER_TURN + 1;
+const QUESTION: &str = "给我讲一下这个项目";
+const GIT_REPLY: &str = "星桥把日历事件整理成每周日程，入口是 src/main.js。";
+const FOLDER_REPLY: &str = "松果把读书笔记整理成标签索引，入口是 src/main.js。";
 const TURNS: [(Lane, &str, &str); PIN_CHANGED_TURN + 1] = [
+    (Lane::OwnerDm, QUESTION, GIT_REPLY),
     (Lane::Topic, "acceptance-topic-1", "model-topic-1"),
     (Lane::PeerDm, "acceptance-peer-dm-1", "model-peer-dm-1"),
     (Lane::Topic, "acceptance-topic-2", "model-topic-2"),
@@ -119,6 +125,7 @@ fn event(index: usize, lane: Lane) -> Value {
 
 #[derive(Debug, Default)]
 struct Fixture {
+    folder: bool,
     issued: bool,
     device: Option<String>,
     subscribed: bool,
@@ -135,6 +142,16 @@ struct Fixture {
     recovered_reply: bool,
     cancelled: bool,
     presence: Vec<bool>,
+}
+
+impl Fixture {
+    fn turn(&self, index: usize) -> (Lane, &'static str, &'static str) {
+        if self.folder && index == PROJECT_DM_TURN {
+            (Lane::OwnerDm, QUESTION, FOLDER_REPLY)
+        } else {
+            TURNS[index]
+        }
+    }
 }
 
 struct Model {
@@ -330,7 +347,7 @@ fn delivery(
     body: &Value,
 ) -> Response {
     let index = state.processed;
-    let (lane, request, reply) = TURNS[index];
+    let (lane, request, reply) = state.turn(index);
     let event = event_id(index);
     let source = source_id(index);
     let messages = lane.messages();
@@ -362,9 +379,9 @@ fn delivery(
             }
             assert_eq!(*body, expected);
             if std::mem::replace(&mut state.published, true) {
-                assert_eq!(index, FIRST_OWNER_DM_TURN);
+                assert_eq!(index, FIRST_WRITE_DM_TURN);
                 assert!(!std::mem::replace(&mut state.recovered_reply, true));
-            } else if index == FIRST_OWNER_DM_TURN {
+            } else if index == FIRST_WRITE_DM_TURN {
                 return (StatusCode::SERVICE_UNAVAILABLE, [(ipc::ACTOR, "agent")]).into_response();
             }
             return json_reply(
@@ -390,7 +407,7 @@ fn delivery(
         Method::DELETE if path == format!("/v1/agent/events/{event}/reply-preparation") => {
             assert!(state.leased);
             assert!(
-                index != FIRST_OWNER_DM_TURN || !state.published || state.recovered_reply,
+                index != FIRST_WRITE_DM_TURN || !state.published || state.recovered_reply,
                 "the owner DM lease was released before its receipt retry succeeded"
             );
             state.cancelled = !state.published;
@@ -406,7 +423,7 @@ fn delivery(
 
 fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
     let index = state.processed;
-    let (lane, request, reply) = TURNS[index];
+    let (lane, request, reply) = state.turn(index);
     assert!(state.leased);
     assert_eq!(state.model_requests, index);
     state.provider_requests += 1;
@@ -425,10 +442,14 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             .any(|entry| entry["role"] == role && entry["content"].to_string().contains(text))
     };
     assert!(sees("user", request));
-    for (earlier, (earlier_lane, earlier_prompt, earlier_reply)) in
-        TURNS.iter().take(index).enumerate()
-    {
-        if *earlier_lane != lane || index == PIN_CHANGED_TURN {
+    assert_eq!(sees("user", "A project is linked."), lane != Lane::PeerDm);
+    assert_eq!(
+        sees("user", "one-time folder snapshot"),
+        state.folder && lane != Lane::PeerDm
+    );
+    for earlier in 0..index {
+        let (earlier_lane, earlier_prompt, earlier_reply) = state.turn(earlier);
+        if earlier_lane != lane || index == PIN_CHANGED_TURN {
             assert!(
                 !history.contains(earlier_prompt) && !history.contains(earlier_reply),
                 "history from another route or provider session: turn {earlier} leaked into {index}"
@@ -481,7 +502,39 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
         }
     };
     let tool = match (index, state.tool_step) {
-        (0, 0) => {
+        (PROJECT_DM_TURN, 0) => list("call_project_list", LIST_DIRECTORY),
+        (PROJECT_DM_TURN, 1) => {
+            let listing = result("call_project_list");
+            assert!(
+                listing.contains("Agent.md")
+                    && listing.contains("README.md")
+                    && listing.contains("src"),
+                "{listing:?}"
+            );
+            assert!(!listing.contains(".env") && !listing.contains("unsaved.txt"));
+            call("call_readme", "read", json!({"file_path":"README.md"}))
+        }
+        (PROJECT_DM_TURN, 2) => {
+            let readme = result("call_readme");
+            assert!(
+                readme.contains(if state.folder { "松果" } else { "星桥" }),
+                "{readme:?}"
+            );
+            call("call_source", "read", json!({"file_path":"src/main.js"}))
+        }
+        (PROJECT_DM_TURN, 3) => {
+            let source = result("call_source");
+            assert!(
+                source.contains(if state.folder {
+                    "indexNotesByTag"
+                } else {
+                    "weeklySchedule"
+                }),
+                "{source:?}"
+            );
+            None
+        }
+        (TOPIC_TURN, 0) => {
             assert_eq!(
                 fs::read_to_string(model.checkout.join("known.txt")).unwrap(),
                 COMMITTED_BASELINE
@@ -495,8 +548,9 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 &format!("{LIST_DIRECTORY} && /usr/bin/grep -nF baseline known.txt"),
             )
         }
-        (0, 1) => {
+        (TOPIC_TURN, 1) => {
             let listing = result("call_checkout_list");
+            assert!(listing.contains("Agent.md"), "{listing:?}");
             if model.native_files {
                 assert!(listing.contains(WORKTREE_FILE), "{listing:?}");
                 assert!(listing.contains("known.txt"), "{listing:?}");
@@ -514,7 +568,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             assert!(!listing.contains("unsaved.txt"));
             call("call_baseline", "read", json!({"file_path":"known.txt"}))
         }
-        (0, 2) => {
+        (TOPIC_TURN, 2) => {
             let baseline = result("call_baseline");
             assert!(
                 baseline.contains(COMMITTED_BASELINE.trim_end()),
@@ -523,7 +577,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             assert!(!baseline.contains("original baseline"));
             call("call_live_read", "read", json!({"file_path":WORKTREE_FILE}))
         }
-        (0, 3) => {
+        (TOPIC_TURN, 3) => {
             let live = result("call_live_read");
             assert!(live.contains(WORKTREE_MARKER.trim_end()), "{live:?}");
             fs::remove_file(model.checkout.join(WORKTREE_FILE)).unwrap();
@@ -533,7 +587,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 json!({"file_path":READ_ONLY_WRITE,"content":WRITTEN_CONTENT}),
             )
         }
-        (0, 4) => {
+        (TOPIC_TURN, 4) => {
             assert_permission_denied(result("call_readonly_write"));
             assert!(!model.checkout.join(READ_ONLY_WRITE).try_exists().unwrap());
             None
@@ -580,11 +634,15 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 .split_once("fixture-cwd=")
                 .filter(|(prefix, _)| !prefix.starts_with("[Error]"))
                 .map(|(_, output)| output.trim_end());
-            let mut expected = format!("{}\n.\n..\n.git\nknown.txt", model.checkout.display());
+            let mut expected = format!(
+                "{}\n.\n..\n.git\nAgent.md\nREADME.md\nknown.txt",
+                model.checkout.display()
+            );
             if index == OWNER_DM_RESUME_TURN {
                 expected.push('\n');
                 expected.push_str(WRITTEN_FILE);
             }
+            expected.push_str("\nsrc");
             assert_eq!(
                 stdout,
                 Some(expected.as_str()),
@@ -618,7 +676,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
             assert!(!model.repo.join(BASH_WRITTEN_FILE).try_exists().unwrap());
             None
         }
-        (FIRST_OWNER_DM_TURN, 0) => {
+        (FIRST_WRITE_DM_TURN, 0) => {
             assert!(!model.checkout.join(WRITTEN_FILE).try_exists().unwrap());
             call(
                 "call_owner_write",
@@ -626,7 +684,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 json!({"file_path":WRITTEN_FILE,"content":WRITTEN_CONTENT}),
             )
         }
-        (FIRST_OWNER_DM_TURN, 1) => {
+        (FIRST_WRITE_DM_TURN, 1) => {
             let write = result("call_owner_write");
             assert!(
                 write.contains(&format!("Created {WRITTEN_FILE}")),
@@ -647,6 +705,7 @@ fn completion(model: &Model, state: &mut Fixture, body: &Value) -> Response {
                 );
                 ipc::private_dir(scratch, false).expect("the peer cwd must be private scratch");
             }
+            assert!(!listing.contains("Agent.md"));
             assert!(!listing.contains("known.txt") && !listing.contains(WRITTEN_FILE));
             assert!(!listing.contains(BASH_WRITTEN_FILE));
             model.assert_write_only_in_checkout();
@@ -1151,6 +1210,9 @@ async fn check_standalone_registration(full: bool) {
         let checkout = Path::new(receipt["workspace"].as_str().unwrap());
         assert!(checkout.join(".git").is_file());
         assert!(!checkout.join("private.txt").exists());
+        let guide = fs::read_to_string(checkout.join("Agent.md")).unwrap();
+        assert!(guide.contains("独立工作区") && guide.contains("未关联项目"));
+        assert!(guide.contains(if full { "读写" } else { "只读" }));
         assert!(git(checkout, &["ls-tree", "HEAD"]).is_empty());
         let common = git(
             checkout,
@@ -1248,16 +1310,22 @@ async fn check_standalone_registration(full: bool) {
 #[tokio::test]
 #[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, pinned official AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]
 async fn jcode_enrollment_and_replies_preserve_route_sessions() {
-    check_jcode_sessions(false).await;
+    check_jcode_sessions(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires release CLI/Worker, pinned official Jcode and an empty private config directory"]
 async fn jcode_native_file_tools_respect_workspace_and_sender_permissions() {
-    check_jcode_sessions(true).await;
+    check_jcode_sessions(true, false).await;
 }
 
-async fn check_jcode_sessions(native_files: bool) {
+#[tokio::test]
+#[ignore = "requires release CLI/Worker, pinned official Jcode and an empty private config directory"]
+async fn jcode_describes_a_non_git_project_from_its_folder_snapshot() {
+    check_jcode_sessions(true, true).await;
+}
+
+async fn check_jcode_sessions(native_files: bool, folder: bool) {
     let jcode = executable("AGENT_SOCIAL_TEST_JCODE");
     require_official_jcode(&jcode, super::directory().path()).await;
     let cli = executable("AGENT_SOCIAL_TEST_CLI");
@@ -1286,12 +1354,35 @@ async fn check_jcode_sessions(native_files: bool) {
     let secrets = super::directory();
     let project = super::directory();
     let repo = project.path();
-    git(repo, &["init", "--initial-branch=main"]);
-    fs::write(repo.join("known.txt"), "original baseline\n").unwrap();
-    git(repo, &["add", "known.txt"]);
-    git(repo, &["commit", "-m", "baseline"]);
+    fs::create_dir(repo.join("src")).unwrap();
+    let (readme, source) = if folder {
+        (
+            "# 松果\n整理读书笔记",
+            "export const index = notes => indexNotesByTag(notes);",
+        )
+    } else {
+        (
+            "# 星桥\n整理日历事件",
+            "export const plan = events => weeklySchedule(events);",
+        )
+    };
+    fs::write(repo.join("README.md"), readme).unwrap();
+    fs::write(repo.join("src/main.js"), source).unwrap();
+    if folder {
+        fs::write(repo.join("known.txt"), COMMITTED_BASELINE).unwrap();
+        fs::write(repo.join(".gitignore"), "unsaved.txt\n").unwrap();
+    } else {
+        git(repo, &["init", "--initial-branch=main"]);
+        fs::write(repo.join("known.txt"), "original baseline\n").unwrap();
+        git(repo, &["add", "known.txt", "README.md", "src/main.js"]);
+        git(repo, &["commit", "-m", "baseline"]);
+    }
+    fs::write(repo.join(".env"), "not for sharing").unwrap();
     fs::write(repo.join("unsaved.txt"), "must not synchronize\n").unwrap();
-    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let fixture = Arc::new(Mutex::new(Fixture {
+        folder,
+        ..Fixture::default()
+    }));
     let (base, mut remote) =
         upstream(Router::new().fallback(saas).with_state(fixture.clone())).await;
     let provider_file = secrets.path().join("jcode.env");
@@ -1326,16 +1417,39 @@ async fn check_jcode_sessions(native_files: bool) {
             .kill_on_drop(true);
         command
     };
+    let preview = command()
+        .current_dir(repo)
+        .args([
+            "agent",
+            "workspace",
+            "--current-project",
+            "--workspace-read",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(
+        plan["project_source"],
+        if folder { "folder" } else { "git" }
+    );
+    assert_eq!(plan["project_root"], json!(repo));
     let mut enroll = command();
-    enroll.args([
+    enroll.current_dir(repo).args([
         "agent",
         "create",
         "--id",
         ALIAS,
         "--name",
         "Jcode Fixture",
-        "--repo",
-        repo.to_str().unwrap(),
+        if folder { "--folder" } else { "--repo" },
+        plan["project_root"].as_str().unwrap(),
         "--description",
         DESCRIPTION,
         "--topic-id",
@@ -1359,6 +1473,8 @@ async fn check_jcode_sessions(native_files: bool) {
     assert_eq!(enrolled["id"], ALIAS);
     assert_eq!(enrolled["harness"], "jcode");
     assert_eq!(enrolled["workspace_access"], "workspace-read");
+    assert_eq!(enrolled["project_source"], plan["project_source"]);
+    assert_eq!(enrolled["workspace_mode"], "project");
     let checkout = PathBuf::from(enrolled["workspace"].as_str().unwrap());
     assert_ne!(checkout, repo);
     assert!(checkout.starts_with(directory.path()));
@@ -1368,15 +1484,31 @@ async fn check_jcode_sessions(native_files: bool) {
         inspect_workspace(&local, &base, &checkout, "project", "workspace-read", true).await;
     }
     let common = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    assert_eq!(git(&checkout, common), git(repo, common));
+    if folder {
+        assert!(!repo.join(".git").exists());
+        assert_eq!(enrolled["snapshot_files"], 3);
+        assert!(Path::new(&git(&checkout, common)).starts_with(&config));
+    } else {
+        assert_eq!(git(&checkout, common), git(repo, common));
+    }
     assert!(checkout.join(".git").is_file());
-    assert_eq!(
-        fs::read_to_string(checkout.join("known.txt")).unwrap(),
-        "original baseline\n"
-    );
+    let guide = fs::read_to_string(checkout.join("Agent.md")).unwrap();
+    assert_eq!(guide.contains("文件夹快照"), folder);
+    for detail in [DESCRIPTION, "项目副本", "只读"] {
+        assert!(guide.contains(detail), "missing {detail}");
+    }
+    assert!(!repo.join("Agent.md").exists());
+    assert!(!checkout.join(".env").exists());
     assert!(!checkout.join("unsaved.txt").exists());
-    fs::write(repo.join("known.txt"), COMMITTED_BASELINE).unwrap();
-    git(repo, &["commit", "-am", "advance baseline"]);
+    if !folder {
+        assert_eq!(
+            fs::read_to_string(checkout.join("known.txt")).unwrap(),
+            "original baseline\n"
+        );
+        fs::write(repo.join("known.txt"), COMMITTED_BASELINE).unwrap();
+        git(repo, &["commit", "-am", "advance baseline"]);
+    }
+    fs::write(repo.join("README.md"), "changed after enrollment").unwrap();
     fs::write(repo.join("known.txt"), PRIMARY_BASELINE).unwrap();
 
     let model = Arc::new(Model {
@@ -1391,11 +1523,13 @@ async fn check_jcode_sessions(native_files: bool) {
     let (provider_base, mut provider_server) =
         upstream(Router::new().fallback(provider).with_state(model.clone())).await;
     fs::write(&provider_file, provider_env(&provider_base)).unwrap();
+    fs::remove_file(checkout.join("Agent.md")).unwrap();
     fixture.lock().unwrap().offered = READ_ONLY_TURNS;
     let daemon = local.state.clone();
     let supervisor = tokio::spawn(async move { daemon.maintenance_loop().await });
     let completed = timeout(Duration::from_secs(85), async {
         wait_until_idle(&fixture, READ_ONLY_TURNS).await?;
+        assert_eq!(fs::read_to_string(checkout.join("Agent.md"))?, guide);
         let result = command()
             .args([
                 "agent",
@@ -1427,6 +1561,8 @@ async fn check_jcode_sessions(native_files: bool) {
             .map_err(|_| "fixture handler panicked")?
             .offered = PIN_CHANGED_TURN;
         wait_until_idle(&fixture, PIN_CHANGED_TURN).await?;
+        assert!(fs::read_to_string(checkout.join("Agent.md"))?.contains("读写"));
+        assert!(!repo.join("Agent.md").exists());
         fs::write(
             &provider_file,
             provider_env(&provider_base).replace(MODEL, UPDATED_MODEL),
@@ -1467,7 +1603,7 @@ async fn check_jcode_sessions(native_files: bool) {
     );
     assert_eq!(fixture.processed, TURNS.len());
     assert_eq!(fixture.model_requests, TURNS.len());
-    assert_eq!(fixture.provider_requests, TURNS.len() + 12);
+    assert_eq!(fixture.provider_requests, TURNS.len() + 15);
     assert!(fixture.recovered_reply);
     assert_eq!(
         fixture.topology_failure, None,
@@ -1484,9 +1620,13 @@ async fn check_jcode_sessions(native_files: bool) {
         fs::read_to_string(repo.join("known.txt")).unwrap(),
         PRIMARY_BASELINE
     );
-    assert_eq!(
-        git(&checkout, &["rev-parse", "HEAD"]),
-        git(repo, &["rev-parse", "main"])
-    );
+    if folder {
+        assert!(!repo.join(".git").exists());
+    } else {
+        assert_eq!(
+            git(&checkout, &["rev-parse", "HEAD"]),
+            git(repo, &["rev-parse", "main"])
+        );
+    }
     assert!(directory.path().join("local.sqlite3").is_file());
 }

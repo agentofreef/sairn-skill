@@ -280,13 +280,13 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent workspace",
         "",
-        "repo=DIR current-project workspace-read workspace-full harness=jcode|codex",
+        "repo=DIR folder=DIR current-project workspace-read workspace-full harness=jcode|codex",
         Action::Workspace,
     ),
     command(
         "agent create",
         "",
-        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR baseline=BRANCH workspace-read workspace-full harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
+        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR folder=DIR baseline=BRANCH workspace-read workspace-full harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
         Action::CreateAgent,
     ),
     command(
@@ -484,7 +484,7 @@ fn help(group: &str) -> Reply {
             }
             Action::Get(HUMAN_INBOX) => "Explicit tokens and Agent-only mode are not supported.",
             Action::Workspace => {
-                "Use --current-project only when the user means the project containing this folder. Pass the returned project_root to agent create --repo. A project starts from a separate copy of committed files; otherwise the workspace starts empty. This local preview does not verify commits, sign in or grant access."
+                "Use --current-project only when the owner means this project. For project_source=git, pass project_root to agent create --repo (committed files). For project_source=folder, confirm a one-time snapshot of this exact directory before using --folder (no sync). Without a selection, no project is linked. Registration adds Agent.md if missing. Preview does not import files, verify commits, sign in or grant access."
             }
             Action::CreateAgent => workspace::HELP,
             Action::ManagedAgent(ACCESS_AGENT) => workspace::CHANGE_HELP,
@@ -697,7 +697,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             call
         }
         Action::CreateAgent => {
-            let project = options.contains_key("repo");
+            let project = options.contains_key("repo") || options.contains_key("folder");
             let plan = workspace::Plan::for_creation(&options)
                 .map_err(|error| error.registration("workspace_selection", project, None))?;
             let fields = create_agent_options(&options, &plan)
@@ -763,7 +763,11 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     };
     let registration = |error: Error, stage| {
         if matches!(spec.action, Action::CreateAgent) {
-            error.registration(stage, options.contains_key("repo"), None)
+            error.registration(
+                stage,
+                options.contains_key("repo") || options.contains_key("folder"),
+                None,
+            )
         } else {
             error
         }
@@ -864,18 +868,20 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 };
                 if !style.json {
                     eprintln!("{}", plan.summary());
-                    if let Some(root) = &plan.project {
-                        eprintln!("Project: {}", root.display());
+                    if let Some(project) = &plan.project {
+                        eprintln!("Project: {}", project.root().display());
                     }
                 }
-                if let Some(root) = &plan.project {
+                let mut snapshot = None;
+                if let Some(workspace::Project::Git(root)) = &plan.project {
                     fields["repo"] = json!(root);
                 } else {
                     let owner = verified_owner(&mut daemon, &scope).await
                         .map_err(|error| diagnostic(error, "verify_owner"))?;
-                    let repo = workspace::standalone(&scope.base, &owner, options["topic-id"], options["id"], &directory)
+                    let repo = workspace::private_repository(&scope.base, &owner, &options, &directory, plan.project.as_ref().map(workspace::Project::root))
                         .map_err(|error| diagnostic(error, "prepare_workspace"))?;
-                    fields["repo"] = json!(repo);
+                    snapshot = repo.snapshot;
+                    fields["repo"] = json!(repo.path);
                     fields["baseline"] = json!("main");
                 }
                 call.body = json!({"options": fields}).to_string().into_bytes();
@@ -886,6 +892,10 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                 let mut receipt = result.into_json().and_then(|value| create_agent_receipt(value, &options, &plan))
                     .map_err(|error| diagnostic(error, "verify_receipt"))?;
                 plan.describe(&mut receipt);
+                if let Some((files, reused)) = snapshot {
+                    receipt["snapshot_files"] = json!(files);
+                    receipt["snapshot_reused"] = json!(reused);
+                }
                 Reply::Json(receipt)
             } else if let Some((kind, id, limit)) = snapshot {
                 let cached_identity = Call::new(Method::GET, "/v1/agent/status", Wire::Snapshot);

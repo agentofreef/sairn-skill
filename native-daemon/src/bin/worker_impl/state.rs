@@ -146,6 +146,11 @@ impl State {
 }
 
 impl State {
+    pub(crate) fn turn_lock(&self, alias: &str) -> io::Result<File> {
+        let name = CString::new(format!("managed-{alias}.turn-lock.json"))?;
+        self.lock(&name, Duration::ZERO)
+    }
+
     pub(crate) fn reply_lock(&self, alias: &str) -> io::Result<File> {
         let name = CString::new(format!("managed-{alias}.reply-lock.json"))?;
         self.lock(&name, Duration::ZERO)

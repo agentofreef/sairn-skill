@@ -89,6 +89,22 @@ pub(crate) fn settings(config: &Value) -> Result<Value, RegistryError> {
     decode_config(config).map(|config| json!(config.settings()))
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkspaceProfile {
+    pub(crate) mode: &'static str,
+    pub(crate) access: String,
+    pub(crate) settings: Value,
+}
+
+pub(crate) fn workspace_profile(record: &Value) -> Result<WorkspaceProfile, RegistryError> {
+    let config = decode_config(record)?;
+    Ok(WorkspaceProfile {
+        mode: config.workspace_source(),
+        access: config.access().to_owned(),
+        settings: json!(config.settings()),
+    })
+}
+
 pub(crate) fn valid_settings(value: &Value) -> bool {
     value.is_object()
         && serde_json::from_value::<Settings>(value.clone()).is_ok_and(|settings| settings.valid())
@@ -201,8 +217,6 @@ pub(crate) fn roster_for(
             }
             let checkout = state.workspace(config);
             let repo = Path::new(&config.repo);
-            let key = ipc::standalone_repo_key(base, owner, &config.topic_id, &config.id);
-            let standalone = repo.ends_with(Path::new("agent-repositories").join(key));
             let available = super::worker_worktree::checkout_available(
                 repo,
                 &config.baseline,
@@ -211,7 +225,7 @@ pub(crate) fn roster_for(
             );
             entry["workspace"] = json!({
                 "owner":owner, "revision":config.revision, "available":available,
-                "path":checkout, "mode":if standalone { "standalone" } else { "project" },
+                "path":checkout, "mode":config.workspace_mode(),
                 "access":config.access(), "harness":config.harness,
             });
         }
@@ -848,6 +862,37 @@ fn decode_configs(records: Vec<Value>) -> Result<Vec<(Value, ManagedConfig)>, Re
 }
 
 impl ManagedConfig {
+    fn workspace_mode(&self) -> &'static str {
+        match self.workspace_source() {
+            "standalone" => "standalone",
+            _ => "project",
+        }
+    }
+
+    fn workspace_source(&self) -> &'static str {
+        let base = worker_base(&self.api_origin).unwrap_or_default();
+        let managed = |key: String| {
+            Path::new(&self.repo).ends_with(Path::new("agent-repositories").join(key))
+        };
+        if managed(ipc::standalone_repo_key(
+            &base,
+            &self.sender_id,
+            &self.topic_id,
+            &self.id,
+        )) {
+            "standalone"
+        } else if managed(ipc::folder_repo_key(
+            &base,
+            &self.sender_id,
+            &self.topic_id,
+            &self.id,
+        )) {
+            "folder"
+        } else {
+            "project"
+        }
+    }
+
     fn supported_by_worker(&self) -> bool {
         #[cfg(unix)]
         return true;

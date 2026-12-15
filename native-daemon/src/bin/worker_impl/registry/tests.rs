@@ -267,8 +267,14 @@ fn inspector_metadata_uses_the_managed_checkout_and_exact_standalone_source() {
         &id("topic_", '1'),
         "reader",
     );
-    for (name, mode) in [("unrelated", "project"), (key.as_str(), "standalone")] {
+    let folder = format!("folder-{key}");
+    for (name, mode, kind) in [
+        ("unrelated", "project", "project"),
+        (key.as_str(), "standalone", "standalone"),
+        (folder.as_str(), "project", "folder"),
+    ] {
         binding["repo"] = json!(source.join(name));
+        assert_eq!(workspace_profile(&binding).unwrap().mode, kind);
         fixture.record("managed-agents.json", json!([binding]));
         assert!(
             roster(&fixture.state).unwrap()["entries"][0]

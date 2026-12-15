@@ -28,6 +28,8 @@ use std::{
     time::Instant,
 };
 
+#[path = "worker_worktree/guide.rs"]
+pub(crate) mod guide;
 #[cfg(windows)]
 #[path = "worker_worktree/windows.rs"]
 mod windows;
@@ -541,22 +543,25 @@ fn sync_checkout(
         return Err(blocked("checkout or baseline changed during validation"));
     }
     require_index(&initial.git_dir)?;
-    git.run(
-        &checkout,
-        &[
-            "merge",
-            "--quiet",
-            "--ff-only",
-            "--no-autostash",
-            "--no-verify-signatures",
-            "--no-overwrite-ignore",
-            "--",
-            &base,
-        ],
-    )
-    .map_err(|error| {
-        git_error_context(error, || {
-            blocked("fast-forward refused; check ignored files and Git state")
+    guide::fast_forward(git, &checkout, &base, || {
+        git.run(
+            &checkout,
+            &[
+                "merge",
+                "--quiet",
+                "--ff-only",
+                "--no-autostash",
+                "--no-verify-signatures",
+                "--no-overwrite-ignore",
+                "--",
+                &base,
+            ],
+        )
+        .map(drop)
+        .map_err(|error| {
+            git_error_context(error, || {
+                blocked("fast-forward refused; check ignored files and Git state")
+            })
         })
     })?;
     let updated = inspect()?;
@@ -1190,19 +1195,17 @@ fn require_clean_checkout(git: Git<'_>, path: &Path) -> io::Result<()> {
             ));
         }
     }
-    if !git
-        .run(
-            path,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=normal",
-                "--ignore-submodules=none",
-            ],
-        )?
-        .is_empty()
-    {
+    let status = git.run(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status.is_empty() && !guide::clean(path, &status) {
         return Err(blocked("managed checkout has tracked or untracked changes"));
     }
     Ok(())
