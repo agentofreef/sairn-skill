@@ -5,6 +5,7 @@ use crate::codex::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, Metadata},
     io,
     os::{
@@ -27,6 +28,10 @@ const MAX_FRAME: usize = 4 << 20;
 const MAX_WIRE: usize = 16 << 20;
 const MAX_FRAMES: usize = 16_384;
 const MAX_TEXT: usize = 64 << 10;
+
+#[path = "bash.rs"]
+mod bash;
+pub(crate) use bash::Shell;
 
 pub(crate) struct Socket {
     root: tempfile::TempDir,
@@ -146,7 +151,7 @@ fn exited(pid: u32) -> Result<bool, TurnError> {
 }
 
 pub(crate) struct Exchange<'a> {
-    pub(crate) cwd: &'a str,
+    pub(crate) shell: Shell<'a>,
     pub(crate) previous: Option<&'a str>,
     pub(crate) prompt: &'a str,
     pub(crate) chat: &'a Chat,
@@ -155,16 +160,28 @@ pub(crate) struct Exchange<'a> {
 }
 
 struct Server {
-    process: ServerProcess,
+    process: ManagedProcess,
     identity: (u64, u64),
 }
 
-struct ServerProcess {
+struct ManagedProcess {
     child: Child,
     pid: u32,
 }
 
-impl ServerProcess {
+impl ManagedProcess {
+    async fn finish(&mut self) -> Result<ExitStatus, TurnError> {
+        while !exited(self.pid)? {
+            sleep(Duration::from_millis(10)).await;
+        }
+        loop {
+            if let Some(status) = self.drain()? {
+                return Ok(status);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn drain(&mut self) -> Result<Option<ExitStatus>, TurnError> {
         let pid = self.pid as libc::pid_t;
         if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0
@@ -205,7 +222,7 @@ impl ServerProcess {
     }
 }
 
-impl Drop for ServerProcess {
+impl Drop for ManagedProcess {
     fn drop(&mut self) {
         while self.child.id().is_some() && !matches!(self.drain(), Ok(Some(_))) {
             std::thread::sleep(Duration::from_millis(10));
@@ -229,15 +246,7 @@ impl Server {
         if exited(pid)? || unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
             return Err(TurnError::Execution);
         }
-        while !exited(pid)? {
-            sleep(Duration::from_millis(10)).await;
-        }
-        let status = loop {
-            if let Some(status) = self.process.drain()? {
-                break status;
-            }
-            sleep(Duration::from_millis(10)).await;
-        };
+        let status = self.process.finish().await?;
         status.success().then_some(()).ok_or(TurnError::Execution)
     }
 }
@@ -256,7 +265,7 @@ async fn start_serve(socket: &Socket, mut serve: Command) -> Result<Server, Turn
     }
     let child = serve.spawn().map_err(|_| TurnError::Isolation)?;
     let pid = child.id().ok_or(TurnError::Isolation)?;
-    let process = ServerProcess { child, pid };
+    let process = ManagedProcess { child, pid };
     drop(signal);
     let ready = timeout(CONTROL_TIMEOUT, readiness.read_u8())
         .await
@@ -292,7 +301,7 @@ pub(crate) async fn launch(
         json!({"type":"message","content":config.prompt}),
     )
     .await?;
-    let text = wire.turn(&attachment, request_id).await?;
+    let text = wire.turn(&attachment, request_id, &config.shell).await?;
     if !config.chat.confirmed() {
         return Err(TurnError::Execution);
     }
@@ -399,7 +408,7 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
             subscribe["target_session_id"] = json!(previous);
             subscribe["client_has_local_history"] = json!(false);
         } else {
-            subscribe["working_dir"] = json!(config.cwd);
+            subscribe["working_dir"] = json!(config.shell.cwd);
         }
         const SUBSCRIBE: u64 = 1;
         self.send(SUBSCRIBE, subscribe).await?;
@@ -467,12 +476,15 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
         self.reply(3, "ack", expected).await?;
         let pong = self.reply(3, "pong", expected).await?;
         if pong["native_ssh_protocol"] != 1
-            || pong["user_connected_session_dirs"][&session] != config.cwd
+            || pong["user_connected_session_dirs"][&session] != config.shell.cwd
         {
             return Err(TurnError::InvalidSession);
         }
-        self.send(4, json!({"type":"configure_tools","tools":{}}))
-            .await?;
+        self.send(
+            4,
+            json!({"type":"configure_tools","tools":{"custom":[bash::definition()]}}),
+        )
+        .await?;
         self.reply(4, "ack", expected).await?;
         let mut request_id = 5;
         let tools = loop {
@@ -505,6 +517,7 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
         &mut self,
         attachment: &Attachment,
         request_id: u64,
+        shell: &Shell<'_>,
     ) -> Result<String, TurnError> {
         let session = Some(attachment.session.as_str());
         self.reply(request_id, "ack", session).await?;
@@ -527,8 +540,31 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
         };
         let mut text = String::new();
         let mut ended = false;
+        let mut calls = HashSet::new();
+        let mut pending = HashSet::new();
         loop {
             let frame = self.frame().await?;
+            if frame["type"] == "tool_call" {
+                if frame_session(&frame)? != attachment.session {
+                    return Err(TurnError::InvalidSession);
+                }
+                let id = frame["call_id"]
+                    .as_str()
+                    .filter(|id| session_id(id))
+                    .ok_or(TurnError::Execution)?;
+                if ended || frame["name"] != "bash" || !calls.insert(id.to_owned()) {
+                    return Err(TurnError::Execution);
+                }
+                let result_id = request_id + calls.len() as u64;
+                let response = shell.result(id, &frame["input"], self.secrets).await?;
+                self.send(result_id, response).await?;
+                pending.insert(result_id);
+                continue;
+            }
+            if frame["type"] == "ack" && frame["id"].as_u64().is_some_and(|id| pending.remove(&id))
+            {
+                continue;
+            }
             if frame["type"] != "turn_event" {
                 notice(&frame, session)?;
                 continue;
@@ -567,6 +603,7 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
                 }
                 Some("done")
                     if ended
+                        && pending.is_empty()
                         && event["id"].as_u64() == Some(request_id)
                         && !text.trim().is_empty()
                         && !private_text(&text, self.secrets) =>
@@ -649,6 +686,11 @@ mod tests {
     use tokio::net::{TcpListener, UnixListener};
 
     const SESSION: &str = "session-exact";
+    const SHELL: Shell<'static> = Shell {
+        binary: "/private/tmp/fixture-jcode",
+        cwd: CWD,
+        access: crate::jcode::WorkspaceAccess::Read,
+    };
     const GENERATION: &str = "runtime-fresh";
     const CWD: &str = "/synthetic";
     const PROVIDER_KEY: &str = "synthetic-provider-key-bridge";
@@ -715,7 +757,7 @@ mod tests {
     #[tokio::test]
     async fn native_resume_checks_binding_idle_state_and_tools_before_the_prompt() {
         let config = Exchange {
-            cwd: CWD,
+            shell: SHELL,
             previous: Some(SESSION),
             prompt: PROMPT,
             chat: &Chat::default(),
@@ -747,7 +789,7 @@ mod tests {
                 "client_has_local_history":false, "continue_on_disconnect":true, "supports_turn_identity":true}),
                 json!({"type":"state", "id":2}),
                 json!({"type":"ping", "id":3}),
-                json!({"type":"configure_tools", "id":4, "tools":{}}),
+                json!({"type":"configure_tools", "id":4, "tools":{"custom":[bash::definition()]}}),
                 json!({"type":"list_tools", "id":5}),
                 json!({"type":"list_tools", "id":6}),
             ]
@@ -834,7 +876,10 @@ mod tests {
             done.clone(),
         ]);
         let mut wire = Wire::new(good.as_slice(), tokio::io::sink(), &secrets);
-        assert_eq!(wire.turn(&attached, 6).await.unwrap(), "ordinary answer");
+        assert_eq!(
+            wire.turn(&attached, 6, &SHELL).await.unwrap(),
+            "ordinary answer"
+        );
 
         let mut stale = done.clone();
         stale["identity"]["runtime_generation"] = json!("runtime-stale");
@@ -883,6 +928,19 @@ mod tests {
                 before_valid_reply(json!({"type":"stdin_request"})),
                 TurnError::Execution,
             ),
+            (
+                before_valid_reply(
+                    json!({"type":"tool_call","session_id":"other","call_id":"sdk-1","name":"bash","input":{"command":"true"}}),
+                ),
+                TurnError::InvalidSession,
+            ),
+            (
+                before_valid_reply(
+                    json!({"type":"tool_call","session_id":SESSION,"call_id":"sdk-1","name":"unknown","input":{}}),
+                ),
+                TurnError::Execution,
+            ),
+            (before_valid_reply(ack(7)), TurnError::Execution),
             (before_valid_reply(heartbeat), TurnError::Execution),
             (
                 before_valid_reply(stale_heartbeat),
@@ -909,12 +967,12 @@ mod tests {
         ] {
             let data = frames([ack(6), started.clone()].into_iter().chain(tail));
             let mut wire = Wire::new(data.as_slice(), tokio::io::sink(), &secrets);
-            assert_eq!(wire.turn(&attached, 6).await, Err(expected));
+            assert_eq!(wire.turn(&attached, 6, &SHELL).await, Err(expected));
         }
     }
 
     #[tokio::test]
-    #[ignore = "opt-in official Jcode 1.4.0; private socket and synthetic relay only"]
+    #[ignore = "opt-in official Jcode; private socket and synthetic relay only"]
     async fn official_private_serve_connection_requires_its_ready_socket_and_peer() {
         let binary = fs::canonicalize(crate::jcode::tests::stock()).unwrap();
         super::super::verify_stock(&binary).await.unwrap();

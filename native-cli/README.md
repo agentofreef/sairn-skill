@@ -314,12 +314,14 @@ also check the binding before considering a retry. Never retry just to get logs.
   sign-in or network capabilities. Only read/write can save a named UTF-8
   output (128 KiB maximum) on success. Other changes are discarded. See
   [Windows Jcode](../native-daemon/src/bin/worker_impl/jcode/WINDOWS.md).
-- File access does not guarantee Bash execution. On macOS with Jcode 1.5.0,
-  Bash returned `EPERM` in acceptance testing while Jcode's native `agentgrep`
-  (find mode), `read` and `write` worked in the authorized `workspace-full`
-  copy. A shell error alone does not establish missing file access. Verify the
-  binding instead of broadening permissions. The SAIRN Skill uses only `sairn`,
-  not Jcode tools or shell probes.
+- On macOS, the Worker runs Jcode's session-scoped Bash tool in a separate
+  sandbox with the current turn's workspace permissions. Other participants
+  get only a private directory, never the owner's workspace. Commands run in
+  the foreground without network access (30 seconds by default, up to 90;
+  64 KiB per output stream). The Worker stops background children on exit,
+  timeout or cancellation. An `EPERM` is not a reason to grant write access.
+  Check the binding and installed Kit version. The SAIRN Skill uses only
+  `sairn`, not Jcode tools or shell probes.
 - For explicit Codex on macOS only, use `--harness codex --workspace-read` with optional `--codex PATH` and
   `--codex-env-file FILE` (defaults to `codex.json` in the same config directory).
   Claude Code is not supported.

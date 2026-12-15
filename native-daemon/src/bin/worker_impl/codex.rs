@@ -1926,6 +1926,33 @@ pub(crate) mod darwin {
             Harness::Jcode,
         );
         policy.push_str(&socket.policy(binary));
+        jcode_tool_policy(&mut policy, binary, cwd, home, access)?;
+        if [binary, cwd, home_str, scratch_str, &policy]
+            .into_iter()
+            .any(|value| private_text(value, secrets))
+        {
+            return Err(TurnError::Isolation);
+        }
+        let mut command = isolated_command(binary, cwd, home_str, scratch, &policy);
+        jcode::command_env(&mut command, home, scratch, socket.name());
+        command
+            .env("PATH", JCODE_PATH)
+            .args(["serve", "--temporary-server", "--owner-pid"])
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        Ok(command)
+    }
+
+    const JCODE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+
+    fn jcode_tool_policy(
+        policy: &mut String,
+        binary: &str,
+        cwd: &str,
+        home: &Path,
+        access: jcode::WorkspaceAccess,
+    ) -> Result<(), TurnError> {
         policy.push_str(&format!(
             "\n(allow process-fork process-exec)\n\
              (with-filter (require-not (process-path \"/usr/bin/sandbox-exec\"))\n\
@@ -1948,24 +1975,39 @@ pub(crate) mod darwin {
                 quote(&format!("{cwd}/.git")),
             ));
         }
-        jcode_mcp_policy(&mut policy, Path::new(cwd), home)?;
-        if [binary, cwd, home_str, scratch_str, &policy]
-            .into_iter()
-            .any(|value| private_text(value, secrets))
+        jcode_mcp_policy(policy, Path::new(cwd), home)
+    }
+
+    pub(crate) fn isolated_jcode_bash(
+        binary: &str,
+        cwd: &str,
+        scratch: &Path,
+        access: jcode::WorkspaceAccess,
+        secrets: &[&str],
+    ) -> Result<Command, TurnError> {
+        let workspace = Path::new(cwd);
+        let private = access == jcode::WorkspaceAccess::None;
+        if directory(workspace, private).map_err(|_| TurnError::Isolation)? != workspace
+            || (private && !workspace.ends_with("private-workspace"))
         {
             return Err(TurnError::Isolation);
         }
-        let mut command = isolated_command(binary, cwd, home_str, scratch, &policy);
-        jcode::command_env(&mut command, home, scratch, socket.name());
+        let home = scratch.to_str().ok_or(TurnError::Isolation)?;
+        let mut policy = sandbox("/bin/bash", cwd, home, None, None, Harness::Jcode);
+        jcode_tool_policy(&mut policy, binary, cwd, scratch, access)?;
+        if access == jcode::WorkspaceAccess::None {
+            policy.push_str(&format!("\n(allow file-read* (subpath {}))", quote(cwd)));
+        }
+        if private_text(&policy, secrets) {
+            return Err(TurnError::Isolation);
+        }
+        let mut command = isolated_command("/bin/bash", cwd, home, scratch, &policy);
         command
-            .env(
-                "PATH",
-                "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
-            )
-            .args(["serve", "--temporary-server", "--owner-pid"])
-            .arg(std::process::id().to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
+            .env("PATH", JCODE_PATH)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["--noprofile", "--norc", "-s"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
         Ok(command)
     }
 
@@ -2075,7 +2117,11 @@ pub(crate) mod darwin {
             &socket,
             serve,
             jcode::bridge::Exchange {
-                cwd,
+                shell: jcode::bridge::Shell {
+                    binary,
+                    cwd,
+                    access: native_access,
+                },
                 previous: turn.previous,
                 prompt: turn.prompt,
                 chat: relay.chat.as_ref().ok_or(TurnError::Execution)?,

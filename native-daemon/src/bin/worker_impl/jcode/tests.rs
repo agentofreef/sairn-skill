@@ -28,7 +28,7 @@ fn put(path: &Path, contents: impl AsRef<[u8]>) {
 pub(super) fn stock() -> PathBuf {
     std::env::var_os("SAIRN_TEST_STOCK_JCODE")
         .map(PathBuf::from)
-        .expect("set SAIRN_TEST_STOCK_JCODE to an absolute official Jcode 1.4.0 executable")
+        .expect("set SAIRN_TEST_STOCK_JCODE to an absolute official Jcode executable")
 }
 
 #[tokio::test]
@@ -215,7 +215,7 @@ fn incomplete_event_streams_cannot_confirm_or_replay() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in official Jcode 1.4.0, synthetic Chat Completions only"]
+#[ignore = "opt-in official Jcode, synthetic Chat Completions only"]
 async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
     let binary = stock();
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
