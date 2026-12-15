@@ -172,6 +172,84 @@ fn unix_snapshot_uses_the_pinned_human_and_exposes_only_the_rendered_profile() {
 
 #[cfg(unix)]
 #[test]
+fn topic_deletion_needs_a_no_content_receipt() {
+    for confirmed in [false, true] {
+        let fixture = fixture();
+        save_user(fixture.path(), "as_h_fixture_old");
+        let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+        let revision = desktop.session_revision().unwrap();
+        let server = serve_reply(fixture.path(), move |headers, body, stream| {
+            assert!(headers.starts_with(&format!("DELETE /v1/topics/{TOPIC} HTTP/1.1\r\n")));
+            assert!(body.is_empty());
+            if confirmed {
+                write!(
+                    stream,
+                    "HTTP/1.1 204 No Content\r\n{}: 1\r\n{}: human\r\nconnection: close\r\n\r\n",
+                    ipc::PROTOCOL,
+                    ipc::ACTOR
+                )
+                .unwrap();
+            } else {
+                reply_json(stream, Value::Null);
+            }
+        });
+        let change = request(
+            json!({"op":"manage_social","action":"delete_topic","id":TOPIC,"revision":revision}),
+        );
+        let result = runtime().block_on(desktop.handle(change));
+        if confirmed {
+            assert_eq!(result.unwrap(), json!({"topic_id":TOPIC,"confirmed":true}));
+        } else {
+            assert_eq!(result.unwrap_err().code, "invalid_response");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn social_changes_pin_the_actor_and_reject_unknown_inputs() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture_old");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let revision = desktop.session_revision().unwrap().unwrap();
+    let runtime = runtime();
+    for bad in [
+        json!({"action":"delete_topic","id":"../me"}),
+        json!({"action":"accept_friend","id":USER,"request_id":"freq_previous"}),
+        json!({"action":"edit_topic","id":TOPIC,"fields":{"state":"deleted"}}),
+        json!({"action":"remove_friend","id":USER,"snapshot":true}),
+    ] {
+        let mut value = bad;
+        value["op"] = json!("manage_social");
+        value["revision"] = json!(revision);
+        assert_eq!(
+            runtime
+                .block_on(desktop.handle(request(value)))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+    assert!(serde_json::from_value::<Request>(json!({"op":"manage_social","action":"edit_topic","id":TOPIC,"fields":{"github_writes":true}})).is_err());
+    let server = serve_once(fixture.path(), |headers, body| {
+        assert!(headers.starts_with(&format!("DELETE /v1/friends/{USER}/accepted HTTP/1.1\r\n")));
+        assert!(headers.contains(&format!("{}: human\r\n", ipc::EXPECT_ACTOR)));
+        assert!(body.is_empty());
+        Some(json!({"user_id":USER,"friendship":"none"}))
+    });
+    let change = request(
+        json!({"op":"manage_social","action":"remove_friend","id":USER,"revision":revision}),
+    );
+    assert_eq!(
+        runtime.block_on(desktop.handle(change)).unwrap()["friendship"],
+        "none"
+    );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn artifact_vote_uses_the_pinned_human_and_a_separate_document_revision() {
     const ID: &str = "art_0123456789abcdef0123456789abcdef";
     let fixture = fixture();

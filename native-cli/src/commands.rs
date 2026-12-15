@@ -28,6 +28,7 @@ use url::form_urlencoded;
 mod artifact;
 mod invite;
 mod model_status;
+mod social;
 mod topic;
 mod update;
 #[cfg(windows)]
@@ -38,6 +39,7 @@ const COMMAND_NAME: &str = env!("CARGO_BIN_NAME");
 
 #[derive(Clone, Copy)]
 enum Action {
+    Social(&'static str),
     Artifact(&'static str),
     Version,
     Update,
@@ -83,6 +85,7 @@ impl Action {
             && !matches!(
                 self,
                 Self::Version
+                    | Self::Social(_)
                     | Self::Artifact(_)
                     | Self::Update
                     | Self::Workspace
@@ -107,6 +110,7 @@ struct Spec {
 impl Spec {
     fn summary(&self) -> &'static str {
         match self.action {
+            Action::Social(summary) => summary,
             Action::Artifact(summary) => summary,
             Action::Version => "Print the installed CLI version.",
             Action::Update => "Update the SAIRN Skills, CLI, Daemon, Worker and Desktop.",
@@ -354,6 +358,106 @@ const COMMANDS: &[Spec] = &[
         Action::JoinTopic,
     ),
     command("topic list", "", PAGE, Action::Get("/v1/topics")),
+    command(
+        "topic edit",
+        "TOPIC_ID",
+        "title=TEXT description=TEXT visibility=private|unlisted|public participation-policy=private|open",
+        Action::Social(
+            "Edit only the supplied fields of your Topic. Use --description= to clear it.",
+        ),
+    ),
+    command(
+        "topic leave",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Leave as a member or withdraw a request. Owners cannot leave."),
+    ),
+    command(
+        "topic pause",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Pause new messages in your Topic."),
+    ),
+    command(
+        "topic close",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Close your Topic without deleting history."),
+    ),
+    command(
+        "topic archive",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Archive your Topic, preserving history."),
+    ),
+    command(
+        "topic reopen",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Open your Topic for messages again."),
+    ),
+    command(
+        "topic delete",
+        "TOPIC_ID",
+        "yes",
+        Action::Social(
+            "Hide your Topic for everyone and revoke invitations. Recover with topic restore.",
+        ),
+    ),
+    command(
+        "topic deleted",
+        "",
+        PAGE,
+        Action::Social("List your deleted Topics as the Human owner."),
+    ),
+    command(
+        "topic restore",
+        "TOPIC_ID",
+        "yes",
+        Action::Social("Restore previous audience, members and history, not old invitation links."),
+    ),
+    command(
+        "people search",
+        "QUERY",
+        PAGE,
+        Action::Social("Find Humans by display name or exact public ID."),
+    ),
+    command(
+        "friend list",
+        "",
+        PAGE,
+        Action::Social("List friends and pending requests, including request IDs."),
+    ),
+    command(
+        "friend add",
+        "USER_ID",
+        "",
+        Action::Social("Send a request without accepting a reciprocal request."),
+    ),
+    command(
+        "friend accept",
+        "USER_ID",
+        "request-id=REQUEST_ID",
+        Action::Social("Accept this exact incoming friend request."),
+    ),
+    command(
+        "friend decline",
+        "USER_ID",
+        "request-id=REQUEST_ID yes",
+        Action::Social("Decline this exact incoming friend request."),
+    ),
+    command(
+        "friend cancel",
+        "USER_ID",
+        "request-id=REQUEST_ID yes",
+        Action::Social("Cancel this exact outgoing friend request."),
+    ),
+    command(
+        "friend remove",
+        "USER_ID",
+        "yes",
+        Action::Social("Remove an accepted friend, not a pending request."),
+    ),
     command("topic show", "TOPIC_ID", "", Action::Get("/v1/topics")),
     command(
         "topic history",
@@ -452,7 +556,7 @@ fn help(group: &str) -> Reply {
         }
         let _ = writeln!(text, " [options]\n\n{}", spec.summary());
         for option in spec.options.split_ascii_whitespace() {
-            let qualifier = if matches!(option, "id=SLUG" | "yes")
+            let qualifier = if matches!(option, "id=SLUG" | "yes" | "request-id=REQUEST_ID")
                 || matches!(spec.action, Action::CreateTopic)
                     && (option == "title=TEXT" || option.starts_with("visibility="))
                 || matches!(spec.action, Action::CreateInvite) && option.starts_with("kind=")
@@ -467,6 +571,7 @@ fn help(group: &str) -> Reply {
             let _ = writeln!(text, "  --{option}{qualifier}");
         }
         let description = match spec.action {
+            Action::Social(_) => social::help(spec.name),
             Action::Artifact(_) => artifact::help(spec.name),
             Action::Update => update::HELP,
             Action::OperatorRead("/local/v1/bindings") => {
@@ -667,6 +772,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     let mut join_kind = None;
     let mut stdin_scope = None;
     let mut call = match spec.action {
+        Action::Social(_) => social::call(spec.name, &operands, &options)?,
         Action::Artifact(_) => artifact::call(spec.name, &operands, &options)?,
         Action::Version | Action::Workspace | Action::Update => unreachable!(),
         Action::Info => Call::new(Method::GET, "/local/v1/info", Wire::Json),
@@ -912,6 +1018,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             } else {
                 let reply = daemon.request(&scope, call).await?;
                 match spec.action {
+                    Action::Social(_) => social::confirm(spec.name, &operands, &options, reply)?,
                     Action::Artifact(_) => {
                         let value = reply.into_json()?;
                         artifact::confirm(spec.name, &operands, &options, &value)?;

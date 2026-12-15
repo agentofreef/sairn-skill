@@ -1413,6 +1413,7 @@ fn room_invalidation<'route>(
     let destructive = matches!(
         (method, parts.as_slice()),
         (&Method::POST, ["topics", _, "leave"])
+            | (&Method::DELETE, ["topics", _])
             | (&Method::PUT, ["dm", _, "clear"])
             | (&Method::DELETE, ["topics", _, "messages", _])
     );
@@ -1751,6 +1752,21 @@ mod tests {
 
     #[test]
     fn only_confirmed_destructive_writes_invalidate_the_room() {
+        let topic = "/v1/topics/topic_test";
+        assert_eq!(
+            room_invalidation(&Method::DELETE, topic, StatusCode::NO_CONTENT, "", true),
+            Some(("topics", "topic_test"))
+        );
+        assert_eq!(
+            room_invalidation(
+                &Method::DELETE,
+                topic,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                false
+            ),
+            None
+        );
         let route = "/v1/dm/conv_test/clear";
         assert_eq!(
             room_invalidation(&Method::PUT, route, StatusCode::OK, "", true),

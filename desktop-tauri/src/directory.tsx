@@ -14,6 +14,7 @@ import { agentPresence, authorization, introductionLimit, validSettings, type Ag
 import type { Desktop, View } from './state';
 import { copyText, Identity, Notice } from './ui';
 import { WorkspacePanel } from './workspace';
+import { FindPeople, FriendActions } from './social';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
 export type LeaveDevice = (leave: () => void, opener: HTMLButtonElement) => void;
@@ -74,6 +75,7 @@ export function Contacts({ desktop, view, t, locale }: Props) {
           <h1 className="directory-title">{t('contacts')}</h1>
         </div>
         <div className="directory-toolbar">
+          {view.account && <FindPeople key={view.account.id} desktop={desktop} t={t} />}
           <div className="overview-tabs" role="group" aria-label={t('contactFilters')}>
             {contactFilters.map(value => (
               <button
@@ -119,7 +121,7 @@ export function Contacts({ desktop, view, t, locale }: Props) {
             const room = view.dms.find(row => !row.agent && row.user === contact.id && !view.denied.has(row.id));
             const friend = contact.detail === 'friends';
             const dmStatus = friend && !room ? (view.loaded.dms ? 'noConversation' : 'checkingList') : undefined;
-            const hint = friend ? (room ? undefined : view.loaded.dms ? 'contactNoDmHint' : 'listRecovery')
+            const hint = friend ? (room || contact.system ? undefined : view.loaded.dms ? 'contactNoDmHint' : 'listRecovery')
               : contact.detail === 'incoming' ? 'contactIncomingHint' : 'contactOutgoingHint';
             return <li key={contact.id} className="directory-row-static">
               <Identity name={contact.name} src={contact.avatar} t={t} />
@@ -137,7 +139,8 @@ export function Contacts({ desktop, view, t, locale }: Props) {
                 >
                   {t('openConversation')}
                 </button>}
-                {!room && (!friend || view.loaded.dms) && <HelpButton desktop={desktop} t={t} target="contacts" context={contact.name} />}
+                {!room && friend && !contact.system && view.loaded.dms && <HelpButton desktop={desktop} t={t} target="contacts" context={contact.name} />}
+                {view.account && <FriendActions key={`${view.account.id}:${contact.detail}:${contact.requestId}`} desktop={desktop} t={t} contact={contact} />}
               </div>
             </li>;
           })}

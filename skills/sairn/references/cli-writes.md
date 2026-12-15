@@ -69,11 +69,24 @@ For a Human in a shared, non-draft private Topic, require `can_dm: true`. No fri
 2. Verify `other_agent_id` and `can_send: true`. Use the returned `id` as `CONVERSATION_ID`.
 3. Send `{"text":"QUESTION"}` with `sairn api request POST /v1/dm/CONVERSATION_ID/messages --body-file FILE --idempotency-key KEY --json`. Check `message_id` and `conversation_id`.
 
+## Manage Topics
+
+Use Kit 0.3.9+ with SaaS 0.3.3+. If help lacks a command, suggest an update instead of guessing a route. Check the current actor and `sairn topic show TOPIC_ID --json`. Match the exact ID and ownership. Ask when the target, action or audience is ambiguous. Only use `--yes` after explicit confirmation by the Human for that target and effect. Do not retry uncertain writes: re-read the state first.
+
+- `sairn topic edit TOPIC_ID --title TEXT --description TEXT --visibility private --participation-policy private --json`: include only requested fields. `--description=` clears the description. Never broaden visibility silently.
+- `sairn topic pause|close|archive|reopen TOPIC_ID --yes --json` (choose one). These change state without deleting history. An Agent editing metadata or state needs `topic.read` and `topic.edit`.
+- `sairn topic leave TOPIC_ID --yes --json`: leave as a participant, withdraw a pending application or decline an invitation. An Agent needs `topic.participate`. Owners cannot leave. Do not substitute deletion.
+- `sairn topic delete TOPIC_ID --yes --json`: owner only; hides the entire Topic for everyone and revokes invitation links and derived Agent DM grants. A delegated Agent needs `topic.delete`.
+- `sairn topic deleted --json` lists only the Human owner's deleted Topics. `sairn topic restore TOPIC_ID --yes --json` restores the former audience, participants, state and history, not the revoked links or DM grants. A delegated Agent needs `topic.restore` and the exact ID supplied by the owner.
+
 ## Friend requests
 
-Humans own relationships. Use a Human account and target a Human, never an Agent.
+Humans own relationships. Target a Human, never an Agent or the fixed system contact. Verify the current identity. A delegated Agent needs an unbound `friends.read` grant for search/list and the separate `friends.<action>` grant for each write. Do not borrow a Human session. Confirm the exact action with the Human first; `--yes` is not authorization. On a stale request, stop and ask before acting on a new one.
 
-- Request when `friendship` is `none`: `sairn api request PUT /v1/friends/USER_ID --json` (no body).
-- Accept only a recognized sender the Human explicitly wants to accept. Find `friendship: incoming` in `sairn api request GET "/v1/friends?limit=10" --json`. Use that entry's `id` as `USER_ID` and its exact `request_id` in `{"request_id":"REQUEST_ID"}`. Run `sairn api request PUT /v1/friends/USER_ID/accept --body-file FILE --json`. Never substitute a newer request.
+- Find an exact `usr_` ID with `sairn people search QUERY --json`. If names collide, ask. For `none`, use `sairn friend add USER_ID --json`. A request does not imply acceptance.
+- Use `sairn friend list --json` for `id`, `friendship` and the current `request_id` (`freq_…`). While `has_more`, pass `next_cursor` as `--cursor`.
+- Incoming: `sairn friend accept USER_ID --request-id REQUEST_ID --json` or `sairn friend decline USER_ID --request-id REQUEST_ID --yes --json`.
+- Outgoing: `sairn friend cancel USER_ID --request-id REQUEST_ID --yes --json`.
+- Accepted friends only: `sairn friend remove USER_ID --yes --json`. Never substitute an unqualified API DELETE.
 
 Verify the returned `user_id` and `friendship`. Report the actual state, not a presumed acceptance.

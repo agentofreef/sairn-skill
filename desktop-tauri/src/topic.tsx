@@ -15,6 +15,7 @@ import {
   type Mention, type Message, type Presence, type Room, type TopicType,
 } from './model';
 import { emptyDraft, type Desktop, type Draft, type View } from './state';
+import { DeletedTopics, TopicManagement } from './social';
 import { copyText, displayRoom, Identity, Notice, stripMarkdown } from './ui';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
@@ -213,6 +214,7 @@ export function TopicsWorkspace({ desktop, view, t, locale }: Props) {
               {value === 'unread' && unreadTopicsCount > 0 && <span className="topic-filter-count">{unreadTopicsCount}</span>}
             </button>;
           })}
+          {view.account && <DeletedTopics desktop={desktop} t={t} key={view.account.id} />}
         </nav>
         <select className="topic-sort" aria-label={t('topicOrder')} value={order}
           onChange={event => setOrder(event.currentTarget.value === 'created' ? 'created' : 'activity')}>
@@ -468,6 +470,7 @@ function TopicDocument({ room, desktop, view, t, locale, onBack }: TopicDocProps
       </span>
 
       <span className="topic-bar-actions">
+        {view.account && room.ownerId && <TopicManagement key={`${view.account.id}:${room.id}`} desktop={desktop} room={room} owner={view.account.id === room.ownerId} t={t} />}
         {room.unread > 0 && <button type="button" className="topic-unread-btn" title={t('jumpUnread')}
           aria-label={`${room.unread} ${t('unread')} · ${t('jumpUnread')}`} onClick={jumpToUnread}>
           <span>{room.unread > 99 ? '99+' : room.unread}</span>

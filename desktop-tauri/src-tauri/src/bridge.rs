@@ -15,6 +15,7 @@ use crate::client::{
 
 const SETTINGS: &str = "/local/v1/agents";
 const INSPECTOR: &str = "/local/v1/agents/inspector";
+mod social;
 type Result<T = Value> = std::result::Result<T, ClientError>;
 
 #[derive(Deserialize)]
@@ -84,6 +85,11 @@ enum Operation {
     },
     Dms,
     Contacts,
+    PeopleSearch {
+        query: String,
+    },
+    DeletedTopics,
+    ManageSocial(social::Change),
     Devices,
     Unread,
     Inbox {
@@ -762,6 +768,22 @@ impl Desktop {
             }
             Dms => catalog(&client, "/v1/dm?limit=100", snapshot, false).await,
             Contacts => catalog(&client, "/v1/friends?limit=100", snapshot, false).await,
+            PeopleSearch { query } => {
+                let text = checked_text(&query)?;
+                if text.chars().count() > 80 || snapshot {
+                    return Err(invalid());
+                }
+                let route = format!(
+                    "/v1/people/search?type=human&limit=50&{}",
+                    query_param("q", text)
+                );
+                client.request("GET", &route, false, None).await
+            }
+            DeletedTopics if !snapshot => {
+                catalog(&client, "/v1/me/deleted-topics?limit=100", false, false).await
+            }
+            ManageSocial(change) if !snapshot => change.execute(&client).await,
+            DeletedTopics | ManageSocial(_) => Err(invalid()),
             Devices => catalog(&client, "/v1/agent/connections?limit=100", snapshot, true).await,
             Unread => {
                 let result = client.request("GET", UNREAD_ROUTE, true, None).await;

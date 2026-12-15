@@ -83,6 +83,44 @@ function fixture(overrides: Partial<Record<Request['op'], (request: Request) => 
   return { desktop: relaunch(), calls, overrides, relaunch, storage, saved };
 }
 
+test('social management checks request IDs and never removes a different contact on a bad receipt', async () => {
+  const requestId = `freq_${'c'.repeat(32)}`;
+  const { desktop, calls } = fixture({
+    contacts: () => page([{ id: ownerId, display_name: 'Other', friendship: 'incoming', request_id: requestId }]),
+    manage_social: () => ({ user_id: humanId, friendship: 'none' }),
+    people_search: () => page([{ type: 'human', id: ownerId, display_name: 'Other', friendship: 'none' },
+      { type: 'agent', id: agentId, display_name: 'Agent', friendship: 'none' }]),
+  });
+  await desktop.refresh();
+  assert.equal(desktop.get().contacts[0].requestId, requestId);
+  assert.deepEqual((await desktop.findPeople('Other')).items.map(item => item.id), [ownerId]);
+  await assert.rejects(desktop.manageSocial({ action: 'decline_friend', id: ownerId, request_id: requestId }));
+  assert.equal(desktop.get().contacts.length, 1);
+  assert.deepEqual(calls.at(-1), { op: 'manage_social', action: 'decline_friend', id: ownerId, request_id: requestId, revision });
+});
+
+test('confirmed deletion removes the active topic and history; a late result cannot affect a new session', async () => {
+  const { desktop, overrides } = fixture({ manage_social: () => ({ topic_id: topicId, confirmed: true }) });
+  await desktop.refresh();
+  desktop.select('topic', topicId);
+  await desktop.loadHistory(desktop.get().topics[0]);
+  overrides.topics = () => page([]);
+  await desktop.manageSocial({ id: topicId, action: 'delete_topic' });
+  assert.equal(desktop.get().topics.length, 0);
+  assert.equal(desktop.get().histories[topicId], undefined);
+  assert.equal(desktop.get().selected.topic, undefined);
+  await desktop.refresh();
+  const pending = deferred();
+  overrides.manage_social = () => pending.promise;
+  const restoring = desktop.manageSocial({ id: topicId, action: 'restore_topic' });
+  overrides.session = () => ({ revision: null, version: '0.3.9' });
+  await desktop.refresh();
+  assert.equal(desktop.get().phase, 'guest');
+  pending.resolve({ topic_id: topicId, confirmed: true });
+  await assert.rejects(restoring);
+  assert.equal(desktop.get().account, undefined);
+});
+
 async function workspaceFixture(local = workspace) {
   const client = fixture({ devices: () => page([localAgent]), settings: () => inspector(local) });
   await client.desktop.refresh();

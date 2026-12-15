@@ -3919,6 +3919,134 @@ fn topic_invite_requires_a_saved_human_and_keeps_kinds_on_create() {
 }
 
 #[test]
+fn social_commands_search_humans_and_use_distinct_mutations() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for (args, method, route, body, receipt) in [
+        (
+            &["people", "search", "A & B"][..],
+            "GET",
+            "/v1/people/search?q=A+%26+B&type=human".to_owned(),
+            None,
+            json!({"items":[{"id":OWNER,"type":"human"}],"has_more":false}),
+        ),
+        (
+            &["friend", "remove", OWNER, "--yes"],
+            "DELETE",
+            format!("/v1/friends/{OWNER}/accepted"),
+            None,
+            json!({"user_id":OWNER,"friendship":"none"}),
+        ),
+        (
+            &["topic", "edit", MANAGED_TOPIC, "--description="],
+            "PATCH",
+            format!("/v1/topics/{MANAGED_TOPIC}"),
+            Some(json!({"description":""})),
+            json!({"id":MANAGED_TOPIC,"description":""}),
+        ),
+        (
+            &["topic", "archive", MANAGED_TOPIC, "--yes"],
+            "PATCH",
+            format!("/v1/topics/{MANAGED_TOPIC}"),
+            Some(json!({"state":"archived"})),
+            json!({"id":MANAGED_TOPIC,"state":"archived"}),
+        ),
+    ] {
+        let (child, mut peer) = fixture.connect(fixture.command(args).arg("--json"));
+        peer.info();
+        let request = peer.request(method, &route);
+        request.scope(Some(BASE), Some(("human", HUMAN)));
+        if let Some(body) = body {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                body
+            );
+        } else {
+            assert!(request.body.is_empty());
+        }
+        peer.json("200 OK", Some("human"), receipt.clone());
+        peer.done();
+        assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    }
+}
+
+#[test]
+fn social_commands_bind_targets_require_confirmation_and_verify_receipts() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let request_id = "freq_0123456789abcdef0123456789abcdef";
+    for args in [
+        &["topic", "delete", MANAGED_TOPIC][..],
+        &["topic", "edit", MANAGED_TOPIC],
+        &["topic", "leave", "../me", "--yes"],
+        &["friend", "remove", OWNER],
+        &["friend", "cancel", OWNER, "--yes"],
+        &["friend", "accept", OWNER, "--request-id", OWNER],
+        &["friend", "decline", OWNER, "--request-id", request_id],
+        &["friend", "add", CONNECTION],
+    ] {
+        error_json(
+            fixture.command(args).arg("--json").output().unwrap(),
+            2,
+            "invalid_usage",
+        );
+    }
+    for (action, method, suffix) in [
+        ("delete", "DELETE", ""),
+        ("leave", "POST", "/leave"),
+        ("restore", "POST", "/restore"),
+    ] {
+        let (child, mut peer) = fixture.connect(&mut fixture.command(&[
+            "topic",
+            action,
+            MANAGED_TOPIC,
+            "--yes",
+            "--json",
+        ]));
+        peer.info();
+        peer.request(method, &format!("/v1/topics/{MANAGED_TOPIC}{suffix}"))
+            .scope(Some(BASE), Some(("human", HUMAN)));
+        peer.respond(
+            "204 No Content",
+            &[(ipc::PROTOCOL, "1"), (ipc::ACTOR, "human")],
+            &[],
+        );
+        peer.done();
+        assert_eq!(
+            stdout_json(child.wait_with_output().unwrap()),
+            json!({"topic_id":MANAGED_TOPIC,"action":format!("topic {action}"),"confirmed":true})
+        );
+    }
+    let mut command = fixture.command(&[
+        "friend",
+        "decline",
+        OWNER,
+        "--request-id",
+        request_id,
+        "--yes",
+        "--json",
+    ]);
+    command
+        .env("AGENT_SOCIAL_TOKEN", AGENT)
+        .env("AGENT_SOCIAL_AGENT_ONLY", "1");
+    let (child, mut peer) = fixture.connect(&mut command);
+    peer.info();
+    let request = peer.request("POST", &format!("/v1/friends/{OWNER}/decline"));
+    request.scope(Some(BASE), Some(("agent", AGENT)));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"request_id":request_id})
+    );
+    peer.json(
+        "200 OK",
+        Some("agent"),
+        json!({"user_id":"wrong","friendship":"none"}),
+    );
+    peer.done();
+    assert!(!child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
 fn topic_join_uses_the_selected_actor_and_distinguishes_requested_from_active() {
     let fixture = Fixture::new();
     fixture.session(ipc::DEFAULT_API, HUMAN, FUTURE);

@@ -1,6 +1,6 @@
-import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type TopicPublish, type TopicTarget } from './ipc';
+import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type SocialChange, type TopicPublish, type TopicTarget } from './ipc';
 import {
-  account, agent, agentSettings, authorization, contact, history, inbox, localModelReport, mention, message, modelCatalog, preparations, record, room, rows, settingsRoster, unread, validSettings, validText, workspaceModes,
+  account, agent, agentSettings, authorization, contact, deletedTopic, history, inbox, localModelReport, mention, message, modelCatalog, person, preparations, record, room, rows, settingsRoster, unread, validSettings, validText, workspaceModes,
   type Account, type Agent, type AgentWorkspace, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster, type WorkspaceAccess,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
@@ -76,6 +76,8 @@ export class Desktop {
   private sessionEpoch = {};
   private selection = {};
   private catalogs = { topics: {}, dms: {} };
+  private contactCatalog = {};
+  private liveContacts = false;
   private roomEpochs = new Map<string, { membershipSince?: string }>();
   private timeouts = new Map<string, number>();
   private roomsRequireOnline = false;
@@ -108,6 +110,8 @@ export class Desktop {
     const denied = revision ? this.restoreDenials(revision) : new Set<string>();
     this.roomsRequireOnline = denied === null;
     this.scope = revision ? { revision } : undefined;
+    this.contactCatalog = {};
+    this.liveContacts = false;
     this.inboxJob = undefined;
     this.sessionEpoch = {};
     this.requests.clear();
@@ -237,6 +241,7 @@ export class Desktop {
       if (!this.view.account) await this.load(scope, this.roster);
       if (this.scope !== scope) return;
       const roster = this.deviceWrite ? null : this.roster;
+      const contacts = this.contactCatalog;
       let synced = false;
       try {
         const result = record(await this.call(scope, { op: 'sync' }));
@@ -249,6 +254,7 @@ export class Desktop {
       }
       if (this.scope !== scope) return;
       if (synced && this.roomsRequireOnline) this.saveDenials(scope.revision, this.view.denied, true);
+      if (synced && contacts === this.contactCatalog) this.liveContacts = false;
       if (synced !== this.view.synced) {
         this.set({ synced, notice: synced && this.view.notice === 'refreshFailed' ? undefined : this.view.notice });
       }
@@ -295,12 +301,63 @@ export class Desktop {
   }
 
   private async loadPart(scope: Scope, op: 'contacts' | 'unread', decode: (value: unknown) => Partial<View>, denied: Partial<View>) {
+    const catalog = this.contactCatalog;
+    const current = () => this.scope === scope && (op !== 'contacts' || catalog === this.contactCatalog);
     try {
-      const value = await this.read(scope, { op });
-      if (this.scope === scope) this.set(decode(value));
+      const value = await this.read(scope, { op }, op !== 'contacts' || !this.liveContacts);
+      if (current()) this.set(decode(value));
     } catch (error) {
-      if (this.scope === scope && accessDenied(failure(error))) this.set(denied);
+      if (current() && accessDenied(failure(error))) this.set(denied);
     }
+  }
+
+  private async socialRequest(request: Extract<ProtectedRequest, { op: 'deleted_topics' | 'people_search' | 'manage_social' }>) {
+    const scope = this.scope;
+    if (!scope || !this.view.account) throw { status: 401, code: 'session_changed' };
+    const value = await this.call(scope, request);
+    if (this.scope !== scope) throw { status: 409, code: 'session_changed' };
+    return value;
+  }
+
+  async findPeople(query: string) {
+    const value = await this.socialRequest({ op: 'people_search', query });
+    return { items: rows(value, person).filter(item => item.id !== this.view.account?.id), more: record(value).has_more === true };
+  }
+
+  async deletedTopics() {
+    return rows(await this.socialRequest({ op: 'deleted_topics' }), deletedTopic);
+  }
+
+  async manageSocial(change: SocialChange) {
+    const scope = this.scope;
+    const target = change.action.endsWith('_topic') ? this.getRoom('topic', change.id) : undefined;
+    const response = record(await this.socialRequest({ op: 'manage_social', ...change }));
+    if (!scope || this.scope !== scope) throw { status: 409, code: 'session_changed' };
+    const unconfirmed = { status: 502, code: 'invalid_response' };
+    if (change.action === 'edit_topic') {
+      const updated = room('topic', response);
+      if (!updated || updated.id !== change.id || Object.entries(change.fields).some(([key, value]) => response[key] !== value)) throw unconfirmed;
+      this.catalogs.topics = {};
+      if (target && this.authorized(target)) this.set({ topics: this.view.topics.map(item => item.id === change.id ? updated : item) });
+    } else if (change.action.endsWith('_topic')) {
+      if (response.topic_id !== change.id || response.confirmed !== true) throw unconfirmed;
+      if (change.action !== 'restore_topic' && target && this.authorized(target)) {
+        this.denyRoom(target);
+        if (this.view.page === 'topics' && this.view.selected.topic === target.id) this.navigate('topics');
+      }
+    } else {
+      const state = response.friendship;
+      if (response.user_id !== change.id || !(change.action === 'add_friend' ? ['incoming', 'outgoing', 'friends'].includes(String(state))
+        : change.action === 'accept_friend' ? state === 'friends' : state === 'none')) throw unconfirmed;
+      this.contactCatalog = {};
+      this.liveContacts = true;
+      if (state === 'none') this.set({ contacts: this.view.contacts.filter(item => item.id !== change.id) });
+      if (state === 'friends') this.set({ contacts: this.view.contacts.map(item => item.id === change.id ? { ...item, detail: 'friends', requestId: undefined } : item) });
+    }
+    const refresh = () => { if (this.scope === scope) void this.refresh(true); };
+    if (this.syncJob) void this.syncJob.task.then(refresh, refresh);
+    else refresh();
+    return response.friendship;
   }
 
   refreshInbox(direction?: 'previous' | 'next') {

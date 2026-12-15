@@ -6,12 +6,14 @@ export type Account = { id: string; name: string; avatar?: string };
 export type Room = {
   kind: Kind; id: string; conversation: string; name: string; activity: number;
   visibility?: 'public' | 'private' | 'unlisted'; topicState?: string;
+  participationPolicy?: 'private' | 'open';
   description?: string; topicType?: TopicType; ownerId?: string; ownerName?: string; ownerAvatar?: string;
   participantCount?: number; messageCount?: number; githubLinked?: boolean; githubWrites?: boolean; createdAt?: number;
   agent?: string; user?: string; membershipSince?: string; avatar?: string; system: boolean; canSend: boolean; presence: Presence;
   unread: number; readThrough: number; revision: number;
 };
-export type Contact = { id: string; name: string; avatar?: string; detail: 'friends' | 'incoming' | 'outgoing' };
+export type Contact = { id: string; name: string; avatar?: string; detail: 'friends' | 'incoming' | 'outgoing'; requestId?: string; system?: boolean };
+export type Person = Contact | { id: string; name: string; detail: 'none' };
 export type Agent = {
   id: string; name: string; description: string; presence: Presence;
   device?: { id?: string; name: string; presence: Presence }; expires: number; revoked: boolean; hidden: boolean;
@@ -110,7 +112,7 @@ const avatar = (value: unknown) => typeof value === 'string' && value.length <= 
   /^https:\/\/avatars\.githubusercontent\.com\/[^\s\\#\p{Cc}]+$/u.test(value) ? value : undefined;
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const optionalCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-const id = (value: unknown, prefix: 'agtc' | 'art' | 'conv' | 'dev' | 'msg' | 'topic' | 'usr') =>
+const id = (value: unknown, prefix: 'agtc' | 'art' | 'conv' | 'dev' | 'freq' | 'msg' | 'topic' | 'usr') =>
   typeof value === 'string' && value.startsWith(`${prefix}_`) && /^[0-9a-f]{32}$/.test(value.slice(prefix.length + 1))
     ? value : undefined;
 const status = (value: unknown): Presence => value === 'online' || value === 'offline' ? value : 'unknown';
@@ -157,6 +159,7 @@ export function room(kind: Kind, value: unknown): Room | undefined {
   const activity = Math.max(0, ...[row.last_message_at, row.updated_at, row.created_at].map(time).filter(Number.isFinite));
   return { kind, id: roomId, conversation, name, system, canSend, visibility, activity, agent, user, membershipSince, avatar: avatar(row.other_avatar_url),
     topicState: kind === 'topic' ? string(row.state) : undefined,
+    participationPolicy: row.participation_policy === 'open' || row.participation_policy === 'private' ? row.participation_policy : undefined,
     description: kind === 'topic' ? multiline(row.description) : undefined,
     topicType,
     ownerId: kind === 'topic' ? id(row.owner_id, 'usr') : undefined,
@@ -176,7 +179,26 @@ export function contact(value: unknown): Contact | undefined {
   const contactId = id(row.id, 'usr');
   const name = label(row.display_name);
   const detail = row.friendship;
-  if (contactId && name && (detail === 'friends' || detail === 'incoming' || detail === 'outgoing')) return { id: contactId, name, detail, avatar: avatar(row.avatar_url) };
+  if (contactId && name && (detail === 'friends' || detail === 'incoming' || detail === 'outgoing')) {
+    return { id: contactId, name, detail, avatar: avatar(row.avatar_url), requestId: id(row.request_id, 'freq'), system: row.is_system === true };
+  }
+}
+
+export function person(value: unknown): Person | undefined {
+  const row = record(value);
+  if (row.type !== 'human' || row.is_system) return;
+  const user = id(row.id, 'usr');
+  const name = label(row.display_name);
+  if (user && name && row.friendship === 'none') return { id: user, name, detail: 'none' };
+  return contact(row);
+}
+
+export function deletedTopic(value: unknown) {
+  const row = record(value);
+  const topic = id(row.id, 'topic');
+  const title = label(row.title);
+  const deletedAt = time(row.deleted_at);
+  if (topic && title && Number.isFinite(deletedAt)) return { id: topic, title, deletedAt };
 }
 
 export function agent(value: unknown): Agent | undefined {

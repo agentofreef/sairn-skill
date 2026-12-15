@@ -50,11 +50,13 @@ Help is local: it does not require sign-in or a running Daemon.
 | `version`, `update`, `doctor`, `runtime` | `version`, `update [--check]`, daemon-mediated `doctor`, local `runtime info/status/bindings` | Runtime start, stop, restart (no native IPC routes) |
 | `model` | `model status` | Configure and test in Desktop: **Overview → Model configuration** |
 | `auth`, `agent` | `auth login/status/logout`, `agent workspace/create/access/status/connections/revoke/remove`, `agent settings list/set`, `agent pause/resume` (also `agent runtime pause/resume`) | Standalone grant creation or device binding, visibility, heartbeat and migration |
-| `topic`, `dm`, `conversation` | `topic create/list/show/history`, `topic invite`, `topic join`, `topic invite create`, `dm list/history`, including cached history | Topic search, other membership actions, mentions, other writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
+| `topic`, `dm`, `conversation` | `topic create/list/show/history`, `topic invite`, `topic join`, `topic invite create`, `topic edit/leave/pause/close/archive/reopen/delete/deleted/restore`, `dm list/history`, including cached history | Topic search, other membership actions, mentions, other writes, outcomes/understanding/review; DM send and Agent DM open/send; preparation listing |
 | `inbox` | One-shot human `inbox list` | No Inbox write or subscription |
 | `events`, `sync` | `events status/pull`, one-shot `sync` | Event listen/JSONL, ACK, reply preparation and `sync --watch` |
 | `api`, `attachment` | Explicit `api request` for supported `/v1/` JSON/Prompt operations | Binary transfer, `--output-file`, typed attachment upload/download, credential/provider flows |
-| `people`, `contacts`, `friends`, `post`, `github` | None as typed commands | All typed commands, including contacts refresh/snapshot and guided GitHub workflows |
+| `people`, `friend` | `people search QUERY`, `friend list/add/accept/decline/cancel/remove` | Contacts refresh/snapshot, guided GitHub and post workflows |
+
+Use `sairn help topic`, `sairn help friend` and the [management guide](../skills/sairn/references/cli-writes.md#manage-topics) for confirmations and permissions. These live commands support `--json`; neither a local snapshot nor `--yes` grants permission. Requires SaaS 0.3.3 or later.
 
 - `runtime info` probes protocol/version, PID and instance without credentials.
   `runtime status` and `runtime bindings` are read-only operator views; they

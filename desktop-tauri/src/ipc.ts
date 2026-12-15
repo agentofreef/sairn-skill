@@ -24,7 +24,15 @@ export type LocalModelRequest = { op: 'local_model' } | { op: 'check_local_model
   };
 };
 export type ListModelsRequest = { op: 'list_local_models'; connection: ModelConnection };
+export type TopicFields = Partial<Record<'title' | 'description' | 'visibility' | 'participation_policy' | 'state', string>>;
+export type SocialChange =
+  | { action: 'edit_topic'; id: string; fields: TopicFields }
+  | { action: 'delete_topic' | 'leave_topic' | 'restore_topic' | 'add_friend' | 'remove_friend'; id: string }
+  | { action: 'accept_friend' | 'decline_friend' | 'cancel_friend'; id: string; request_id: string };
 export type ProtectedRequest = (ReadRequest & { snapshot?: boolean })
+  | { op: 'people_search'; query: string }
+  | { op: 'deleted_topics' }
+  | ({ op: 'manage_social' } & SocialChange)
   | { op: 'artifact'; id: string }
   | { op: 'artifact_vote'; id: string; document_revision: number; choice: number; key: string }
   | { op: 'artifact_calculate'; id: string; document_revision: number; quantity: number }

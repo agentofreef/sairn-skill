@@ -145,7 +145,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
         }
-        let grant = self
+        let (_, grant) = self
             .send(
                 "POST",
                 "/v1/auth/device",
@@ -172,7 +172,7 @@ impl Client {
         if &sessions.revision(base).map_err(unavailable)? != expected {
             return Err(ClientError::new(409, "session_changed"));
         }
-        let result = self
+        let (_, result) = self
             .send(
                 "POST",
                 "/v1/auth/device/token",
@@ -257,7 +257,7 @@ impl Client {
         body: Option<Value>,
         token: Option<&str>,
         key: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<(u16, Value)> {
         let directory = self.directory.as_deref().ok_or_else(offline)?;
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| ClientError::new(400, "invalid_request"))?;
@@ -328,15 +328,16 @@ impl Client {
                 return Err(ClientError::new(502, "actor_mismatch"));
             }
             if parts.status.as_u16() == 204 {
-                return Ok(Value::Null);
+                return Ok((204, Value::Null));
             }
-            decode(body).await.map_err(|error| {
+            let value = decode(body).await.map_err(|error| {
                 if key.is_some() {
                     io_error(&method)
                 } else {
                     error
                 }
-            })
+            })?;
+            Ok((parts.status.as_u16(), value))
         })
         .await
         .unwrap_or_else(|_| Err(io_error(&method)))
@@ -353,6 +354,21 @@ impl ScopedClient {
     ) -> Result<Value> {
         self.authenticated(method, route, snapshot, body, None)
             .await
+            .map(|(_, value)| value)
+    }
+
+    pub(crate) async fn confirmed_write(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<Value>,
+        expected: u16,
+    ) -> Result<Value> {
+        let (status, value) = self.authenticated(method, route, false, body, None).await?;
+        if status != expected {
+            return Err(invalid_response());
+        }
+        Ok(value)
     }
 
     pub(crate) async fn send_message(&self, route: &str, body: Value) -> Result<Value> {
@@ -371,6 +387,7 @@ impl ScopedClient {
     ) -> Result<Value> {
         self.authenticated("POST", route, false, Some(body), Some(key))
             .await
+            .map(|(_, value)| value)
     }
 
     async fn authenticated(
@@ -380,7 +397,7 @@ impl ScopedClient {
         snapshot: bool,
         body: Option<Value>,
         key: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<(u16, Value)> {
         let current = || self.client.revision().as_deref() == Some(self.revision.as_str());
         if !current() {
             return Err(ClientError::new(401, "session_changed"));
