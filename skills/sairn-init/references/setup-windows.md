@@ -43,7 +43,13 @@ After refreshing, the helper compares the version in the refreshed release pin w
 
 - **Skill refresh failed:** the suite has not been replaced. Report the affected copy, the local and published versions, and the command and directory when provided. If the refresh timed out, files may still be changing. Wait for it to finish before considering another attempt.
 - **Skill lock verification failed after refresh:** Skill files may already have changed. Report the affected Skill and check the original project `skills-lock.json` or global `.agents/.skill-lock.json` and the connection to the official source. Preserve the lock and any local edits. Do not proceed to suite installation until the refreshed copy can be verified.
-- **PowerShell failure:** report the operation and timeout if shown, not raw logs. For `update_recovery_unconfirmed` or “Recovery is unconfirmed”, keep the setup lock and backup intact. Do not retry or reinstall. The installed files and running processes must be verified before recovery.
+- **PowerShell failure:** report the last step, operation and timeout if shown, not raw logs. For `update_recovery_unconfirmed` or “Recovery is unconfirmed”, keep the setup lock and backup intact. Stop rather than retrying automatically or reinstalling.
+
+### Interrupted Windows update
+
+If the user explicitly requests another update, use the same update command once. The refreshed helper checks whether the previous installer is still running and verifies the saved registry snapshot, installation receipt, executable checksums and versions, current Desktop registration and process identities. An intact previous installation can proceed even if its Daemon was stopped. A replacement must also have the previous suite in the backup and a matching Daemon answering private IPC. A working Jcode can have changed independently. Verification does not run programs from the backup or delete it.
+
+The helper reports `Recovery: verified-existing` on a verified result; Kit 0.3.8+ exposes it as `recovery: verified-existing` in CLI JSON. The text CLI shows the current stage and elapsed time during long waits. `--check` and fresh setup cannot clear a recovery lock. If the updater is still active, let it finish. If verification fails, report the blocker and preserve `%LOCALAPPDATA%\sairn-install.lock` and the `previous-for-release` directory it identifies. Do not move files, edit the registry or remove the lock manually.
 
 ### Repair an older Claude Code copy
 

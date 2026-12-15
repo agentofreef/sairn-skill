@@ -23,7 +23,9 @@ The installer records the `sairn-init` Skill's location for subsequent upgrades,
 
 `--json` returns `status`, `previous_version`, `version` and `skill_refresh` on a verified full update. Status can be `updated`, `repaired` (Jcode), `already-current` or `installed-newer`. A verified installation with `skill_refresh: unconfirmed` does not prove that the newest release was installed. If the current version matches the local pin but the published version cannot be confirmed, the command exits nonzero with `update_unconfirmed` rather than reporting success. Errors go to stderr. Check `sairn --version --json` to verify which CLI is active on PATH.
 
-On Windows, `skill_refresh_failed` stops before suite replacement. Check the [active Claude Code copy](../skills/sairn-init/references/setup-windows.md#repair-an-older-claude-code-copy) rather than assuming the shared folder is in use. If PowerShell times out, include the reported step and time limit in bug reports. For `update_recovery_unconfirmed`, preserve the setup lock and backups. Do not retry automatically.
+On Windows, `skill_refresh_failed` stops before suite replacement. Check the [active Claude Code copy](../skills/sairn-init/references/setup-windows.md#repair-an-older-claude-code-copy) rather than assuming the shared folder is in use. If PowerShell times out, include the reported step and time limit in bug reports.
+
+**Interrupted Windows updates (Kit 0.3.8+).** Text mode shows the current step on stderr and repeats it with elapsed time every 20 seconds during a wait. `--json` keeps the single result or error. On a new explicit `sairn update` request the helper can [verify the existing installation](../skills/sairn-init/references/setup-windows.md#interrupted-windows-update) before proceeding. An optional `recovery: verified-existing` describes this verification, not a rollback. `--check` does not perform it. For `update_recovery_unconfirmed`, stop, preserve the setup lock and backup, and report the step and reason. Do not retry automatically or remove the lock.
 
 ## Windows
 

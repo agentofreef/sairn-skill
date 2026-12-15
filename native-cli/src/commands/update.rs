@@ -4,8 +4,12 @@ use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
     env, fs,
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const HELP: &str =
@@ -13,6 +17,8 @@ pub(super) const HELP: &str =
 No SAIRN sign-in or project is required. Refresh the installed Skills and apply their
 verified Agent Kit release. This can restart the Daemon. Quit Desktop from the
 Windows tray first. A working Jcode is kept. This is not a fresh install.
+On Windows a new update request can verify an interrupted installation before
+continuing. Keep the setup lock and backups if verification fails.
 
 --check compares this CLI with the published release pin only. It does not refresh
 Skills, install anything or restart services.
@@ -51,7 +57,7 @@ pub(super) fn run(check: bool, style: Style) -> Result<Reply> {
     if !style.json {
         eprintln!("Refreshing SAIRN Skills and checking the installed Agent Kit…");
     }
-    let output = command
+    command
         .arg(script)
         .arg("--update")
         .current_dir(home)
@@ -59,16 +65,95 @@ pub(super) fn run(check: bool, style: Style) -> Result<Reply> {
         .env_remove("SAIRN_SKILL_REFRESH_DETAIL")
         .env_remove("BASH_ENV")
         .env_remove("NODE_OPTIONS")
-        .env("SAIRN_CLI_UPDATE", "1")
-        .output()
-        .map_err(|error| {
-            Error::new(
-                1,
-                "updater_unavailable",
-                format!("Could not start the SAIRN updater: {error}."),
-            )
-        })?;
+        .env("SAIRN_CLI_UPDATE", "1");
+    let output = run_installer(&mut command, cfg!(windows) && !style.json)?;
     update_result(output, style)
+}
+
+fn update_stage(line: &str) -> Option<&'static str> {
+    Some(match line.strip_prefix("SAIRN_UPDATE stage=")? {
+        "verify-owner" => "Checking whether another installer is still running",
+        "verify-backup" => "Checking the interrupted update's backup",
+        "verify-files" => "Verifying the installed files and versions",
+        "verify-registry" => "Checking the Desktop registration",
+        "verify-processes" => "Verifying the running CLI, Desktop, Daemon and Workers",
+        "check-suite" => "Checking the installed Agent Kit",
+        "download" => "Downloading and verifying the release packages",
+        "preflight" => "Checking running programs and prerequisites",
+        "stop-daemon" => "Waiting for the previous Daemon to stop",
+        "switch-files" => "Switching to the new installation",
+        "install-desktop" => "Installing and verifying Desktop",
+        "start-daemon" => "Starting the new Daemon and checking IPC",
+        "start-desktop" => "Checking that Desktop opens a window",
+        _ => return None,
+    })
+}
+
+fn show_progress(updates: mpsc::Receiver<&'static str>, mut output: impl Write) {
+    let mut stage = "Refreshing SAIRN Skills";
+    let mut started = Instant::now();
+    loop {
+        match updates.recv_timeout(Duration::from_secs(20)) {
+            Ok(next) => {
+                stage = next;
+                started = Instant::now();
+                let _ = writeln!(output, "{stage}…");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let elapsed = started.elapsed().as_secs();
+                let _ = writeln!(output, "{stage}… ({elapsed}s elapsed)");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn run_installer(command: &mut Command, live: bool) -> Result<Output> {
+    let unavailable = |error| {
+        Error::new(
+            1,
+            "updater_unavailable",
+            format!("Could not start the SAIRN updater: {error}."),
+        )
+    };
+    if !live {
+        return command.output().map_err(unavailable);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(unavailable)?;
+    let stderr = child.stderr.take().expect("piped installer stderr");
+    let (progress, updates) = mpsc::channel();
+    let reporter = thread::spawn(move || show_progress(updates, io::stderr()));
+    let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut lines = BufReader::new(stderr);
+        let mut captured = Vec::new();
+        loop {
+            let start = captured.len();
+            if lines.read_until(b'\n', &mut captured)? == 0 {
+                return Ok(captured);
+            }
+            let line = String::from_utf8_lossy(&captured[start..]);
+            if let Some(stage) = update_stage(line.trim_end()) {
+                let _ = progress.send(stage);
+            }
+        }
+    });
+    let result = child.wait_with_output();
+    let logs = reader.join();
+    let _ = reporter.join();
+    let (Ok(mut output), Ok(Ok(stderr))) = (result, logs) else {
+        return Err(Error::new(
+            7,
+            "update_recovery_unconfirmed",
+            "Lost contact with the updater after it started. Keep the setup lock and backups. Do not retry automatically.",
+        ));
+    };
+    output.stderr = stderr;
+    Ok(output)
 }
 
 #[cfg(windows)]
@@ -319,6 +404,7 @@ struct Report {
     version: String,
     update_check: String,
     skill_refresh: String,
+    recovery: Option<String>,
 }
 
 fn update_result(output: Output, style: Style) -> Result<Reply> {
@@ -432,11 +518,24 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
         }
         _ => return Err(unverified()),
     };
+    let recovered = match report.recovery.as_deref() {
+        None => false,
+        Some("verified-existing") => true,
+        Some(_) => return Err(unverified()),
+    };
     if style.json {
-        Ok(Reply::Json(
-            json!({"status": report.update_check, "previous_version": previous, "version": version, "skill_refresh": report.skill_refresh}),
-        ))
-    } else if confirmed {
+        let mut result = json!({"status": report.update_check, "previous_version": previous, "version": version, "skill_refresh": report.skill_refresh});
+        if recovered {
+            result["recovery"] = json!("verified-existing");
+        }
+        return Ok(Reply::Json(result));
+    }
+    let message = if recovered {
+        format!("Verified the installation left by an interrupted update. {message}")
+    } else {
+        message
+    };
+    if confirmed {
         Ok(Reply::Text(format!("{message}\n")))
     } else {
         Ok(Reply::Text(format!(
@@ -491,6 +590,12 @@ fn powershell_failure(detail: &str) -> String {
 
 fn installer_error(output: &Output) -> Error {
     let detail = String::from_utf8_lossy(&output.stderr);
+    let stage = detail
+        .lines()
+        .rev()
+        .find_map(update_stage)
+        .map(|name| format!("Last step: {name}. "))
+        .unwrap_or_default();
     let step = powershell_failure(&detail);
     let mentions = |markers: &[&str]| markers.iter().any(|marker| detail.contains(marker));
     if mentions(&[
@@ -500,11 +605,58 @@ fn installer_error(output: &Output) -> Error {
         "may need to be restored",
         "Do not retry automatically",
     ]) {
+        let reason = if mentions(&[
+            "without a readable owner",
+            "Could not confirm the setup lock owner",
+        ]) {
+            "Windows could not identify the previous installer. "
+        } else if detail.contains("installation receipt is missing") {
+            "The installation receipt is missing. "
+        } else if mentions(&[
+            "interrupted update backup",
+            "backup receipt",
+            "registry backup",
+            "The backup ",
+        ]) {
+            "The update backup is missing, incomplete or inconsistent. "
+        } else if detail.contains("does not match the pinned release") {
+            "The replacement differs from the pinned release. "
+        } else if mentions(&["does not match this release", "SHA-256 mismatch"]) {
+            "The installed files do not match the recorded checksums. "
+        } else if mentions(&[
+            "version mismatch",
+            "version probe failed",
+            "known release installation",
+        ]) {
+            "The installed components could not be verified as one release. "
+        } else if mentions(&[
+            "Desktop registry",
+            "Desktop uninstall receipt",
+            "Desktop path or per-user receipt",
+        ]) {
+            "The Desktop installation or registration is incomplete or changed. "
+        } else if detail.contains("replacement Daemon has not confirmed") {
+            "The new Daemon is not responding. Check 'sairn runtime info --json'. "
+        } else if detail.contains("original Daemon shutdown") {
+            "Windows did not confirm that the old Daemon stopped. "
+        } else if detail.contains("Runtime restore path is occupied") {
+            "Another installation occupies the Runtime folder. "
+        } else if detail.contains("Worker does not belong") {
+            "A Worker is not owned by the expected Daemon. "
+        } else if detail.contains("Close other SAIRN CLI processes") {
+            "Another SAIRN command is still running. Let it finish. "
+        } else if mentions(&["not the installed SAIRN CLI", "waiting SAIRN CLI"]) {
+            "The calling CLI could not be verified. Check 'where.exe sairn'. "
+        } else if detail.contains("lock changed") {
+            "Another process changed the setup lock. "
+        } else {
+            ""
+        };
         return Error::new(
             7,
             "update_recovery_unconfirmed",
             format!(
-                "{step}Recovery could not be verified. Keep the installer backups and any setup lock. Do not retry automatically."
+                "{stage}{step}{reason}Recovery could not be verified. Keep the installer backups and any setup lock. Do not retry automatically."
             ),
         );
     }
@@ -558,13 +710,109 @@ fn installer_error(output: &Output) -> Error {
     Error::new(
         1,
         "update_failed",
-        format!("{step}{message} (Installer {})", output.status),
+        format!("{stage}{step}{message} (Installer {})", output.status),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_only_known_recovery_stages_and_reasons() {
+        assert_eq!(update_stage("SAIRN_UPDATE stage=private"), None);
+        assert_eq!(update_stage("SAIRN_UPDATE stage=download private"), None);
+        let error = installer_error(&Output {
+            status: Default::default(),
+            stdout: Vec::new(),
+            stderr: b"SAIRN_UPDATE stage=verify-owner\r\nSAIRN_UPDATE stage=verify-files\r\nSAIRN_UPDATE stage=private\nRecovery is unconfirmed: The installed agent-social-worker.exe does not match this release; private".to_vec(),
+        });
+        let report = serde_json::to_value(error).unwrap();
+        assert_eq!(report["code"], "update_recovery_unconfirmed");
+        let message = report["message"].as_str().unwrap();
+        assert!(message.contains("Verifying the installed files"));
+        assert!(message.contains("checksums"));
+        assert!(!message.contains("private"));
+    }
+
+    #[test]
+    fn verified_recovery_is_reported_without_installation_details() {
+        let mut output = Output {
+            status: Default::default(),
+            stdout: serde_json::to_vec(&json!({
+                "Status":"verified", "PreviousVersion":"0.3.7", "Version":"0.3.7",
+                "UpdateCheck":"already-current", "SkillRefresh":"confirmed",
+                "Recovery":"verified-existing", "Backup":"private"
+            }))
+            .unwrap(),
+            stderr: b"SAIRN_UPDATE stage=verify-files\nprivate".to_vec(),
+        };
+        let style = Style {
+            json: true,
+            prompt: false,
+        };
+        let Reply::Json(report) = update_result(output.clone(), style).unwrap() else {
+            panic!()
+        };
+        assert_eq!(report["recovery"], "verified-existing");
+        assert!(!report.to_string().contains("private"));
+        let mut body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        body["Recovery"] = json!("unconfirmed");
+        output.stdout = serde_json::to_vec(&body).unwrap();
+        let error = update_result(output, style).err().unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "update_unconfirmed"
+        );
+    }
+
+    #[test]
+    fn recovery_errors_explain_the_blocker_but_never_echo_paths() {
+        for (detail, reason) in [
+            (
+                "The interrupted update backup is incomplete or inconsistent.",
+                "update backup",
+            ),
+            (
+                "The replacement Daemon has not confirmed activation over private IPC.",
+                "sairn runtime info",
+            ),
+            ("The previous Desktop registry changed.", "registration"),
+            (
+                "The replacement does not match the pinned release.",
+                "pinned release",
+            ),
+            (
+                "Could not confirm the setup lock owner.",
+                "previous installer",
+            ),
+        ] {
+            let error = installer_error(&Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: format!("Recovery is unconfirmed: {detail} C:\\private\\logs").into_bytes(),
+            });
+            let report = serde_json::to_value(error).unwrap();
+            assert_eq!(report["code"], "update_recovery_unconfirmed");
+            let message = report["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains("private"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_progress_drains_both_pipes_and_preserves_the_result() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "head -c 262144 /dev/zero; printf 'SAIRN_UPDATE stage=download\\n' >&2; head -c 262144 /dev/zero >&2"]);
+        let output = run_installer(&mut command, true).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 262144);
+        assert_eq!(
+            output.stderr.len(),
+            262144 + b"SAIRN_UPDATE stage=download\n".len()
+        );
+    }
 
     #[test]
     fn reports_the_powershell_step_without_losing_recovery_instructions() {

@@ -228,7 +228,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
         checks.plans++;
         if (config.planError) throw config.planError;
         if (!config.release) throw new Error('Incomplete published platform package.');
-        return { version };
+        return { version, desktopPins: config.pinnedDesktop };
       } };
     },
     stageRelease(_, plan, options) {
@@ -254,6 +254,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
       }
       writeDesktop(stagedDesktop, suiteVersion, family);
       const pins = desktopPins(stagedDesktop);
+      config.pinnedDesktop = structuredClone(pins);
       return { version: suiteVersion, releaseTag: `runtime-v${suiteVersion}`, bin, ...staged,
         jcodeSha256: digest(win32.join(bin, 'jcode.exe')), desktopPins: pins };
     },
@@ -337,7 +338,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
     assert.deepEqual(config.userPath, userPath);
   };
   return { ctx, config, events, checks, run, put, exists, remove, createProcess, previousIntact, recovered, prevPid, oldReceiptFile,
-    freshInstall, uninstall, quitDesktop, release, stageOptions, userPath, waitingCli };
+    freshInstall, uninstall, quitDesktop, release, stageOptions, userPath, waitingCli, exit: pid => entries.delete(pid) };
 }
 
 test('updates a running signed suite and records the actual Jcode and exact versions', async t => {
@@ -788,6 +789,201 @@ function takeLock(ctx) {
   ctx.lock = owner.lock;
   return owner.lock.path;
 }
+
+function interruptedSetup(context, options) {
+  const suite = fixture(context, options);
+  const { ctx, put, config } = suite;
+  const lock = win32.join(ctx.windows.localAppData, 'sairn-install.lock');
+  const stage = win32.join(ctx.windows.localAppData, 'sairn-install-bc2cdeef-e19f-4995-8866-a714762ca70b');
+  const recovery = win32.join(stage, 'previous-for-release');
+  const record = JSON.stringify({ pid: 4242, born: '123', recovery });
+  put(lock, record);
+  const snapshot = win32.join(recovery, 'desktop-registry.json');
+  put(snapshot, JSON.stringify(config.registry));
+  const original = ctx.ps;
+  ctx.ps = (command, params, settings) => {
+    if (params?.SAIRN_LOCK_PID) return params.SAIRN_LOCK_PID === '4242' ? config.owner ?? 'missing' : '555';
+    return original(command, params, settings);
+  };
+  return { ...suite, lock, record, snapshot, recovery, acquire: () => acquireLock(ctx, lock, suite.release) };
+}
+
+test('an explicit update verifies an intact old suite behind a legacy recovery lock and upgrades it', async context => {
+  const { ctx, acquire, lock, snapshot, events, run, exists, waitingCli } = interruptedSetup(context);
+  waitingCli();
+  acquire();
+  assert.deepEqual(events, []);
+  const result = await run();
+  assert.equal(result.UpdateCheck, 'updated');
+  assert.equal(result.Recovery, 'verified-existing');
+  releaseLock(ctx);
+  assert.ok(!exists(lock) && exists(snapshot));
+});
+
+async function interruptedReplacement(context) {
+  const suite = interruptedSetup(context);
+  const { ctx, run, recovery, config } = suite;
+  const previousRegistry = fs.readFileSync(win32.join(recovery, 'desktop-registry.json'));
+  const installed = await run();
+  fs.rmSync(recovery, { recursive: true });
+  fs.renameSync(win32.join(ctx.stage, 'previous-for-release'), recovery);
+  assert.deepEqual(fs.readFileSync(win32.join(recovery, 'desktop-registry.json')), previousRegistry);
+  config.owner = '456';
+  return { ...suite, installed };
+}
+
+test('a completed replacement can be verified on the next invocation without restarting its Daemon', async context => {
+  const { ctx, acquire, run, events, recovery, lock, exists, installed } = await interruptedReplacement(context);
+  const before = events.length;
+  acquire();
+  const current = await run();
+  assert.equal(current.UpdateCheck, 'already-current');
+  assert.equal(current.Recovery, 'verified-existing');
+  assert.equal(current.Daemon.pid, installed.Daemon.pid);
+  assert.equal(events.length, before);
+  releaseLock(ctx);
+  assert.ok(!exists(lock) && exists(win32.join(recovery, 'runtime', 'signed-build.json')));
+});
+
+test('an interrupted update before file replacement can continue from a stopped old suite', async context => {
+  const { ctx, acquire, run, events } = interruptedSetup(context, { running: false });
+  acquire();
+  assert.deepEqual(events, []);
+  assert.equal((await run()).UpdateCheck, 'updated');
+  releaseLock(ctx);
+});
+
+test('a later pinned release can upgrade a verified replacement with the old CLI parked separately', async context => {
+  const { ctx, config, events, run, quitDesktop, waitingCli, acquire, lock, recovery, exists } = await interruptedReplacement(context);
+  const parked = win32.join(recovery, 'sairn.exe');
+  fs.renameSync(win32.join(recovery, 'runtime', 'bin', 'sairn.exe'), parked);
+  config.releaseVersion = '1.2.5';
+  quitDesktop();
+  waitingCli();
+  const before = events.length;
+  acquire();
+  assert.equal(events.length, before);
+  const result = await run();
+  assert.equal(result.Recovery, 'verified-existing');
+  assert.equal(result.UpdateCheck, 'updated');
+  assert.equal(result.PreviousVersion, nextVersion);
+  assert.equal(result.Version, config.releaseVersion);
+  releaseLock(ctx);
+  assert.ok(!exists(lock));
+  assert.equal(fs.readFileSync(parked, 'utf8'), `${oldVersion}|old`);
+});
+
+for (const [failure, change, expected] of [
+  ['no Daemon', suite => suite.exit(suite.installed.Daemon.pid), /Daemon/],
+  ['missing previous receipt', suite => suite.remove(win32.join(suite.recovery, 'runtime', 'signed-build.json')), /backup|receipt/i],
+  ['damaged previous Desktop', suite => suite.put(win32.join(suite.recovery, 'desktop', `${desktop}.exe`), 'other'), /desktop/i],
+  ['wrong parked CLI', suite => suite.put(win32.join(suite.recovery, 'sairn.exe'), 'wrong'), /sairn.exe/],
+  ['mismatched pin', suite => { suite.config.pinnedDesktop.AppSha256 = 'a'.repeat(64); }, /pin/i],
+  ['missing previous files', suite => {
+    for (const name of ['runtime', 'desktop']) fs.rmSync(win32.join(suite.recovery, name), { recursive: true });
+  }, /backup|registry/i],
+]) {
+  test(`a replacement with ${failure} is not mistaken for a finished update`, async context => {
+    const suite = await interruptedReplacement(context);
+    change(suite);
+    const before = suite.events.length;
+    assert.throws(suite.acquire, error => {
+      assert.match(error.message, /Recovery is unconfirmed/);
+      assert.match(error.message, expected);
+      return true;
+    });
+    assert.equal(suite.events.length, before);
+    assert.equal(fs.readFileSync(suite.lock, 'utf8'), suite.record);
+    assert.ok(suite.exists(suite.snapshot));
+  });
+}
+
+for (const recovery of ['', null, 12, 'C:\\elsewhere\\previous-for-release']) {
+  test(`an invalid recovery path (${recovery}) cannot be reclaimed or bypassed by setup`, context => {
+    const { ctx, lock, record, acquire, events } = interruptedSetup(context);
+    const malformed = JSON.stringify({ ...JSON.parse(record), recovery });
+    fs.writeFileSync(lock, malformed);
+    assert.throws(() => acquireLock(ctx, lock), /Do not retry automatically/);
+    assert.throws(acquire, /Recovery is unconfirmed.*backup/i);
+    assert.equal(fs.readFileSync(lock, 'utf8'), malformed);
+    assert.deepEqual(events, []);
+  });
+}
+
+test('a live updater is busy, not a recovery candidate', context => {
+  const { config, lock, record, acquire, events } = interruptedSetup(context);
+  config.owner = '123';
+  assert.throws(acquire, /Another SAIRN setup is running/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), record);
+  assert.deepEqual(events, []);
+});
+
+for (const [reason, change, expected] of [
+  ['missing receipt', suite => suite.remove(suite.oldReceiptFile), /receipt/i],
+  ['uncertain owner', suite => { suite.config.owner = 'unknown'; }, /owner/],
+  ['unexpected CLI', suite => suite.createProcess('sairn', win32.join(suite.ctx.binDir, 'sairn.exe')), /CLI/],
+  ['partial move', suite => suite.put(win32.join(suite.recovery, 'sairn.exe'), 'parked'), /backup/i],
+  ['changed old registry', suite => { suite.config.registry.product.values.push({ name: 'Installer Language', kind: 'String', value: '1033' }); }, /registry/i],
+  ['mixed Worker', suite => suite.put(win32.join(suite.ctx.binDir, 'agent-social-worker.exe'), `${oldVersion}|different`), /worker/i],
+  ['missing Desktop', suite => suite.remove(suite.ctx.desktopExe), /Desktop/],
+  ['missing registry evidence', suite => suite.remove(suite.snapshot), /backup/i],
+  ['foreign Worker', suite => suite.createProcess('agent-social-worker', win32.join(suite.ctx.binDir, 'agent-social-worker.exe')), /Worker/],
+  ['invalid registry', suite => { suite.config.registry.product = null; }, /registry/i],
+]) {
+  test(`an interrupted update preserves the lock and makes no changes on ${reason}`, context => {
+    const suite = interruptedSetup(context);
+    change(suite);
+    assert.throws(suite.acquire, error => {
+      assert.match(error.message, /Recovery is unconfirmed/);
+      assert.match(error.message, expected);
+      return true;
+    });
+    assert.deepEqual(suite.events, []);
+    assert.equal(fs.readFileSync(suite.lock, 'utf8'), suite.record);
+    assert.ok(suite.exists(suite.recovery));
+  });
+}
+
+test('a competing replacement of the recovery record cannot be reclaimed', context => {
+  const { ctx, acquire, lock, record, events } = interruptedSetup(context);
+  const original = ctx.ps;
+  const other = record.replace('4242', '4321');
+  ctx.ps = (command, params, settings) => {
+    if (settings?.operation === 'read-registry') fs.writeFileSync(lock, other);
+    return original(command, params, settings);
+  };
+  assert.throws(acquire, /lock changed/);
+  assert.equal(ctx.recoveryVerified, undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), other);
+  assert.deepEqual(events, []);
+});
+
+test('a failed recovery marker write cannot truncate the setup lock or start replacement', async context => {
+  const { ctx, run, events, previousIntact } = fixture(context);
+  const lock = takeLock(ctx);
+  const original = fs.readFileSync(lock, 'utf8');
+  const rename = fs.renameSync;
+  context.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === lock) throw new Error('Recovery marker write interrupted.');
+    return rename(from, to);
+  });
+  await assert.rejects(run(), /marker write interrupted/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), original);
+  assert.ok(!events.some(([action]) => ['stop-daemon', 'move', 'nsis'].includes(action)));
+  previousIntact();
+});
+
+test('a different lock owner is never overwritten during cutover or cleanup', async context => {
+  const { ctx, run, events, previousIntact } = fixture(context);
+  const lock = takeLock(ctx);
+  const other = JSON.stringify({ pid: 4321, born: '1122' });
+  fs.writeFileSync(lock, other);
+  await assert.rejects(run(), /lock changed/);
+  assert.throws(() => releaseLock(ctx), /lock changed/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), other);
+  assert.ok(!events.some(([action]) => ['stop-daemon', 'move', 'nsis'].includes(action)));
+  previousIntact();
+});
 
 test('the setup lock names the backup before the update changes anything, and a killed run leaves it', async t => {
   const { ctx, config, run } = fixture(t);
