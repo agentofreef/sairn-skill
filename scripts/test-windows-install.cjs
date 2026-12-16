@@ -41,7 +41,7 @@ test('rejects the wrong PE architecture and out-of-bounds headers', testContext 
   assert.throws(() => assertNative(file, 'arm64'), /native Windows arm64/);
 });
 
-function hostFixture() {
+function hostFixture(execFile) {
   const image = arm64Image();
   const systemDir = 'C:\\Windows\\System32';
   const profile = 'C:\\Users\\Fixture';
@@ -52,7 +52,7 @@ function hostFixture() {
     reply: { status: 0, stdout: JSON.stringify({ nativeMachine: 0xaa64, systemDir, profile, localAppData }) },
   };
   const dependencies = {
-    'node:child_process': { spawnSync(file, args, options) {
+    'node:child_process': { execFile, spawnSync(file, args, options) {
       calls.push({ file, args, options });
       return fixture.reply;
     } },
@@ -70,6 +70,31 @@ function hostFixture() {
   runInNewContext(readFileSync(require.resolve('../skills/sairn-init/scripts/windows-host.cjs'), 'utf8'), sandbox);
   return Object.assign(fixture, { host: sandbox.module.exports.host });
 }
+
+test('download processes stay bounded and distinguish curl exits from timeouts without leaking child output', async () => {
+  const file = 'C:\\Windows\\System32\\curl.exe';
+  const args = ['-q', '--', 'https://example.invalid/private'];
+  const options = { cwd: 'C:\\Windows\\System32', env: { HTTPS_PROXY: 'private' }, timeout: 5460_000 };
+  let finish;
+  const ctx = hostFixture((command, argv, settings, done) => {
+    assert.equal(command, file);
+    assert.deepEqual(argv, args);
+    assert.deepEqual({ ...settings }, { ...options, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+    finish = done;
+    return {};
+  }).host();
+  const success = ctx.runDownload(file, args, options);
+  finish(null, '123\r\n', 'private');
+  assert.deepEqual({ ...await success }, { status: 0, stdout: '123' });
+  const retry = ctx.runDownload(file, args, options);
+  finish({ code: 28 }, '', 'private');
+  assert.equal((await retry).status, 28);
+  for (const [failure, code] of [[{ killed: true, code: null }, 'ETIMEDOUT'], [{ code: 'ENOENT' }, 'ENOENT']]) {
+    const failed = ctx.runDownload(file, args, options);
+    finish({ ...failure, message: 'private' }, '', 'private');
+    await assert.rejects(failed, { processError: true, code, message: `Could not run curl.exe (${code}).` });
+  }
+});
 
 test('PowerShell startup has its own bounded budget and a safe diagnostic even on the initial probe', () => {
   const fixture = hostFixture();
@@ -147,7 +172,7 @@ test('detached cleanup retries only the unique retired file, never the live CLI 
 
 test('release-only stops before prerequisites when no release is usable', async () => {
   const ctx = { arch: 'arm64', runtimeDir: 'C:\\SAIRN', binDir: 'C:\\SAIRN\\bin', checkPath: () => false, ps: () => '{}' };
-  const release = { stageRelease() { throw new Error('SHA-256 mismatch: jcode.exe'); } };
+  const release = { async stageRelease() { throw new Error('SHA-256 mismatch: jcode.exe'); } };
   const build = { ensureRuntimeTools: () => assert.fail('runtime prerequisites must not run') };
   const initial = { runtime: false, desktop: false };
 

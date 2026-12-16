@@ -1478,6 +1478,11 @@ async fn inspector_confines_workspace_details_to_an_active_matching_local_bindin
     cache(&grant);
     let path = directory.path().join("worktree-helper");
     let settings = json!({"name":"helper"});
+    let last_turn = json!({
+        "id":"026ad4bd-4f03-431a-8c21-2cbfd6bb405c", "at":"2026-12-16T01:02:03Z",
+        "outcome":"failed", "stage":"model", "code":"MODEL_RATE_LIMITED", "httpStatus":429,
+        "toolCount":0, "elapsedMs":17, "retrySafe":false,
+    });
     let mut entry = json!({"base":profile.base, "id":TARGET, "alias":"helper", "settings":settings,
         "token":"as_a_not_for_desktop",
         "binding":{"AgentID":"helper", "ConnectionID":TARGET,"DeviceID":DEVICE,"TopicID":TOPIC},
@@ -1528,15 +1533,35 @@ async fn inspector_confines_workspace_details_to_an_active_matching_local_bindin
     );
     assert!(!path.exists());
     entry["workspace"]["available"] = json!(true);
+    entry["workspace"]["lastTurn"] = last_turn.clone();
+    entry["workspace"]["inboxReady"] = json!(true);
     roster(&entry);
     assert_eq!(
         inspect().await.unwrap(),
         json!({"settings":{(TARGET):settings},"workspaces":{(TARGET):{
             "alias":"helper", "deviceId":DEVICE, "path":path,"mode":"standalone", "access":"read-only",
             "harness":"jcode", "revision":u64::MAX.to_string(), "available":true,
+            "lastTurn":last_turn,"inboxReady":true,
             "capability":if agent_social_runtime::JCODE_WORKSPACE {"full"} else {"none"},
         }}})
     );
+    assert_eq!(
+        agents
+            .serve(&projection, &remote, &profile, request(Method::GET, PATH))
+            .await
+            .unwrap(),
+        json!({(TARGET):settings})
+    );
+    for (field, value) in [
+        ("base", json!("https://other.example.com")),
+        ("alias", json!("reassigned")),
+    ] {
+        let mut foreign = entry.clone();
+        foreign[field] = value;
+        roster(&foreign);
+        assert_eq!(inspect().await.unwrap()["workspaces"], json!({}));
+    }
+    roster(&entry);
     for (field, value) in [
         ("device", json!({"id":OTHER_DEVICE})),
         ("topic_id", json!(null)),
@@ -1560,6 +1585,49 @@ async fn inspector_confines_workspace_details_to_an_active_matching_local_bindin
     assert_eq!(inspect().await.unwrap()["workspaces"], json!({}));
     projection.invalidate(&profile, None).unwrap();
     assert_eq!(inspect().await.unwrap_err().code, "unauthorized");
+}
+
+#[test]
+fn inspector_ignores_malformed_turns_without_losing_the_workspace() {
+    let grant: Grant = serde_json::from_value(json!({"id":TARGET,"topic_id":TOPIC,
+        "device":{"id":DEVICE},"expires_at":"2099-01-01T00:00:00Z"}))
+    .unwrap();
+    let project = |turn: Value, ready: Value| {
+        let entry: worker::WorkerEntry = serde_json::from_value(json!({
+            "base":"https://example.com", "id":TARGET, "alias":"helper",
+            "binding":{"AgentID":"helper","ConnectionID":TARGET,"DeviceID":DEVICE,"TopicID":TOPIC},
+            "workspace":{"owner":OWNER,"path":"/private/worktree-helper","available":false,
+                "mode":"standalone","access":"read-only","harness":"jcode","revision":7,
+                "lastTurn":turn,"inboxReady":ready}
+        }))
+        .unwrap();
+        entry.inspector_workspace(OWNER, &grant).unwrap()
+    };
+    let success = json!({"id":"1d4548de-d0f5-4d60-9002-563c2dadc848", "at":"2026-12-16T01:02:03Z",
+        "outcome":"success", "stage":"complete", "toolCount":2, "elapsedMs":31, "retrySafe":false});
+    let workspace = project(success.clone(), json!(false));
+    assert_eq!(workspace["lastTurn"], success);
+    assert_eq!(workspace["inboxReady"], false);
+    let workspace = project(success.clone(), json!("not a boolean"));
+    assert!(workspace.get("inboxReady").is_none());
+    assert_eq!(workspace["lastTurn"], success);
+    for (field, value) in [
+        ("id", json!("/private/local/path")),
+        ("at", json!("untrusted")),
+        ("stage", json!("session")),
+        ("code", json!("MODEL_TIMEOUT")),
+        ("httpStatus", json!(65535)),
+        ("toolCount", json!(65536)),
+        ("retrySafe", json!(true)),
+        ("model", json!("as_a_secret")),
+        ("stderr", json!("private output")),
+    ] {
+        let mut invalid = success.clone();
+        invalid[field] = value;
+        let workspace = project(invalid, json!(false));
+        assert!(workspace.get("lastTurn").is_none(), "{field}");
+        assert_eq!(workspace["inboxReady"], false);
+    }
 }
 
 #[tokio::test]

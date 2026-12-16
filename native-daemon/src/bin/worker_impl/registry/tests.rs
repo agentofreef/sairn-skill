@@ -307,6 +307,142 @@ fn inspector_metadata_uses_the_managed_checkout_and_exact_standalone_source() {
 }
 
 #[test]
+fn last_turn_and_inbox_readiness_require_the_same_live_inspector_binding() {
+    let fixture = Fixture::new();
+    let mut config = fixture.agent("reader", '3');
+    let fields = config.as_object_mut().unwrap();
+    fields.remove("claude");
+    fields.remove("claudeEnvFile");
+    fields.extend([
+        ("harness".into(), json!("jcode")),
+        ("jcode".into(), json!("/opt/jcode")),
+        ("baseline".into(), json!("main")),
+        ("branch".into(), json!("agent-social/reader-binding")),
+        ("deviceId".into(), json!(id("dev_", '4'))),
+        ("revision".into(), json!(7)),
+    ]);
+    let base = "https://example.test";
+    let owner = id("usr_", '2');
+    let inspect = |origin: &str, user: &str| {
+        roster_for(&fixture.state, Some((origin, user))).unwrap()["entries"][0]["workspace"].clone()
+    };
+    fixture.record("managed-agents.json", json!([config]));
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    let binding = crate::local::fingerprint(&config);
+    let failed = json!({
+        "id":"026ad4bd-4f03-431a-8c21-2cbfd6bb405c", "at":"2026-12-16T01:02:03Z",
+        "outcome":"failed", "stage":"model", "code":"MODEL_RATE_LIMITED", "httpStatus":429,
+        "toolCount":0, "elapsedMs":17, "retrySafe":false,
+    });
+    let journal_name = "managed-reader.native-job.json";
+    let identity = crate::local::fingerprint(&json!([
+        base,
+        config["connectionId"],
+        owner,
+        config["topicId"]
+    ]));
+    let journal = json!({"binding":identity,"completed":4,"pending":null,"sessions":{},"base":""});
+    let name = "managed-reader.last-turn.json";
+    fixture.record(journal_name, journal.clone());
+    fixture.record(name, json!({"binding":binding,"lastTurn":failed}));
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    let record = json!({"binding":ipc::digest(&format!("{binding}\0{}", 4)),"lastTurn":failed});
+    fixture.record(name, record.clone());
+    fs::remove_file(fixture.state.join(journal_name)).unwrap();
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    for (key, value) in [
+        ("binding", json!("b".repeat(64))),
+        ("completed", json!(5)),
+        ("pending", json!({"sequence":5})),
+    ] {
+        let mut invalid = journal.clone();
+        invalid[key] = value;
+        fixture.record(journal_name, invalid);
+        assert!(inspect(base, &owner).get("lastTurn").is_none(), "{key}");
+    }
+    let oversized = journal.to_string() + &" ".repeat(SNAPSHOT_LIMIT as usize);
+    write(&fixture.state.join(journal_name), oversized.as_bytes());
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    fixture.record(journal_name, journal);
+    let lock = fixture.lock_exclusive("managed-reader.worker-lock.json");
+    let mut view = json!({
+        "binding":binding, "id":"reader", "repo":config["repo"], "baseline":"main", "revision":7,
+        "workspace":fixture.state.join("worktree-reader"), "status":"ready", "online":true,
+        "inboxReady":true, "lastSeen":Utc::now(),
+    });
+    fixture.record("managed-reader.view.json", view.clone());
+    let inventory = roster_for(&fixture.state, Some((base, &owner))).unwrap();
+    let workspace = &inventory["entries"][0]["workspace"];
+    assert_eq!(workspace["lastTurn"], failed);
+    assert!(!workspace.to_string().contains("sequence"));
+    assert_eq!(workspace["inboxReady"], true);
+    assert!(!inventory["runtime"].to_string().contains("lastTurn"));
+    assert!(
+        !roster(&fixture.state)
+            .unwrap()
+            .to_string()
+            .contains("lastTurn")
+    );
+    assert!(inspect("https://other.test", &owner).is_null());
+    assert!(inspect(base, &id("usr_", '7')).is_null());
+    for (key, replacement) in [
+        ("connectionId", json!(id("agtc_", '5'))),
+        ("topicId", json!(id("topic_", '5'))),
+        ("deviceId", json!(id("dev_", '5'))),
+        ("senderId", json!(id("usr_", '5'))),
+        ("apiOrigin", json!("https://other.test")),
+        ("revision", json!(8)),
+        ("repo", json!("/another/repo")),
+    ] {
+        let mut reassigned = config.clone();
+        reassigned[key] = replacement;
+        fixture.record("managed-agents.json", json!([reassigned]));
+        let workspace = inspect(
+            &worker_base(reassigned["apiOrigin"].as_str().unwrap()).unwrap(),
+            reassigned["senderId"].as_str().unwrap(),
+        );
+        assert!(workspace.is_object());
+        assert!(workspace.get("lastTurn").is_none(), "{key}");
+        assert_ne!(workspace["inboxReady"], true, "{key}");
+    }
+    fixture.record("managed-agents.json", json!([config]));
+    for age in [37, -3600] {
+        view["lastSeen"] = json!(Utc::now() - TimeDelta::seconds(age));
+        fixture.record("managed-reader.view.json", view.clone());
+        let workspace = inspect(base, &owner);
+        assert_eq!(workspace["inboxReady"], false);
+        assert_eq!(workspace["lastTurn"], failed);
+    }
+    view["lastSeen"] = json!(Utc::now());
+    fixture.record("managed-reader.view.json", view);
+    drop(lock);
+    assert_eq!(inspect(base, &owner)["inboxReady"], false);
+    assert_eq!(inspect(base, &owner)["lastTurn"], failed);
+    for (field, value) in [
+        ("message", json!("private text")),
+        ("model", json!("C:\\private\\secret")),
+        ("code", json!("upstream response")),
+        ("stage", json!("complete")),
+        ("retrySafe", json!(true)),
+    ] {
+        let mut invalid = record.clone();
+        invalid["lastTurn"][field] = value;
+        fixture.record(name, invalid);
+        assert!(inspect(base, &owner).get("lastTurn").is_none(), "{field}");
+    }
+    let mut oversized = record.to_string();
+    oversized.push_str(&" ".repeat(4096));
+    write(&fixture.state.join(name), oversized.as_bytes());
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    fixture.record(name, record);
+    fs::set_permissions(fixture.state.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+    fs::set_permissions(fixture.state.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    fixture.record("managed-reader.retired.json", json!(true));
+    assert!(inspect(base, &owner).get("lastTurn").is_none());
+}
+
+#[test]
 fn printable_roster_text_accepts_unicode_marks_but_not_separators_or_controls() {
     assert!(safe_text("e\u{301} 你好 ✓", 80));
     for value in ["é\t", "é\u{202e}", "é\u{a0}", "é\u{2028}", "é\u{e000}"] {

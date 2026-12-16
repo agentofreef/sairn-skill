@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
     env, fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -17,6 +17,8 @@ pub(super) const HELP: &str =
 No SAIRN sign-in or project is required. Refresh the installed Skills and apply their
 verified Agent Kit release. This can restart the Daemon. Quit Desktop from the
 Windows tray first. A working Jcode is kept. This is not a fresh install.
+Text mode shows download progress and the source (R2 or GitHub) on stderr.
+Use --json for a single result without progress output.
 On Windows a new update request can verify an interrupted installation before
 continuing. Keep the setup lock and backups if verification fails.
 
@@ -66,7 +68,7 @@ pub(super) fn run(check: bool, style: Style) -> Result<Reply> {
         .env_remove("BASH_ENV")
         .env_remove("NODE_OPTIONS")
         .env("SAIRN_CLI_UPDATE", "1");
-    let output = run_installer(&mut command, cfg!(windows) && !style.json)?;
+    let output = run_installer(&mut command, !style.json)?;
     update_result(output, style)
 }
 
@@ -89,12 +91,95 @@ fn update_stage(line: &str) -> Option<&'static str> {
     })
 }
 
-fn show_progress(updates: mpsc::Receiver<&'static str>, mut output: impl Write) {
+enum Progress {
+    Stage(&'static str),
+    Download { label: String, percent: Option<u8> },
+}
+
+fn progress_event(line: &str) -> Option<Progress> {
+    if let Some(stage) = update_stage(line) {
+        return Some(Progress::Stage(stage));
+    }
+    let (package, rest) = line
+        .strip_prefix("SAIRN_UPDATE download=")?
+        .split_once(" source=")?;
+    let (source, value) = rest.split_once(" progress=")?;
+    if !matches!(package, "Runtime" | "Desktop" | "Jcode") || !matches!(source, "R2" | "GitHub") {
+        return None;
+    }
+    let percent = match value {
+        "failed" => None,
+        _ => {
+            let number = value.parse::<u8>().ok()?;
+            if number > 100 || number.to_string() != value {
+                return None;
+            }
+            Some(number)
+        }
+    };
+    Some(Progress::Download {
+        label: format!("{package} [{source}]"),
+        percent,
+    })
+}
+
+fn show_progress(
+    updates: mpsc::Receiver<Progress>,
+    mut output: impl Write,
+    terminal: bool,
+    heartbeat: Duration,
+) {
     let mut stage = "Refreshing SAIRN Skills";
     let mut started = Instant::now();
+    let mut last_output = started;
+    let mut active = None;
     loop {
-        match updates.recv_timeout(Duration::from_secs(20)) {
-            Ok(next) => {
+        let event = updates.recv_timeout(heartbeat.saturating_sub(last_output.elapsed()));
+        if terminal && let Some((label, _)) = &active {
+            if matches!(&event, Ok(Progress::Download { label: next, .. }) if label == next) {
+                let _ = write!(output, "\r");
+            } else {
+                let _ = writeln!(output);
+                active = None;
+            }
+        }
+        match event {
+            Ok(Progress::Download { label, percent }) => {
+                stage = "Downloading and verifying the release packages";
+                if active.is_none() {
+                    started = Instant::now();
+                }
+                let Some(percent) = percent else {
+                    let width = if terminal {
+                        "[--------------------] 100%".len()
+                    } else {
+                        0
+                    };
+                    let _ = writeln!(output, "{label} {:width$}", "failed");
+                    active = None;
+                    last_output = Instant::now();
+                    continue;
+                };
+                let bucket = percent / 25;
+                if !terminal
+                    && active
+                        .as_ref()
+                        .is_some_and(|(previous, step)| *previous == label && *step == bucket)
+                {
+                    continue;
+                }
+                let filled = usize::from(percent / 5);
+                let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
+                let _ = write!(output, "{label} [{bar}] {percent:3}%");
+                active = (percent < 100).then_some((label, bucket));
+                if terminal && active.is_some() {
+                    let _ = output.flush();
+                } else {
+                    let _ = writeln!(output);
+                }
+            }
+            Ok(Progress::Stage(next)) => {
+                active = None;
                 stage = next;
                 started = Instant::now();
                 let _ = writeln!(output, "{stage}…");
@@ -105,6 +190,7 @@ fn show_progress(updates: mpsc::Receiver<&'static str>, mut output: impl Write) 
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
+        last_output = Instant::now();
     }
 }
 
@@ -127,7 +213,14 @@ fn run_installer(command: &mut Command, live: bool) -> Result<Output> {
         .map_err(unavailable)?;
     let stderr = child.stderr.take().expect("piped installer stderr");
     let (progress, updates) = mpsc::channel();
-    let reporter = thread::spawn(move || show_progress(updates, io::stderr()));
+    let reporter = thread::spawn(move || {
+        show_progress(
+            updates,
+            io::stderr(),
+            io::stderr().is_terminal(),
+            Duration::from_secs(20),
+        )
+    });
     let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
         let mut lines = BufReader::new(stderr);
         let mut captured = Vec::new();
@@ -137,8 +230,8 @@ fn run_installer(command: &mut Command, live: bool) -> Result<Output> {
                 return Ok(captured);
             }
             let line = String::from_utf8_lossy(&captured[start..]);
-            if let Some(stage) = update_stage(line.trim_end()) {
-                let _ = progress.send(stage);
+            if let Some(event) = progress_event(line.trim_end_matches(['\r', '\n'])) {
+                let _ = progress.send(event);
             }
         }
     });
@@ -717,6 +810,82 @@ fn installer_error(output: &Output) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_progress_accepts_only_the_fixed_protocol() {
+        for line in [
+            "download=Runtime source=R2 progress=100 hidden",
+            "download=private source=R2 progress=0",
+            "download=Jcode source=https://private progress=10",
+            "download=Desktop source=GitHub progress=101",
+            "download=Desktop source=GitHub progress=+25",
+            "download=Desktop source=R2 progress=2\x1b[1A",
+            "download=Desktop source=R2 progress=",
+            "download=Desktop source=R2 progress=unknown",
+        ] {
+            assert!(progress_event(&format!("SAIRN_UPDATE {line}")).is_none());
+        }
+        assert!(progress_event("SAIRN_UPDATE download=Jcode source=R2 progress=100").is_some());
+    }
+
+    #[test]
+    fn download_progress_redraws_only_in_a_terminal_and_ends_before_next_stage() {
+        let render = |terminal| {
+            let (sender, receiver) = mpsc::channel();
+            for percent in ["0", "50", "51", "100"] {
+                let line =
+                    format!("SAIRN_UPDATE download=Desktop source=GitHub progress={percent}");
+                sender.send(progress_event(&line).unwrap()).unwrap();
+            }
+            sender
+                .send(progress_event("SAIRN_UPDATE stage=preflight").unwrap())
+                .unwrap();
+            drop(sender);
+            let mut text = Vec::new();
+            show_progress(receiver, &mut text, terminal, Duration::from_secs(20));
+            String::from_utf8(text).unwrap()
+        };
+        let terminal = render(true);
+        assert!(terminal.contains("Desktop [GitHub] [##########----------]  50%\r"));
+        assert!(terminal.contains("100%\nChecking running programs"));
+        let plain = render(false);
+        assert!(!plain.contains('\r'));
+        assert!(plain.contains("50%") && !plain.contains("51%"));
+        assert!(plain.contains("100%\nChecking running programs"));
+    }
+
+    #[test]
+    fn download_progress_failure_erases_the_entire_bar() {
+        let (sender, receiver) = mpsc::channel();
+        for value in ["52", "failed"] {
+            let event = format!("SAIRN_UPDATE download=Runtime source=R2 progress={value}");
+            sender.send(progress_event(&event).unwrap()).unwrap();
+        }
+        drop(sender);
+        let mut text = Vec::new();
+        show_progress(receiver, &mut text, true, Duration::from_secs(20));
+        let output = String::from_utf8(text).unwrap();
+        let (bar, failure) = output.trim_end_matches('\n').split_once('\r').unwrap();
+        assert_eq!(failure.trim_end(), "Runtime [R2] failed");
+        assert_eq!(bar.len(), failure.len());
+    }
+
+    #[test]
+    fn download_progress_hidden_ticks_do_not_postpone_heartbeat() {
+        let (sender, receiver) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            for percent in 0..20 {
+                let line = format!("SAIRN_UPDATE download=Runtime source=R2 progress={percent}");
+                sender.send(progress_event(&line).unwrap()).unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut text = Vec::new();
+        show_progress(receiver, &mut text, false, Duration::from_millis(80));
+        writer.join().unwrap();
+        let output = String::from_utf8(text).unwrap();
+        assert!(output.contains("s elapsed)"), "{output}");
+    }
 
     #[test]
     fn reports_only_known_recovery_stages_and_reasons() {

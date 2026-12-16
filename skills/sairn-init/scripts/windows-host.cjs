@@ -1,11 +1,12 @@
 'use strict';
 
-const { spawnSync } = require('node:child_process');
+const { execFile, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } = require('node:fs');
 const { basename, dirname, join } = require('node:path').win32;
 
 const machines = { arm64: 0xaa64, x64: 0x8664 };
+const maxBuffer = 16 * 1024 * 1024;
 const samePath = (actual, expected) => typeof actual === 'string' && actual.toLowerCase() === expected.toLowerCase();
 const powerShellSeconds = new Map([
   ['host-probe', 60], ['read-path', 60], ['resolve-commands', 60], ['write-path', 90],
@@ -32,6 +33,22 @@ function assertLocalPath(file) {
       file.slice(3).split('\\').some(part => !part || /[ .]$|^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)(\.|$)/i.test(part))) {
     throw new Error(`Expected an unambiguous local Windows path: ${file}`);
   }
+}
+
+function processFailure(file, code) {
+  return Object.assign(new Error(`Could not run ${basename(file)} (${code || 'Windows process error'}).`), { processError: true, code });
+}
+
+function runDownload(file, args, { cwd, env, timeout }) {
+  assertLocalPath(file);
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, { cwd, env, timeout, windowsHide: true, maxBuffer }, (error, stdout) => {
+      if (error?.killed) return reject(processFailure(file, 'ETIMEDOUT'));
+      if (error && !Number.isInteger(error.code)) return reject(processFailure(file, error.code));
+      resolve({ status: error?.code ?? 0, stdout: stdout.trim() });
+    });
+    child.stdin?.end();
+  });
 }
 
 function assertNative(file, arch) {
@@ -75,12 +92,10 @@ function host() {
   function run(file, args, { cwd = systemDir, env: childEnv = env, timeout = 15_000, io, allowFailure = false, encoding = 'utf8' } = {}) {
     assertLocalPath(file);
     const result = spawnSync(file, args, {
-      cwd, env: childEnv, timeout, windowsHide: true, encoding, maxBuffer: 16 * 1024 * 1024,
+      cwd, env: childEnv, timeout, windowsHide: true, encoding, maxBuffer,
       stdio: io === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
     });
-    if (result.error || result.status === null) {
-      throw Object.assign(new Error(`Could not run ${basename(file)} (${result.error?.code || 'Windows process error'}).`), { processError: true, code: result.error?.code });
-    }
+    if (result.error || result.status === null) throw processFailure(file, result.error?.code);
     const stdout = result.stdout?.trim() || '';
     const stderr = result.stderr?.trim() || '';
     if (result.status !== 0 && !allowFailure) throw new Error(`${basename(file)} exited ${result.status}${stderr ? `: ${stderr}` : '.'}`);
@@ -168,7 +183,7 @@ public static extern bool IsWow64Process2(IntPtr process, out ushort processMach
   }
 
   assertNative(process.execPath, arch);
-  return { arch, windows, run, ps, env, checkPath, hash };
+  return { arch, windows, run, runDownload, ps, env, checkPath, hash };
 }
 
 module.exports = { host, hash, samePath, assertLocalPath, assertNative };

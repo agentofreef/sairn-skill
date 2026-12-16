@@ -1,5 +1,7 @@
 use super::*;
 
+mod chat;
+
 fn write_env_file(store: &Store, raw: &str) {
     ipc::private_dir(store.directory(), true).unwrap();
     #[cfg(unix)]

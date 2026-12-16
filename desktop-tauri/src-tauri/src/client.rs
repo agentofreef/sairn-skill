@@ -16,6 +16,7 @@ const MIN_RUNTIME: (u32, u32, u32) = (0, 1, 37);
 const MIN_UNREAD_RUNTIME: (u32, u32, u32) = (0, 1, 40);
 pub(crate) const MODEL_ROUTE: &str = "/local/v1/model";
 pub(crate) const MODEL_CHECK_ROUTE: &str = "/local/v1/model/check";
+pub(crate) const MODEL_CHECK_TOOLS_ROUTE: &str = "/local/v1/model/check-tools";
 pub(crate) const MODEL_CATALOG_ROUTE: &str = "/local/v1/model/catalog";
 pub(crate) const UNREAD_ROUTE: &str = "/local/v1/unread";
 pub(crate) const WORKSPACE_ACCESS_ROUTE: &str = "/local/v1/managed-agents/access";
@@ -417,7 +418,7 @@ fn request_timeout(method: &Method, route: &str) -> Duration {
     Duration::from_secs(match (method, route) {
         (&Method::POST, "/local/v1/sync" | WORKSPACE_ACCESS_ROUTE) => 30,
         // Three seconds to read the draft, twenty for all provider pages, plus IPC overhead.
-        (&Method::POST, MODEL_CATALOG_ROUTE) => 26,
+        (&Method::POST, MODEL_CATALOG_ROUTE | MODEL_CHECK_TOOLS_ROUTE) => 26,
         (&Method::POST, MODEL_CHECK_ROUTE) => 16,
         _ => 5,
     })
@@ -539,6 +540,10 @@ mod tests {
         assert_eq!(
             request_timeout(&Method::POST, MODEL_CHECK_ROUTE),
             Duration::from_secs(16)
+        );
+        assert_eq!(
+            request_timeout(&Method::POST, "/local/v1/model/check-tools"),
+            Duration::from_secs(26)
         );
         assert_eq!(
             request_timeout(&Method::GET, MODEL_ROUTE),

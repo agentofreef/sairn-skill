@@ -1,12 +1,12 @@
-use super::{
-    WorkspaceAccess,
-    chat::{private_json, private_text, tool_stream},
+use super::WorkspaceAccess;
+use agent_social_runtime::llm::{
+    FailureCode,
+    tool_stream::{Completion, decode, private_json},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_CALLS: usize = 12;
-const MAX_ARGUMENTS: usize = 256 << 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(
@@ -114,78 +114,30 @@ impl Exchange {
         (raw.len() <= limit).then_some(raw)
     }
 
-    pub(super) fn step(&mut self, data: &[u8], secrets: &[&str]) -> Option<Step> {
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut id = String::new();
-        let mut name = String::new();
-        let mut arguments = String::new();
-        let mut started = false;
-        let called = tool_stream(data, secrets, |delta| {
-            if !delta.is_object()
-                || !delta["function_call"].is_null()
-                || !delta["audio"].is_null()
-                || !delta["tool_call_id"].is_null()
-                || (!delta["role"].is_null() && delta["role"] != "assistant")
-                || ["content", "reasoning_content"]
-                    .iter()
-                    .any(|field| !delta[field].is_null() && !delta[field].is_string())
-            {
-                return None;
-            }
-            content.push_str(delta["content"].as_str().unwrap_or_default());
-            reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
-            if delta["tool_calls"].is_null() {
-                return Some(());
-            }
-            let [call] = delta["tool_calls"].as_array()?.as_slice() else {
-                return None;
-            };
-            if call["index"] != 0 || (!call["type"].is_null() && call["type"] != "function") {
-                return None;
-            }
-            if !started {
-                id = call["id"].as_str()?.to_owned();
-                name = call["function"]["name"].as_str()?.to_owned();
-                if !super::session_id(&id) || self.ids.contains(&id) || self.ids.len() >= MAX_CALLS
-                {
-                    return None;
-                }
-                started = true;
-            } else if !call["id"].is_null() || !call["function"]["name"].is_null() {
-                return None;
-            }
-            if !call["function"]["arguments"].is_null() {
-                arguments.push_str(call["function"]["arguments"].as_str()?);
-            }
-            (arguments.len() <= MAX_ARGUMENTS).then_some(())
-        })?;
-        if called != started {
-            return None;
+    pub(super) fn step(&mut self, data: &[u8], secrets: &[&str]) -> Result<Step, FailureCode> {
+        let Completion::Call {
+            id,
+            name,
+            input,
+            message,
+        } = decode(data, secrets)?
+        else {
+            return Ok(Step::Complete);
+        };
+        if self.ids.contains(&id) || self.ids.len() >= MAX_CALLS {
+            return Err(FailureCode::ToolCallInvalid);
         }
-        if !called {
-            return Some(Step::Complete);
-        }
-        let input: Value = serde_json::from_str(&arguments).ok()?;
-        if private_json(&input, secrets)
-            || private_text(&content, secrets)
-            || private_text(&reasoning, secrets)
-        {
-            return None;
-        }
-        let action: Action = serde_json::from_value(json!({"name":name,"arguments":input})).ok()?;
+        let action: Action = serde_json::from_value(json!({"name":name,"arguments":input}))
+            .map_err(|_| FailureCode::ToolCallInvalid)?;
         if !action.authorized(self.access) {
-            return None;
+            return Err(FailureCode::WorkspaceAccessDenied);
         }
-        let mut message = json!({"role":"assistant","content":content,"tool_calls":[{
-            "id":id,"type":"function","function":{"name":name,"arguments":arguments}
-        }]});
-        if !reasoning.is_empty() {
-            message["reasoning_content"] = json!(reasoning);
-        }
+        self.body["messages"]
+            .as_array_mut()
+            .ok_or(FailureCode::LocalStateInvalid)?
+            .push(message);
         self.ids.push(id);
-        self.body["messages"].as_array_mut()?.push(message);
-        Some(Step::Invoke(action))
+        Ok(Step::Invoke(action))
     }
 
     pub(super) fn result(&mut self, value: Value, secrets: &[&str]) -> Option<()> {
@@ -231,7 +183,7 @@ mod tests {
             ("run_cli", json!({"command":"echo ok > a","output":"a"})),
         ] {
             let raw = event(name, args);
-            assert!(read.step(raw.as_bytes(), &[]).is_none());
+            assert!(read.step(raw.as_bytes(), &[]).is_err());
             let mut full = Exchange::new(REQUEST, WorkspaceAccess::Full).unwrap();
             match full.step(raw.as_bytes(), &[]).unwrap() {
                 Step::Invoke(Action::WriteFile { path, content }) => {
@@ -253,11 +205,11 @@ mod tests {
         }
         let mut list = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
         assert!(
-            matches!(list.step(event("list_files", json!({"path":"."})).as_bytes(), &[]), Some(Step::Invoke(Action::ListFiles {path})) if path == ".")
+            matches!(list.step(event("list_files", json!({"path":"."})).as_bytes(), &[]), Ok(Step::Invoke(Action::ListFiles {path})) if path == ".")
         );
         let raw = event("read_file", json!({"path":"a"}));
         assert!(
-            matches!(read.step(raw.as_bytes(), &[]), Some(Step::Invoke(Action::ReadFile {path})) if path == "a")
+            matches!(read.step(raw.as_bytes(), &[]), Ok(Step::Invoke(Action::ReadFile {path})) if path == "a")
         );
         read.result(json!({"text":"private-fixture"}), &["private-fixture"])
             .unwrap();
@@ -265,8 +217,70 @@ mod tests {
         let next = String::from_utf8(read.request(8192).unwrap()).unwrap();
         assert!(!next.contains("private-fixture"));
         assert!(next.contains("withheld"));
-        assert!(read.step(raw.as_bytes(), &[]).is_none());
-        assert!(matches!(read.step(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n", &[]), Some(Step::Complete)));
+        assert!(read.step(raw.as_bytes(), &[]).is_err());
+        assert!(matches!(read.step(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n", &[]), Ok(Step::Complete)));
+    }
+
+    #[test]
+    fn duplicate_fields_in_a_tool_frame_or_split_arguments_never_authorize_an_action() {
+        use agent_social_runtime::llm::FailureCode::*;
+        let call = event("list_files", json!({"path":"."}));
+        for (invalid, code) in [
+            (
+                call.replace(
+                    r#""name":"list_files""#,
+                    r#""name":"write_file","name":"list_files""#,
+                ),
+                ModelStreamInvalid,
+            ),
+            (
+                call.replace(
+                    r#"\"path\":\".\""#,
+                    r#"\"path\":\"..\",\"pa\\u0074h\":\".\""#,
+                ),
+                ToolCallInvalid,
+            ),
+        ] {
+            assert_ne!(call, invalid);
+            let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+            assert_eq!(exchange.step(invalid.as_bytes(), &[]).err(), Some(code));
+            assert!(exchange.ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn unfinished_calls_bad_fragments_and_denied_actions_have_distinct_outcomes() {
+        use agent_social_runtime::llm::FailureCode::*;
+        let call = event("list_files", json!({"path":"."}));
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        for (invalid, code) in [
+            (call.replace("data: [DONE]", ""), ModelResponseInterrupted),
+            (call.repeat(2), ModelStreamInvalid),
+            (
+                call.replace("\"index\":0,\"type\"", "\"index\":1,\"type\""),
+                ToolCallInvalid,
+            ),
+            (call.replace("call_1", "bad id"), ToolCallInvalid),
+            (call.replace("list_files", "unknown"), ToolCallInvalid),
+            (event("read_file", json!({"other":"."})), ToolCallInvalid),
+            (
+                event("write_file", json!({"path":"a","content":"b"})),
+                WorkspaceAccessDenied,
+            ),
+        ] {
+            assert_eq!(exchange.step(invalid.as_bytes(), &[]).err(), Some(code));
+            assert!(exchange.ids.is_empty());
+            assert_eq!(exchange.body["messages"].as_array().unwrap().len(), 1);
+        }
+        assert!(matches!(
+            exchange.step(call.as_bytes(), &[]),
+            Ok(Step::Invoke(_))
+        ));
+        assert_eq!(
+            exchange.step(call.as_bytes(), &[]).err(),
+            Some(ToolCallInvalid)
+        );
+        assert_eq!(exchange.ids.len(), 1);
     }
 
     #[test]
@@ -286,7 +300,7 @@ mod tests {
         ] {
             let mut full = Exchange::new(REQUEST, WorkspaceAccess::Full).unwrap();
             assert!(
-                full.step(invalid.as_bytes(), &["private-key"]).is_none(),
+                full.step(invalid.as_bytes(), &["private-key"]).is_err(),
                 "{invalid}"
             );
         }

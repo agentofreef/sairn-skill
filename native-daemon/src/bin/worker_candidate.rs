@@ -20,6 +20,8 @@ mod management;
 mod registry;
 #[path = "worker_impl/state.rs"]
 mod state;
+#[path = "worker_impl/turn.rs"]
+mod turn;
 #[path = "../worker_remote.rs"]
 mod worker_remote;
 #[path = "../worker_worktree.rs"]

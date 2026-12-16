@@ -114,8 +114,10 @@ pub(crate) mod darwin {
     use super::{Turn, TurnError, TurnResult};
     use crate::{
         jcode,
+        turn::TurnTrace,
         worker_worktree::{CancelGitOnDrop, GitSnapshot},
     };
+    pub(crate) use agent_social_runtime::llm::tool_stream::{private_json, private_text};
     use agent_social_runtime::llm::{self, model_endpoint};
     use axum::{
         Router,
@@ -780,32 +782,6 @@ pub(crate) mod darwin {
         }
     }
 
-    fn is_agent_token(text: &str) -> bool {
-        text.as_bytes().windows(48).any(|token| {
-            token.starts_with(b"as_")
-                && token[3].is_ascii_lowercase()
-                && token[4] == b'_'
-                && token[5..]
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(byte))
-        })
-    }
-
-    pub(crate) fn private_text(text: &str, secrets: &[&str]) -> bool {
-        is_agent_token(text) || secrets.iter().any(|secret| text.contains(secret))
-    }
-
-    pub(crate) fn private_json(data: &Value, secrets: &[&str]) -> bool {
-        match data {
-            Value::String(text) => private_text(text, secrets),
-            Value::Array(items) => items.iter().any(|item| private_json(item, secrets)),
-            Value::Object(fields) => fields
-                .iter()
-                .any(|(key, item)| private_text(key, secrets) || private_json(item, secrets)),
-            _ => false,
-        }
-    }
-
     fn input_parts(parts: &Value, types: &[&str]) -> Option<Vec<Value>> {
         parts
             .as_array()?
@@ -1187,6 +1163,7 @@ pub(crate) mod darwin {
         shutdown: watch::Receiver<()>,
         workspace: Option<Workspace>,
         chat: Option<jcode::Chat>,
+        trace: TurnTrace,
         jcode_pid: AtomicU32,
         scratch: tempfile::TempDir,
     }
@@ -1309,6 +1286,25 @@ pub(crate) mod darwin {
         axum::Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
     }
 
+    fn jcode_response(
+        trace: &TurnTrace,
+        chat: &jcode::Chat,
+        upstream: Result<Vec<u8>, llm::ChatFailure>,
+        secrets: &[&str],
+    ) -> Result<String, llm::Status> {
+        let stream = upstream.and_then(|data| {
+            chat.response_detailed(&data, secrets)
+                .map_err(|code| llm::ChatFailure {
+                    code,
+                    http_status: Some(StatusCode::OK.as_u16()),
+                })
+        });
+        stream.map_err(|failure| {
+            trace.fail(failure.code, failure.http_status);
+            failure.status()
+        })
+    }
+
     async fn model_request(relay: &Arc<Relay>, request: Request) -> Result<String, StatusCode> {
         let headers = request.headers();
         let jcode = relay.chat.is_some();
@@ -1393,20 +1389,15 @@ pub(crate) mod darwin {
             let body = chat
                 .request(&data, &provider.model, &secrets)
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            let data = provider
-                .complete_chat(&relay.client, body, MAX_RESPONSE)
-                .await
-                .map_err(|status| {
-                    provider.record(status);
-                    StatusCode::BAD_GATEWAY
-                })?;
-            let stream = chat.response(&data, &secrets);
-            provider.record(if stream.is_some() {
-                llm::Status::Connected
-            } else {
-                llm::Status::Unavailable
+            let upstream = provider
+                .complete_chat_detailed(&relay.client, body, MAX_RESPONSE)
+                .await;
+            let stream = jcode_response(&relay.trace, chat, upstream, &secrets);
+            provider.record(match &stream {
+                Ok(_) => llm::Status::Connected,
+                Err(status) => *status,
             });
-            return stream.ok_or(StatusCode::BAD_GATEWAY);
+            return stream.map_err(|_| StatusCode::BAD_GATEWAY);
         }
         let body =
             model_body(&data, &provider.model, &secrets, access).ok_or(StatusCode::BAD_REQUEST)?;
@@ -2101,6 +2092,7 @@ pub(crate) mod darwin {
         if private_text(&relay.provider.connection.model, &secrets) {
             return Err(TurnError::Isolation);
         }
+        relay.trace.model(&relay.provider.connection.model);
         let mut serve = isolated_jcode_command(
             binary,
             cwd,
@@ -2209,6 +2201,7 @@ pub(crate) mod darwin {
             shutdown,
             workspace,
             chat: is_jcode.then(jcode::Chat::default),
+            trace: TurnTrace::current(),
             jcode_pid: AtomicU32::new(0),
             scratch,
         });

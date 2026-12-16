@@ -704,6 +704,43 @@ fn update_from_another_cli_does_not_refresh_or_replace_the_installed_suite() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn update_shows_the_download_source_only_in_text_mode() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    link_installed_cli(home);
+    let skill = home.join(".agents/skills/sairn-init");
+    fs::create_dir_all(skill.join("scripts")).unwrap();
+    fs::write(skill.join("SKILL.md"), "").unwrap();
+    fs::write(
+        skill.join("scripts/install-macos.sh"),
+        r#"echo 'SAIRN_UPDATE download=Runtime source=R2 progress=0' >&2
+echo 'SAIRN_UPDATE download=Runtime source=R2 progress=failed' >&2
+echo 'SAIRN_UPDATE download=Runtime source=GitHub progress=0' >&2
+echo 'SAIRN_UPDATE download=Runtime source=GitHub progress=52' >&2
+echo 'SAIRN_UPDATE download=Runtime source=GitHub progress=100' >&2
+echo 'SAIRN_UPDATE download=Desktop source=R2 progress=100 private' >&2
+echo 'private helper log' >&2
+echo '{"Status":"verified","PreviousVersion":"0.2.9","Version":"0.2.10","UpdateCheck":"updated","SkillRefresh":"confirmed"}'"#,
+    )
+    .unwrap();
+    let text = fixture.command(&["update"]).output().unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let progress = String::from_utf8(text.stderr).unwrap();
+    assert!(progress.contains("Runtime [R2] failed"), "{progress}");
+    assert!(progress.contains("Runtime [GitHub]"));
+    assert!(progress.contains("52%"));
+    assert!(progress.contains("100%"));
+    assert!(!progress.contains(['\r', '\x1b']));
+    assert!(!progress.contains("private") && !progress.contains("SAIRN_UPDATE"));
+    assert!(!String::from_utf8(text.stdout).unwrap().contains("[GitHub]"));
+    let json = fixture.command(&["update", "--json"]).output().unwrap();
+    assert!(json.stderr.is_empty());
+    assert_eq!(stdout_json(json)["status"], "updated");
+    fixture.no_connection();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn update_uses_recorded_skill_or_global_not_the_launch_project() {
     let fixture = Fixture::new();
     let home = fixture.root.path();

@@ -1,6 +1,7 @@
 import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type SocialChange, type TopicPublish, type TopicTarget } from './ipc';
 import {
   account, agent, agentSettings, authorization, contact, deletedTopic, history, inbox, localModelReport, mention, message, modelCatalog, person, preparations, record, room, rows, settingsRoster, unread, validSettings, validText, workspaceModes,
+  toolCheckStatus, workspaceConfig, type ToolCheckStatus,
   type Account, type Agent, type AgentWorkspace, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster, type WorkspaceAccess,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
@@ -18,7 +19,10 @@ export type View = {
   phase: 'boot' | 'guest' | 'workspace' | 'signout'; version: string; page: Page; notice?: string; syncing: boolean; synced: boolean;
   account?: Account; topics: Room[]; dms: Room[]; contacts: Contact[]; devices: Agent[];
   loaded: Partial<Record<Directory, true>>; unread: number | null; preparations: Preparation[]; settings?: SettingsRoster;
-  localModel: { report?: LocalModelReport; pending?: LocalModelRequest['op'] | 'list_local_models'; notice?: string };
+  localModel: {
+    report?: LocalModelReport; pending?: LocalModelRequest['op'] | 'list_local_models'; notice?: string;
+    toolStatus?: ToolCheckStatus; toolRefreshRequired?: 'localToolsUnconfirmed' | 'localToolsUnsupported';
+  };
   inbox: { data?: InboxPage; cursors: string[]; failed?: boolean }; inboxSource?: InboxSource;
   selected: Partial<Record<Kind | 'device', string>>; histories: Record<string, History>; drafts: Record<string, Draft>;
   topicViews: Record<string, Record<string, DiscussionSlot>>; topicDrafts: Record<string, Record<string, TopicDraft>>;
@@ -28,6 +32,16 @@ export type View = {
 };
 
 export const isOnline = (view: View) => view.synced || Boolean(view.inbox.data && !view.inbox.failed);
+export const needsModelRefresh = (notice?: string) => notice === 'localModelLoadFailed' || notice === 'localModelSaveUnconfirmed' ||
+  notice === 'localModelCheckChanged' || notice === 'localModelCheckFailed' || notice === 'localModelRefreshNeeded';
+
+export function canCheckTools(view: View) {
+  const { report, notice, pending, toolRefreshRequired } = view.localModel;
+  if (!report?.provider?.model?.trim() || report.provider.source === 'agent') return false;
+  return view.phase === 'workspace' && view.page === 'home' && Boolean(view.account) && !pending &&
+    !needsModelRefresh(notice) && !toolRefreshRequired && !['missing', 'model_missing', 'invalid'].includes(report.status);
+}
+
 export function localWorkspace(view: View, agent: Agent) {
   const workspace = view.settings?.workspaces?.[agent.id];
   if (view.account && !view.workspaceLoadFailed &&
@@ -75,6 +89,7 @@ export class Desktop {
   private rosterRequiresOnline = false;
   private sessionEpoch = {};
   private selection = {};
+  private modelReadSelection?: object;
   private catalogs = { topics: {}, dms: {} };
   private contactCatalog = {};
   private liveContacts = false;
@@ -458,9 +473,20 @@ export class Desktop {
       const workspaces: Record<string, AgentWorkspace> = {};
       for (const row of next.devices) {
         const workspace = localWorkspace(next, row);
-        if (workspace) workspaces[row.id] = workspace;
+        if (!workspace) continue;
+        workspaces[row.id] = !verified && (patch.devices || patch.settings) && (workspace.lastTurn || workspace.inboxReady !== undefined)
+          ? workspaceConfig(workspace) : workspace;
       }
       patch.settings = { ...next.settings, workspaces };
+    }
+    const device = this.view.page === 'devices' && this.view.selected.device;
+    if (device && this.view.localModel.pending === 'local_model') {
+      const previous = this.selectedWorkspace(device);
+      const current = patch.settings?.workspaces?.[device];
+      if (!previous || !current || !sameWorkspaceBinding(current, previous) || current.revision !== previous.revision) {
+        const { toolRefreshRequired } = this.view.localModel;
+        patch.localModel = toolRefreshRequired ? { toolRefreshRequired } : {};
+      }
     }
     this.set(patch);
   }
@@ -470,9 +496,9 @@ export class Desktop {
     const epoch = this.roster = {};
     const current = () => this.scope === scope && epoch === this.roster;
     const live = this.rosterRequiresOnline || source === 'live';
+    const verified = live || source === 'synced';
     const devices = this.read(scope, { op: 'devices' }, !live).then(value => {
       if (!current()) return false;
-      const verified = live || source === 'synced';
       const list = new Map(rows(value, agent).filter(row => !this.view.removed.has(row.id)).map(row => [row.id, row]));
       if (!verified) {
         for (const row of this.view.devices) if (row.revoked) list.set(row.id, row);
@@ -491,8 +517,8 @@ export class Desktop {
     if (live) await devices;
     if (!current()) return false;
     const local = this.call(scope, { op: 'settings' }).then(settingsRoster).then(async settings => {
-      const verified = await devices;
-      if (current()) this.setRoster({ settings, workspaceLoadFailed: !verified });
+      const loaded = await devices;
+      if (current()) this.setRoster({ settings, workspaceLoadFailed: !loaded }, verified);
     }).catch(error => {
       if (current()) this.setRoster({ workspaceLoadFailed: true, settings: accessDenied(failure(error)) ? undefined : this.view.settings });
     });
@@ -569,6 +595,7 @@ export class Desktop {
   }
 
   selectDevice(id?: string) {
+    if (this.view.page === 'devices' && this.view.selected.device === id) return;
     if (!id || this.view.devices.some(row => row.id === id)) {
       this.selection = {};
       this.set({ page: 'devices', selected: { ...this.view.selected, device: id }, preparations: [], inboxSource: undefined });
@@ -1050,15 +1077,16 @@ export class Desktop {
 
   async listModels(connection: ModelConnection): Promise<ModelOption[] | undefined> {
     const scope = this.scope;
-    const { report, pending } = this.view.localModel;
+    const { report, pending, toolRefreshRequired } = this.view.localModel;
     const notice = this.view.localModel.notice?.startsWith('localModelList') ? undefined : this.view.localModel.notice;
-    if (!scope || this.view.page !== 'home' || pending) return;
-    this.set({ localModel: { report, pending: 'list_local_models', notice } });
+    if (!scope || this.view.page !== 'home' || pending || needsModelRefresh(notice)) return;
+    const saved = { report, toolRefreshRequired, notice };
+    this.set({ localModel: { ...saved, pending: 'list_local_models' } });
     try {
       const result = await this.call(scope, { op: 'list_local_models', connection });
       if (this.scope !== scope) return;
       const models = modelCatalog(result);
-      this.set({ localModel: { report, notice } });
+      this.set({ localModel: saved });
       return models;
     } catch (error) {
       if (this.scope !== scope) return;
@@ -1069,28 +1097,64 @@ export class Desktop {
         model_catalog_malformed: 'localModelListInvalid', invalid_response: 'localModelListInvalid',
         model_catalog_limit: 'localModelListLimit', model_catalog_timeout: 'localModelListTimeout',
       };
-      this.set({ localModel: { report, notice: notices[detail.code] ?? 'localModelListFailed' } });
+      this.set({ localModel: { ...saved, notice: notices[detail.code] ?? 'localModelListFailed' } });
       return;
     }
   }
 
   async localModel(request: LocalModelRequest): Promise<boolean> {
     const scope = this.scope;
-    const { report, pending } = this.view.localModel;
-    if (!scope || this.view.page !== 'home' || pending) return false;
-    this.set({ localModel: { report, pending: request.op } });
+    const { report, pending, notice, toolRefreshRequired } = this.view.localModel;
+    const selection = this.selection;
+    const passive = request.op === 'local_model';
+    const replacesRead = passive && pending === 'local_model' && this.modelReadSelection !== selection;
+    if (!scope || (pending && !replacesRead)) return false;
+    const device = this.view.page === 'devices' ? this.view.selected.device : undefined;
+    const workspace = device && this.selectedWorkspace(device);
+    if (this.view.page !== 'home' && (!passive || !workspace || !isOnline(this.view) ||
+        (needsModelRefresh(notice) && notice !== 'localModelLoadFailed'))) return false;
+    if (!passive && needsModelRefresh(notice)) return false;
+    const tools = request.op === 'check_local_tools';
+    if (tools && !canCheckTools(this.view)) return false;
+    if (passive) this.modelReadSelection = selection;
+    const guard = toolRefreshRequired ? { toolRefreshRequired } : {};
+    const attempt = { ...guard, report, pending: request.op, notice: needsModelRefresh(notice) ? notice : undefined };
+    const current = () => {
+      if (this.scope !== scope || this.view.localModel !== attempt) return false;
+      if (device && (selection !== this.selection || !this.selectedWorkspace(device) || !isOnline(this.view))) {
+        this.set({ localModel: guard });
+        return false;
+      }
+      return true;
+    };
+    this.set({ localModel: attempt });
     try {
-      const result = await this.call(scope, request);
-      if (this.scope !== scope) return false;
-      this.set({ localModel: { report: localModelReport(result), notice: request.op === 'save_local_model' ? 'localModelSaved' : undefined } });
+      const result = await this.call(scope, tools ? { op: 'check_local_tools' } : request);
+      if (!current()) return false;
+      if (tools) {
+        if (selection !== this.selection) throw invalid;
+        const toolStatus = toolCheckStatus(result);
+        const changed = ['missing', 'model_missing', 'invalid'].includes(toolStatus);
+        this.set({ localModel: changed ? { report, toolStatus, notice: 'localModelRefreshNeeded' } : { report, toolStatus } });
+      } else {
+        this.set({ localModel: { ...(passive && !device ? {} : guard), report: localModelReport(result),
+          notice: request.op === 'save_local_model' ? 'localModelSaved' : undefined } });
+      }
       return true;
     } catch (error) {
-      if (this.scope !== scope) return false;
+      if (!current()) return false;
       const detail = failure(error);
+      if (tools) {
+        const unsupported = (detail.status === 404 && detail.code === 'not_found') || detail.status === 405 || detail.status === 501;
+        this.set({ localModel: detail.code === 'model_settings_changed' ? { report, notice: 'localModelCheckChanged' }
+          : { report: !unsupported && accessDenied(detail) ? undefined : report,
+            toolRefreshRequired: unsupported ? 'localToolsUnsupported' : 'localToolsUnconfirmed' } });
+        return false;
+      }
       const notice = request.op === 'local_model' ? 'localModelLoadFailed' : request.op === 'check_local_model'
         ? (detail.code === 'model_settings_changed' ? 'localModelCheckChanged' : 'localModelCheckFailed')
         : detail.status === 400 || detail.status === 422 ? 'localModelSaveInvalid' : 'localModelSaveUnconfirmed';
-      this.set({ localModel: { report: accessDenied(detail) ? undefined : report, notice } });
+      this.set({ localModel: { ...guard, report: accessDenied(detail) ? undefined : report, notice } });
       return false;
     }
   }

@@ -18,7 +18,11 @@ Kit 0.3.5+ offers `list_files`, `read_file` and `run_cli` for `workspace-read`, 
 
 Jcode never runs in the checkout or repository. It uses empty home and working directories and a cleared inherited environment; MCP, startup hooks, auto-update, telemetry, memory, and swarm are disabled. Its Job Object provides process lifetime containment, not a filesystem or network sandbox. The existing Worker delivery journal still owns acknowledgement and idempotency; the adapter saves only confirmed Jcode session state and does not replay an interrupted run.
 
-To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_ARM64` to an official Jcode executable on Windows ARM64 and run as a standard user:
+The Worker checks the default owner of a disposable file in the private sessions directory before launching Jcode. An elevated shell can give new files an Administrators owner, which cannot pass session confirmation. Use the signed-in user's normal session; do not relax the ACL or change an existing session file. The final snapshot and journal still have to pass the private-file and exact-turn checks.
+
+Only an initial model connection failure known to precede the request can trigger a single new connection attempt, and only before any tool starts. There is no retry after receiving an HTTP status, an incomplete response, a timeout or a tool invocation. This is not a replay of the Jcode turn or inbox delivery. See [reply diagnostics](../../../../../desktop-tauri/README.md#reply-diagnostics) for the distinction between execution and delivery.
+
+To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_ARM64` to an official Jcode executable on Windows ARM64 and run as a standard user. The loopback suite includes a read-only Chinese project guide, fragmented list/read calls, an interrupted response after a tool, and session recovery:
 
 ```powershell
 cargo test --locked --manifest-path native-daemon/Cargo.toml --target aarch64-pc-windows-msvc --features worker-candidate --bin agent-social-worker-candidate jcode::windows::tests -- --include-ignored

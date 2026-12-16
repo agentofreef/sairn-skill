@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { DesktopIPC, Request, SendRequest, TopicPublish } from '../src/ipc';
-import { activePreparations, agent, settingsRoster, workspaceModes, type AgentWorkspace, type Settings } from '../src/model';
+import { activePreparations, agent, settingsRoster, workspaceConfig, workspaceModes, type AgentWorkspace, type Settings } from '../src/model';
 import { Desktop, isOnline, localWorkspace } from '../src/state';
 import { topicPosts } from '../src/topic-model';
 
@@ -32,6 +32,8 @@ const workspace: AgentWorkspace = { alias: 'local_agent', deviceId: localAgent.d
   mode: 'project', access: 'read-only', harness: 'jcode', revision: '9007199254740992', available: true, capability: 'full' };
 const updatedWorkspace: AgentWorkspace = { ...workspace, access: 'workspace-full', revision: '9007199254740993' };
 const inspector = (local = workspace) => ({ settings: { [agentId]: localSettings }, workspaces: { [agentId]: local } });
+const lastTurn = { id: '06f8fb7e-ad3d-4387-8747-18cdeef9829d', at: '2026-12-06T10:03:04.123456Z', outcome: 'failed',
+  stage: 'model', code: 'MODEL_RATE_LIMITED', httpStatus: 429, toolCount: 0, elapsedMs: 304, retrySafe: false, model: 'gpt-4o-mini' } as const;
 const prompt = (conversation: string) => ({ conversation_id: conversation, message_id: promptId, sequence: 1,
   actor_id: humanId, actor_name: 'A human', actor_type: 'human', payload: { text: 'Read this first.' } });
 const sent = (conversation: string, text: string) => ({ ...prompt(conversation), message_id: sentId, sequence: 2, payload: { text } });
@@ -221,6 +223,82 @@ test('only the local inspector supplies workspace data, independent of legacy se
   assert.throws(() => settingsRoster({ ...inspector(), workspaces: [] }));
   assert.throws(() => settingsRoster({ ...inspector(), settings: null }));
   assert.throws(() => settingsRoster({ workspaces: inspector().workspaces }));
+});
+
+test('the local inspector decodes only bounded turn evidence, independently of workspace grants', () => {
+  const project = (evidence: unknown, inboxReady: unknown = false) => settingsRoster({ ...inspector(), workspaces: {
+    [agentId]: { ...workspace, inboxReady, lastTurn: evidence, stderr: 'private output' },
+  } }).workspaces?.[agentId];
+  assert.deepEqual(project({ ...lastTurn, body: 'private output', path: '/secret' }), { ...workspace, inboxReady: false, lastTurn });
+  assert.equal(project(undefined, true)?.inboxReady, true);
+  assert.deepEqual(project(undefined, 'true'), workspace);
+  assert.deepEqual(agent({ ...localAgent, inboxReady: true, lastTurn }), agent(localAgent));
+  const untrusted = project({ ...lastTurn, code: 'private output', model: 'sk-secret-key-should-not-appear', httpStatus: 710 });
+  assert.equal(untrusted?.lastTurn?.code, 'UNKNOWN');
+  assert.equal(untrusted?.lastTurn?.model, undefined);
+  assert.equal(untrusted?.lastTurn?.httpStatus, undefined);
+  for (const fields of [{ id: 'private output' }, { at: '2026-02-30T12:00:00Z' }, { at: '2026-12-06' }, { outcome: 'pending' },
+    { outcome: 'success' }, { stage: 'complete' }, { stage: 'private output' }, { toolCount: -1 }, { elapsedMs: 1.2 }, { retrySafe: 'true' }]) {
+    assert.deepEqual(project({ ...lastTurn, ...fields }), { ...workspace, inboxReady: false });
+  }
+  const success = { id: lastTurn.id, at: '2026-12-07T10:00:00+00:00', outcome: 'success', stage: 'complete', toolCount: 1, elapsedMs: 950, retrySafe: false };
+  assert.deepEqual(project(success)?.lastTurn, success);
+  for (const fields of [{ code: 'MODEL_TIMEOUT' }, { httpStatus: 500 }, { toolCount: 65536 }, { retrySafe: true }]) {
+    assert.equal(project({ ...success, ...fields })?.lastTurn, undefined);
+  }
+  assert.equal(project({ ...lastTurn, retrySafe: true })?.lastTurn, undefined);
+  const unsent = { ...lastTurn, code: 'MODEL_CONNECTION_FAILED', httpStatus: undefined, retrySafe: true };
+  assert.equal(project(unsent)?.lastTurn?.retrySafe, true);
+  assert.equal(project({ ...unsent, toolCount: 1 })?.lastTurn, undefined);
+});
+
+test('workspace permission confirmation tracks configuration changes, not inbox or private turn updates', () => {
+  const config = workspaceConfig(workspace);
+  assert.deepEqual(workspaceConfig({ ...workspace, inboxReady: false, lastTurn }), config);
+  assert.deepEqual(workspaceConfig({ ...workspace, inboxReady: true }), config);
+  assert.notDeepEqual(workspaceConfig({ ...workspace, revision: updatedWorkspace.revision }), config);
+  assert.notDeepEqual(workspaceConfig({ ...workspace, access: 'workspace-full' }), config);
+});
+
+test('private turn details only retain public model names recognized by the Runtime', () => {
+  const projected = (model: string) => settingsRoster(inspector({ ...workspace, lastTurn: { ...lastTurn, model } }))
+    .workspaces?.[agentId].lastTurn;
+  for (const model of ['gpt-6.2-sol', 'gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5-mini', 'deepseek-chat']) {
+    assert.equal(projected(model)?.model, model);
+  }
+  for (const model of ['user/private/folder', 'credential:synthetic-token', 'gpt-4o:secret', 'private-output', 'unknown']) {
+    const turn = projected(model);
+    assert.equal(turn?.model, undefined);
+    assert.equal(turn?.code, 'MODEL_RATE_LIMITED');
+  }
+});
+
+test('reply evidence never survives a stale roster, lost binding or new session, even with delayed IPC', async () => {
+  const local = { ...workspace, inboxReady: true, lastTurn };
+  const { desktop, current, overrides, saved } = await workspaceFixture(local);
+  assert.deepEqual(current(), local);
+  overrides.sync = overrides.inbox = () => { throw offline; };
+  await desktop.refresh();
+  assert.deepEqual(current(), workspace, 'offline folder access is independent of current reply evidence');
+  overrides.sync = () => ({ synced_at: new Date().toISOString() });
+  await desktop.refresh();
+  assert.deepEqual(current(), local);
+  overrides.devices = () => page([{ ...localAgent, revoked_at: grant }]);
+  await desktop.refresh();
+  assert.equal(current(), undefined);
+  overrides.devices = () => page([localAgent]);
+  const read = deferred();
+  const started = deferred<void>();
+  overrides.settings = () => { started.resolve(); return read.promise; };
+  const refresh = desktop.refresh();
+  await started.promise;
+  overrides.session = () => ({ revision: 'another-owner', version: 'test' });
+  overrides.settings = () => inspector();
+  await desktop.refresh();
+  read.resolve(inspector(local));
+  await refresh;
+  assert.deepEqual(current(), workspace);
+  assert.doesNotMatch(JSON.stringify([...saved]), /gpt-4o-mini|RATE_LIMITED|06f8fb7e|inboxReady/);
 });
 
 test('workspace data requires a matching, active device and disappears on local read failure or removal', async () => {
@@ -595,6 +673,230 @@ test('local model settings keep credentials out of view state and discard a prob
   await desktop.refresh();
   check.resolve({ ...report, status: 'connected' });
   assert.equal(await probing, false);
+  assert.deepEqual(desktop.get().localModel, {});
+});
+
+const savedProvider = { source: 'desktop', format: 'openai', base_url: 'https://saved.invalid/v1', model: 'working-model' } as const;
+const modelReport = { env_file: '/private/jcode.env', default_model: 'working-model', manual: savedProvider, provider: savedProvider, status: 'unverified' } as const;
+
+test('a verified Devices inspector can only read passive device health and discards a late read on access loss', async () => {
+  const { desktop, calls, overrides } = await workspaceFixture();
+  const start = calls.length;
+  overrides.local_model = () => modelReport;
+  const read = () => desktop.localModel({ op: 'local_model' });
+  assert.equal(await read(), true);
+  assert.equal(desktop.get().localModel.report?.status, 'unverified');
+  assert.equal(await desktop.localModel({ op: 'check_local_model' }), false);
+  assert.equal(await desktop.localModel({ op: 'check_local_tools' }), false);
+  assert.equal(await desktop.localModel({ op: 'save_local_model', settings: { model: null, manual: null } }), false);
+  assert.deepEqual(calls.slice(start), [{ op: 'local_model', revision }]);
+  const delayed = deferred();
+  overrides.local_model = () => delayed.promise;
+  const reading = read();
+  overrides.devices = () => page([{ ...localAgent, revoked_at: grant }]);
+  await desktop.refresh();
+  delayed.resolve({ ...modelReport, status: 'connected' });
+  assert.equal(await reading, false);
+  assert.equal(await read(), false);
+  assert.equal(desktop.get().localModel.pending, undefined);
+  assert.notEqual(desktop.get().localModel.report?.status, 'connected');
+});
+
+test('passive provider status survives a background roster refresh for the same binding', async () => {
+  const { desktop, overrides, calls } = await workspaceFixture();
+  const pending = deferred();
+  overrides.local_model = () => pending.promise;
+  const reading = desktop.localModel({ op: 'local_model' });
+  overrides.sync = () => ({ synced_at: new Date().toISOString() });
+  overrides.settings = () => inspector({ ...workspace, lastTurn, inboxReady: true });
+  await desktop.refresh();
+  assert.equal(await desktop.localModel({ op: 'local_model' }), false);
+  pending.resolve({ ...modelReport, status: 'connected' });
+  assert.equal(await reading, true);
+  assert.equal(desktop.get().localModel.report?.status, 'connected');
+  assert.equal(calls.filter(request => request.op === 'local_model').length, 1);
+});
+
+test('losing or replacing a binding releases its pending read without accepting a late result', async () => {
+  for (const next of [undefined, updatedWorkspace, { ...workspace, path: '/new/worktree-local_agent' }]) {
+    const { desktop, overrides, calls } = await workspaceFixture();
+    const pending = deferred();
+    overrides.local_model = () => pending.promise;
+    const reading = desktop.localModel({ op: 'local_model' });
+    overrides.settings = () => next ? inspector(next) : {};
+    await desktop.refresh();
+    assert.equal(desktop.get().localModel.pending, undefined);
+    if (!next) {
+      overrides.settings = () => inspector();
+      await desktop.refresh();
+    }
+    overrides.local_model = () => modelReport;
+    assert.equal(await desktop.localModel({ op: 'local_model' }), true);
+    pending.resolve({ ...modelReport, status: 'connected' });
+    assert.equal(await reading, false);
+    assert.equal(desktop.get().localModel.report?.status, 'unverified');
+    assert.equal(calls.filter(request => request.op === 'local_model').length, 2);
+    assert.ok(!calls.some(request => request.op === 'check_local_tools' || request.op === 'check_local_model'));
+  }
+});
+
+test('a new Agent inspector starts its own passive read and ignores late successes and failures from the previous selection', async () => {
+  const secondId = `agtc_${'b'.repeat(32)}`;
+  for (const finish of ['late success', 'late failure', 'failure before next read']) {
+    const first = deferred();
+    const second = deferred();
+    const { desktop, calls, overrides } = fixture({
+      devices: () => page([localAgent, { ...localAgent, id: secondId }]),
+      settings: () => ({ ...inspector(), workspaces: { ...inspector().workspaces, [secondId]: { ...workspace, alias: 'second' } } }),
+      local_model: () => first.promise,
+    });
+    await desktop.refresh();
+    desktop.selectDevice(agentId);
+    const previous = desktop.localModel({ op: 'local_model' });
+    desktop.selectDevice(secondId);
+    overrides.local_model = () => second.promise;
+    if (finish === 'failure before next read') {
+      first.reject(offline);
+      assert.equal(await previous, false);
+      assert.equal(desktop.get().localModel.notice, undefined);
+    }
+    const current = desktop.localModel({ op: 'local_model' });
+    assert.equal(calls.filter(request => request.op === 'local_model').length, 2, finish);
+    second.resolve({ ...modelReport, status: 'rejected' });
+    assert.equal(await current, true);
+    if (finish === 'late success') first.resolve({ ...modelReport, status: 'connected' });
+    if (finish === 'late failure') first.reject(offline);
+    assert.equal(await previous, false);
+    assert.equal(desktop.get().localModel.report?.status, 'rejected');
+    assert.equal(desktop.get().localModel.notice, undefined);
+    assert.equal(desktop.get().localModel.pending, undefined);
+  }
+});
+
+test('the one-shot tool check sends only its op and session, never changing provider health or persisting a result', async () => {
+  const check = deferred();
+  const { desktop, calls, saved, overrides } = fixture({ local_model: () => modelReport });
+  const probe = () => desktop.localModel({ op: 'check_local_tools' });
+  assert.equal(await probe(), false);
+  await desktop.refresh();
+  assert.equal(await probe(), false);
+  await desktop.localModel({ op: 'local_model' });
+  desktop.navigate('devices');
+  assert.equal(await probe(), false);
+  desktop.navigate('home');
+  assert.ok(!calls.some(request => request.op === 'check_local_tools'));
+  overrides.check_local_tools = () => check.promise;
+  const pending = probe();
+  assert.equal(desktop.get().localModel.pending, 'check_local_tools');
+  assert.equal(await probe(), false);
+  assert.equal(await desktop.localModel({ op: 'check_local_model' }), false);
+  assert.equal(await desktop.localModel({ op: 'save_local_model', settings: { model: null, manual: null } }), false);
+  check.resolve({ status: 'connected' });
+  assert.equal(await pending, true);
+  assert.deepEqual(desktop.get().localModel, { report: modelReport, toolStatus: 'connected' });
+  await desktop.refresh();
+  assert.deepEqual(calls.filter(request => request.op === 'check_local_tools'), [{ op: 'check_local_tools', revision }]);
+  assert.ok(!calls.some(request => request.op === 'check_local_model'));
+  assert.doesNotMatch(JSON.stringify([...saved]), /connected|toolStatus|working-model/);
+  for (const status of ['unavailable', 'rejected', 'missing', 'model_missing', 'invalid']) {
+    await desktop.localModel({ op: 'local_model' });
+    assert.equal(desktop.get().localModel.toolStatus, undefined);
+    overrides.check_local_tools = () => ({ status });
+    assert.equal(await probe(), true);
+    assert.equal(desktop.get().localModel.toolStatus, status);
+    assert.deepEqual(desktop.get().localModel.report, modelReport);
+  }
+});
+
+test('tool checks reject stale, missing and Agent-specific configurations and never replay uncertain requests', async () => {
+  const { desktop, calls, overrides } = fixture({ local_model: () => modelReport });
+  const probe = () => desktop.localModel({ op: 'check_local_tools' });
+  const load = () => desktop.localModel({ op: 'local_model' });
+  await desktop.refresh();
+  for (const patch of [{ provider: null }, { provider: { ...savedProvider, source: 'agent' } },
+    { status: 'missing' }, { status: 'invalid' }, { status: 'model_missing' }]) {
+    overrides.local_model = () => ({ ...modelReport, ...patch });
+    await load();
+    assert.equal(await probe(), false);
+  }
+  overrides.local_model = () => modelReport;
+  await load();
+  overrides.save_local_model = () => { throw offline; };
+  await desktop.localModel({ op: 'save_local_model', settings: { model: null, manual: null } });
+  assert.equal(await probe(), false);
+  assert.ok(!calls.some(request => request.op === 'check_local_tools'));
+  for (const [reply, notice] of [
+    [() => { throw { status: 409, code: 'model_settings_changed' }; }, 'localModelCheckChanged'],
+    [() => { throw denied; }, 'localToolsUnsupported'],
+    [() => { throw { ...offline, message: 'private output' }; }, 'localToolsUnconfirmed'],
+    [() => ({ status: 'connected', output: 'private output' }), 'localToolsUnconfirmed'],
+    [() => ({ status: 'unverified' }), 'localToolsUnconfirmed'],
+    [() => ({ status: 'private output' }), 'localToolsUnconfirmed'],
+  ] as const) {
+    await load();
+    overrides.check_local_tools = reply;
+    const start = calls.length;
+    assert.equal(await probe(), false);
+    assert.deepEqual(desktop.get().localModel, { report: modelReport,
+      ...(notice === 'localModelCheckChanged' ? { notice } : { toolRefreshRequired: notice }) });
+    assert.equal(await probe(), false);
+    assert.deepEqual(calls.slice(start), [{ op: 'check_local_tools', revision }]);
+  }
+});
+
+test('an unconfirmed billable tool check stays blocked across catalog failures until a successful status refresh', async () => {
+  const { desktop, calls, overrides } = fixture({ local_model: () => modelReport,
+    check_local_tools: () => { throw offline; }, list_local_models: () => { throw offline; }, check_local_model: () => modelReport });
+  const probe = () => desktop.localModel({ op: 'check_local_tools' });
+  const refresh = () => desktop.localModel({ op: 'local_model' });
+  const list = () => desktop.listModels({ format: 'openai', base_url: savedProvider.base_url });
+  await desktop.refresh();
+  await refresh();
+  assert.equal(await probe(), false);
+  overrides.check_local_tools = () => ({ status: 'connected' });
+  assert.equal(await list(), undefined);
+  assert.equal(desktop.get().localModel.notice, 'localModelListFailed');
+  assert.equal(await probe(), false);
+  overrides.list_local_models = () => ({ models: [] });
+  assert.deepEqual(await list(), []);
+  assert.equal(await probe(), false);
+  await desktop.localModel({ op: 'check_local_model' });
+  assert.equal(await probe(), false);
+  overrides.local_model = () => { throw offline; };
+  assert.equal(await refresh(), false);
+  assert.equal(await probe(), false);
+  assert.equal(calls.filter(request => request.op === 'check_local_tools').length, 1);
+  overrides.local_model = () => modelReport;
+  assert.equal(await refresh(), true);
+  assert.equal(await probe(), true);
+});
+
+test('tool check results are fenced by navigation, saved settings and the Human session', async () => {
+  const { desktop, overrides } = fixture({ local_model: () => modelReport, check_local_tools: () => ({ status: 'connected' }) });
+  const probe = () => desktop.localModel({ op: 'check_local_tools' });
+  await desktop.refresh();
+  await desktop.localModel({ op: 'local_model' });
+  await probe();
+  overrides.save_local_model = () => ({ ...modelReport, provider: { ...savedProvider, model: 'new-model' } });
+  await desktop.localModel({ op: 'save_local_model', settings: { model: 'new-model', manual: null } });
+  assert.equal(desktop.get().localModel.toolStatus, undefined);
+  const leaving = deferred();
+  overrides.check_local_tools = () => leaving.promise;
+  const formerPage = probe();
+  desktop.navigate('devices');
+  desktop.navigate('home');
+  leaving.resolve({ status: 'connected' });
+  assert.equal(await formerPage, false);
+  assert.equal(desktop.get().localModel.toolStatus, undefined);
+  assert.equal(desktop.get().localModel.pending, undefined);
+  await desktop.localModel({ op: 'local_model' });
+  const old = deferred();
+  overrides.check_local_tools = () => old.promise;
+  const formerSession = probe();
+  overrides.session = () => ({ revision: 'next-session', version: 'test' });
+  await desktop.refresh();
+  old.resolve({ status: 'connected' });
+  assert.equal(await formerSession, false);
   assert.deepEqual(desktop.get().localModel, {});
 });
 

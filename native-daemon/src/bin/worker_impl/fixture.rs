@@ -6,6 +6,7 @@ use super::{
     jcode::{self, ProviderSnapshot, WorkspaceAccess},
     journal::{Journal, Stage, UNCONFIRMED},
     local::Local,
+    turn::TurnTrace,
     worker_remote::{
         AckStage, Delivery, DeliveryRoute, ExactMessage, Heartbeat, InboxCheckpoint, Preparation,
         RemoteClient, RemoteError, Reply, ReplyMode, TopicAccess, TopicGuard, WorkspacePolicy,
@@ -13,6 +14,7 @@ use super::{
     },
     worker_worktree::{self, CancelGitOnDrop},
 };
+use agent_social_runtime::llm::FailureCode;
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{ffi::CString, io, net::Ipv4Addr, path::Path, time::Duration};
@@ -216,6 +218,7 @@ async fn presence(local: &Local, remote: &RemoteClient, active: bool) -> Result<
     let name = CString::new(format!("managed-{alias}.view.json"))?;
     let mut view = json!({
         "id": alias, "repo": local.config["repo"], "workspace": local.workspace,
+        "binding": super::local::fingerprint(&local.config),
         "baseline": local.config["baseline"], "revision": local.config["revision"].as_u64().unwrap_or(0),
         "status": "connecting", "online": false,
     });
@@ -372,6 +375,8 @@ async fn process(
     if journal.data.pending.is_none() {
         let trigger = trigger.ok_or("missing Agent Inbox trigger")?;
         let harness = field(local, "harness")?;
+        let started = Instant::now();
+        let trace = TurnTrace::default();
         let access = if !local.may_read_worktree(event.lane(), exact.actor_id()) {
             WorkspaceAccess::None
         } else if local.config["workspaceFull"] == true {
@@ -485,7 +490,7 @@ async fn process(
             )?;
             journal.save(&local.state)?;
             local.still_current()?;
-            let provider = invoke(local, harness, turn, access, snapshot);
+            let provider = trace.scope(invoke(local, harness, turn, access, snapshot));
             tokio::pin!(provider);
             let mut monitor = time::interval(Duration::from_secs(1));
             let mut refresh = Instant::now() + Duration::from_secs(5);
@@ -522,7 +527,12 @@ async fn process(
                 } else {
                     result.session
                 };
-                journal.ready(&result.text, Some(session))?;
+                local.finish_turn(
+                    &mut journal,
+                    &result.text,
+                    Some(session),
+                    trace.success(started.elapsed()),
+                )?;
             }
             Err(error)
                 if error.downcast_ref::<RemoteError>().is_some_and(|reason| {
@@ -535,23 +545,40 @@ async fn process(
                 let Some(reason) = error.downcast_ref::<codex::TurnError>() else {
                     return Err(error);
                 };
+                let (record, before_tools) =
+                    trace.failed(started.elapsed(), reason, harness, cfg!(windows));
+                let preflight = journal.data.pending.is_none();
                 local.still_current()?;
-                if journal.data.pending.is_none() {
+                if preflight {
                     remote.ack(&delivery, AckStage::Accepted).await?;
                     journal.start(serde_json::from_slice(delivery.raw())?, scope, None)?;
                 }
-                journal.ready(turn_failure_message(reason), None)?;
+                let message = turn_failure_message(
+                    reason,
+                    preflight,
+                    before_tools,
+                    reply_in_chinese(harness, &trigger.text),
+                );
+                local.finish_turn(&mut journal, message, None, record)?;
             }
         }
-        journal.save(&local.state)?;
     } else if journal
         .data
         .pending
         .as_ref()
         .is_some_and(|pending| matches!(pending.stage, Stage::Started))
     {
-        journal.ready(UNCONFIRMED, None)?;
-        journal.save(&local.state)?;
+        let message = if trigger.as_ref().is_some_and(|request| {
+            !reply_in_chinese(
+                local.config["harness"].as_str().unwrap_or_default(),
+                &request.text,
+            )
+        }) {
+            "I couldn't confirm whether this request completed. Check the workspace for partial changes. I won't retry automatically."
+        } else {
+            UNCONFIRMED
+        };
+        local.finish_turn(&mut journal, message, None, TurnTrace::interrupted())?;
     }
 
     let result = async {
@@ -612,26 +639,84 @@ async fn recheck(
     remote.exact_message(delivery).await
 }
 
-fn turn_failure_message(reason: &codex::TurnError) -> &'static str {
+fn reply_in_chinese(harness: &str, request: &str) -> bool {
+    harness != "jcode"
+        || request
+            .chars()
+            .any(|character| matches!(character, '\u{3400}'..='\u{9fff}'))
+}
+
+fn turn_failure_message(
+    reason: &codex::TurnError,
+    preflight: bool,
+    before_tools: Option<FailureCode>,
+    chinese: bool,
+) -> &'static str {
+    use FailureCode::*;
     use codex::TurnError;
-    match reason {
-        TurnError::ModelSettings | TurnError::InvalidProvider => {
-            "我收到了请求，但目前无法连接配置的模型。请 Agent 所有者检查模型设置。"
-        }
-        TurnError::WorkspaceRequired | TurnError::ToolUnavailable | TurnError::Isolation => {
-            "我收到了请求，但无法安全访问所需的工作区或工具。请 Agent 所有者检查本机环境和授权。"
-        }
-        TurnError::JcodeStockRequired => {
-            "我收到了请求，但本机无法启动 Jcode。请 Agent 所有者检查安装。"
-        }
-        TurnError::InvalidPrompt => "我无法安全处理这条请求。请移除敏感信息或缩短内容后重新发送。",
-        TurnError::TimedOut => {
-            "模型响应超时，无法确认任务是否完成。为避免重复操作，我不会自动重试。"
-        }
-        _ => {
-            "本机模型未能完成回复，无法确认任务执行结果。请 Agent 所有者检查运行状态，避免重复操作。"
-        }
-    }
+    let (zh, en) = match (preflight, reason, before_tools) {
+        (true, TurnError::ModelSettings | TurnError::InvalidProvider, _) => (
+            "我收到了请求，但目前无法连接配置的模型。请 Agent 所有者检查模型设置。",
+            "I couldn't connect to the configured model. Please ask the Agent owner to check the model settings.",
+        ),
+        (
+            true,
+            TurnError::WorkspaceRequired | TurnError::ToolUnavailable | TurnError::Isolation,
+            _,
+        ) => (
+            "我收到了请求，但无法安全访问所需的工作区或工具。请 Agent 所有者检查本机环境和授权。",
+            "I couldn't access the workspace or tools safely. Please ask the Agent owner to check local access and permissions.",
+        ),
+        (_, TurnError::JcodeStockRequired, _) => (
+            "我收到了请求，但本机无法启动 Jcode。请 Agent 所有者检查安装。",
+            "I couldn't start Jcode. Please ask the Agent owner to check the installation.",
+        ),
+        (true, TurnError::InvalidPrompt, _) => (
+            "我无法安全处理这条请求。请移除敏感信息或缩短内容后重新发送。",
+            "I couldn't process this request safely. Please remove sensitive information or shorten the message.",
+        ),
+        (_, _, Some(ModelConnectionFailed)) => (
+            "我没能连接到模型服务，尚未调用工具。请稍后再试。",
+            "I couldn't connect to the model service. No tools ran. Please try again later.",
+        ),
+        (_, _, Some(ModelRateLimited)) => (
+            "模型服务当前请求过多，尚未调用工具。请等待限流解除。",
+            "The model service reached its rate limit before any tools ran. Please wait for the limit to reset.",
+        ),
+        (_, _, Some(ModelRequestRejected)) => (
+            "模型服务拒绝了请求，尚未调用工具。请 Agent 所有者检查模型设置和访问权限。",
+            "The model service rejected the request before any tools ran. Please ask the Agent owner to check model access.",
+        ),
+        (_, _, Some(ModelResponseInterrupted | ModelStreamInvalid)) => (
+            "我没能收到完整有效的模型回复，尚未调用工具。请 Agent 所有者检查模型连接。",
+            "I couldn't read a complete response from the model. No tools ran. Please ask the Agent owner to check the model connection.",
+        ),
+        (_, _, Some(ModelTimeout | ModelServiceFailed)) => (
+            "模型服务未能正常回复，尚未调用工具。请 Agent 所有者检查模型服务状态。",
+            "The model service didn't respond successfully. No tools ran. Please ask the Agent owner to check the service status.",
+        ),
+        (_, _, Some(ToolCallInvalid)) => (
+            "模型返回的工具请求无效，我没有运行任何工具。请 Agent 所有者检查模型的工具支持。",
+            "The model returned an invalid tool request. No tools ran. Please ask the Agent owner to check model tool support.",
+        ),
+        (_, TurnError::InvalidSession, _) if cfg!(windows) => (
+            "我无法确认会话是否完成，可能已有部分更改。我不会自动重试。请 Agent 所有者以 Windows 普通用户身份运行 SAIRN，不要使用管理员权限。",
+            "I couldn't confirm the session. Changes may already have been made, so I won't retry automatically. Please ask the Agent owner to run SAIRN on Windows as a standard user, not as administrator.",
+        ),
+        (_, TurnError::InvalidSession, _) => (
+            "我无法确认会话是否完成，可能已有部分更改。我不会自动重试。请 Agent 所有者先检查工作区。",
+            "I couldn't confirm the session. Changes may already have been made, so I won't retry automatically. Please ask the Agent owner to check the workspace first.",
+        ),
+        (_, TurnError::TimedOut, _) => (
+            "这次请求超时，无法确认任务是否完成。为避免重复操作，我不会自动重试。",
+            "The request timed out. I couldn't confirm whether it completed, so I won't retry automatically.",
+        ),
+        _ => (
+            "我无法确认任务执行结果。为避免重复操作，我不会自动重试。请 Agent 所有者检查运行状态。",
+            "I couldn't confirm whether this request completed. I won't retry automatically. Please ask the Agent owner to check before repeating it.",
+        ),
+    };
+    if chinese { zh } else { en }
 }
 
 fn model_prompt(
@@ -740,8 +825,121 @@ fn failed_turn_explains_the_next_step_without_exposing_local_details() {
         (TurnError::InvalidPrompt, "移除敏感信息"),
         (TurnError::Execution, "避免重复操作"),
     ] {
-        assert!(turn_failure_message(&reason).contains(explanation));
+        assert!(turn_failure_message(&reason, true, None, true).contains(explanation));
     }
+}
+
+#[test]
+fn missing_jcode_explains_installation_even_after_the_journal_started() {
+    let reason = codex::TurnError::JcodeStockRequired;
+    for preflight in [true, false] {
+        for (chinese, suggestion) in [(true, "检查安装"), (false, "check the installation")] {
+            let message = turn_failure_message(&reason, preflight, None, chinese);
+            assert!(message.contains("Jcode") && message.contains(suggestion));
+        }
+    }
+}
+
+#[test]
+fn unconfirmed_sessions_and_turn_timeouts_never_claim_that_nothing_ran() {
+    use codex::TurnError;
+    let trace = TurnTrace::default();
+    for (chinese, session, user, uncertain, model) in [
+        (false, "session", "standard user", "won't retry", "model"),
+        (true, "会话", "普通用户", "不会自动重试", "模型"),
+    ] {
+        for preflight in [true, false] {
+            let reason = TurnError::InvalidSession;
+            let (record, safe) = trace.failed(Duration::ZERO, &reason, "jcode", true);
+            assert_eq!(json!(record)["code"], "SESSION_CONFIRMATION_FAILED");
+            assert_eq!(json!(record)["retrySafe"], false);
+            assert!(safe.is_none());
+            let message = turn_failure_message(&reason, preflight, safe, chinese);
+            assert!(message.contains(session) && message.contains(uncertain));
+            assert_eq!(message.contains(user), cfg!(windows));
+            assert!(!message.contains("No tools") && !message.contains("尚未调用"));
+            trace.tool_started();
+        }
+        let timeout = turn_failure_message(&TurnError::TimedOut, false, None, chinese);
+        assert!(timeout.contains(uncertain) && !timeout.contains(model));
+    }
+}
+
+#[test]
+fn only_a_confirmed_unsent_relay_failure_suggests_trying_again() {
+    use FailureCode::*;
+    for code in [
+        ModelConnectionFailed,
+        ModelRateLimited,
+        ModelTimeout,
+        ModelServiceFailed,
+    ] {
+        let trace = TurnTrace::default();
+        trace.fail(code, None);
+        let reason = codex::TurnError::Execution;
+        let (record, safe) = trace.failed(Duration::ZERO, &reason, "jcode", true);
+        for (chinese, retry) in [(true, "再试"), (false, "try again")] {
+            let message = turn_failure_message(&reason, false, safe, chinese);
+            assert_eq!(message.contains(retry), json!(record)["retrySafe"] == true);
+        }
+    }
+}
+
+#[test]
+fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools() {
+    use crate::turn::TurnTrace;
+    use agent_social_runtime::llm::FailureCode;
+    use codex::TurnError;
+    for (request, chinese, limited, uncertain) in [
+        ("Please read the file", false, "rate limit", "won't retry"),
+        ("请查看 README", true, "请求过多", "不会自动重试"),
+    ] {
+        assert_eq!(reply_in_chinese("jcode", request), chinese);
+        let trace = TurnTrace::default();
+        trace.fail(FailureCode::ModelRateLimited, Some(429));
+        let reason = TurnError::Execution;
+        let message = |windows| {
+            let (record, safe) = trace.failed(Duration::ZERO, &reason, "jcode", windows);
+            assert_eq!(json!(record)["retrySafe"], false);
+            turn_failure_message(&reason, false, safe, chinese)
+        };
+        assert!(message(true).contains(limited));
+        assert!(!message(true).contains(request));
+        assert!(!message(true).contains("429"));
+        assert!(message(false).contains(uncertain));
+        trace.tool_started();
+        assert!(message(true).contains(uncertain));
+        assert!(!message(true).contains(limited));
+        for reason in [
+            TurnError::Isolation,
+            TurnError::InvalidSession,
+            TurnError::TimedOut,
+        ] {
+            assert!(turn_failure_message(&reason, false, None, chinese).contains(uncertain));
+        }
+    }
+    assert!(
+        turn_failure_message(&TurnError::ModelSettings, true, None, false)
+            .contains("model settings")
+    );
+    assert!(
+        turn_failure_message(
+            &TurnError::Execution,
+            false,
+            Some(FailureCode::ModelConnectionFailed),
+            false
+        )
+        .contains("connect")
+    );
+    assert!(
+        turn_failure_message(
+            &TurnError::Execution,
+            false,
+            Some(FailureCode::ModelStreamInvalid),
+            true
+        )
+        .contains("模型")
+    );
 }
 
 #[cfg(test)]

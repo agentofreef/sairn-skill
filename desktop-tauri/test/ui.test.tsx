@@ -93,6 +93,39 @@ test('inline model configuration keeps the saved model visible, masks keys and r
   assert.match(rendered.match(/<button\b[^>]*data-variant="primary"[^>]*>/)?.[0] ?? '', /aria-disabled="true"/);
 });
 
+test('model tests explain billing and isolate the tool result from connection status in both languages', () => {
+  const provider = { source: 'desktop', format: 'openai', base_url: 'https://provider.invalid', model: 'saved-model' } as const;
+  const report: LocalModelReport = { env_file: '/private/config', default_model: null, manual: provider, provider, status: 'unverified' };
+  const render = (language: Locale, patch: View['localModel']) => renderToStaticMarkup(createElement(LocalModel, {
+    desktop, t: translator(language), view: { ...desktop.get(), phase: 'workspace', account: { id: 'usr_owner', name: 'Owner' }, localModel: { report, ...patch } },
+  }));
+  const button = (html: string) => html.match(/<button\b[^>]*>(?:(?!<\/button>).)*(?:Test tool calling|测试工具调用).*?<\/button>/s)?.[0] ?? '';
+  const result = render('en', { toolStatus: 'connected' });
+  assert.match(result, /Test current model.*Test tool calling.*Refresh model status/s);
+  assert.match(result, /saved device model.*provider charges.*no real files or commands/is);
+  const hint = button(result).match(/aria-describedby="([^"]+)"/)?.[1];
+  assert.ok(hint && result.includes(`id="${hint}"`));
+  assert.doesNotMatch(button(result), /aria-disabled="true"/);
+  assert.match(result, /role="status">Not tested/);
+  assert.match(result, /role="status"[^>]*>.*Tool protocol.*Passed/s);
+  assert.doesNotMatch(result, /Last request succeeded/);
+  const rejected = render('zh-CN', { toolStatus: 'rejected', report: { ...report, status: 'connected' } });
+  assert.match(rejected, /测试当前模型.*测试工具调用.*可能产生.*费用.*文件.*命令/s);
+  assert.match(rejected, /上次请求成功/);
+  assert.match(rejected, /工具调用.*拒绝/s);
+  for (const patch of [{ pending: 'check_local_tools' }, { notice: 'localModelCheckChanged' }, { toolRefreshRequired: 'localToolsUnconfirmed' },
+    { report: { ...report, provider: null, status: 'missing' } }] as const) {
+    assert.match(button(render('en', patch)), /aria-disabled="true"/);
+  }
+  const stale = render('en', { report: { ...report, status: 'connected' }, notice: 'localModelCheckChanged' });
+  assert.match(stale, /Refresh model status/);
+  assert.doesNotMatch(stale, /Last request succeeded|Passed/);
+  assert.match(render('en', { toolRefreshRequired: 'localToolsUnsupported' }), /Update the local SAIRN Runtime/);
+  const uncertain = render('en', { notice: 'localModelListFailed', toolRefreshRequired: 'localToolsUnconfirmed' });
+  assert.match(uncertain, /provider may have charged.*Refresh model status/);
+  assert.match(button(uncertain), /aria-disabled="true"/);
+});
+
 test('automatic environment configuration is a secondary choice and is not changed when Overview opens', () => {
   const provider = { source: 'environment', format: 'openai', base_url: 'https://environment.invalid/v1', model: 'environment-model' } as const;
   const report: LocalModelReport = { env_file: '/private/jcode.env', default_model: null, manual: null, provider, status: 'connected' };
@@ -494,6 +527,81 @@ function renderDeviceInspector(overrides: Partial<Settings> = {}, options: {
     },
   }));
 }
+
+const turn = { id: 'aab86ac9-fa51-46e3-a9ca-20e612ee9ccc', at: '2026-12-16T02:03:04Z', outcome: 'failed',
+  stage: 'model', code: 'MODEL_RATE_LIMITED', httpStatus: 429, toolCount: 2, elapsedMs: 410, retrySafe: false, model: 'gpt-4o-mini' } as const;
+const deviceReport: LocalModelReport = { env_file: '/private/config', default_model: 'device-model', manual: null, status: 'connected',
+  provider: { source: 'environment', format: 'openai', base_url: 'https://device.invalid', model: 'device-model' } };
+
+test('Devices separates connection, inbox readiness, last turn and device provider with private, localized next steps', () => {
+  const workspace = { inboxReady: false, lastTurn: turn };
+  const view = { localModel: { report: deviceReport } };
+  const rendered = renderDeviceInspector({}, { workspace, view });
+  assert.match(rendered, /Agent connection.*Online.*Agent inbox.*Not ready/s);
+  assert.match(rendered, /Last turn.*Failed.*Model request.*<time dateTime="2026-12-16T02:03:04Z"/s);
+  assert.match(rendered, /Device provider.*Last request succeeded/s);
+  assert.match(rendered, /Next step.*rate limit.*Do not resend/s);
+  assert.match(rendered, /<summary>.*Private turn details.*MODEL_RATE_LIMITED.*HTTP 429/s);
+  assert.match(rendered, /Observed tool calls.*2.*Duration.*410 ms.*gpt-4o-mini.*aab86ac9-fa51-46e3-a9ca-20e612ee9ccc/s);
+  assert.doesNotMatch(rendered, /device\.invalid|device-model|\/private\/config|Test tool calling|Safe to retry/);
+  const localized = renderDeviceInspector({}, { locale: 'zh-CN', workspace, view });
+  assert.match(localized, /智能体连接.*在线.*智能体收件箱.*未就绪/s);
+  assert.match(localized, /上次执行.*失败.*模型请求.*本机服务商.*上次请求成功/s);
+  assert.match(localized, /下一步.*限流.*请勿重复发送.*私密.*工具调用次数.*410 毫秒/s);
+  const success = renderDeviceInspector({}, { agent: { presence: 'offline' }, workspace: { inboxReady: true, lastTurn: {
+    id: turn.id, at: turn.at, outcome: 'success', stage: 'complete', elapsedMs: 10, toolCount: 0, retrySafe: false,
+  } } });
+  assert.match(success, /Agent connection.*Offline.*Agent inbox.*Ready.*Last turn.*Succeeded.*Device provider.*Unknown/s);
+  assert.doesNotMatch(success, /MODEL_|HTTP |Do not resend|Last request succeeded|Safe to retry/);
+  const unsent = renderDeviceInspector({}, { workspace: { lastTurn: {
+    ...turn, code: 'MODEL_CONNECTION_FAILED', httpStatus: undefined, toolCount: 0, retrySafe: true,
+  } } });
+  assert.match(unsent, /Safe to retry/);
+  assert.doesNotMatch(unsent, /Do not resend/);
+});
+
+test('session failures suggest checking the reply and Windows elevation without treating zero observed calls as safe', () => {
+  const workspace = { lastTurn: { ...turn, stage: 'session', code: 'SESSION_CONFIRMATION_FAILED', httpStatus: undefined, toolCount: 0 } } as const;
+  const english = renderDeviceInspector({}, { workspace });
+  assert.match(english, /Refresh the conversation.*reply.*Windows.*Runtime.*standard user.*not elevated.*Do not resend/s);
+  assert.match(english, /Observed tool calls.*0.*does not rule out side effects/s);
+  assert.doesNotMatch(english, /Safe to retry|No request was sent/);
+  const chinese = renderDeviceInspector({}, { workspace, locale: 'zh-CN' });
+  assert.match(chinese, /刷新对话.*回复.*Windows.*运行时.*标准用户.*管理员权限.*请勿重复发送/s);
+  assert.match(chinese, /记录到的工具调用次数.*0.*不代表.*没有产生变更/s);
+  assert.doesNotMatch(chinese, /可安全重试|请求尚未发出/);
+});
+
+test('Devices does not show private reply evidence outside the verified owner’s current inspector', () => {
+  const workspace = { inboxReady: true, lastTurn: turn };
+  for (const options of [
+    { agent: { revoked: true } }, { agent: { expires: 0 } }, { agent: { expires: NaN } }, { agent: { device: undefined } },
+    { view: { account: undefined } }, { view: { workspaceLoadFailed: true } }, { view: { workspaceBindings: new Map() } },
+    { view: { unconfirmedRemovals: new Set([inspectorId]) } }, { view: { removed: new Set([inspectorId]) } },
+    { view: { synced: false } }, { view: { selected: {} } }, { view: { phase: 'signout' } },
+    { workspace: { ...workspace, deviceId: 'other' } }, { workspace: null },
+  ] as const) {
+    const view = { localModel: { report: deviceReport }, ...('view' in options ? options.view : {}) };
+    const html = renderDeviceInspector({}, { workspace, ...options, view });
+    assert.doesNotMatch(html, /Agent inbox|Last turn|Device provider|Last request succeeded|Private turn|gpt-4o|aab86ac9|MODEL_RATE|rate limit/);
+  }
+});
+
+test('older or stale reports never borrow readiness or success from presence, a tool test or another provider', () => {
+  const legacy = renderDeviceInspector();
+  assert.match(legacy, /Agent connection.*Online.*Agent inbox.*Unknown.*Last turn.*No result reported.*Device provider.*Unknown/s);
+  assert.doesNotMatch(legacy, /Succeeded|Private turn details|Safe to retry/);
+  const localized = renderDeviceInspector({}, { locale: 'zh-CN' });
+  assert.match(localized, /智能体收件箱.*未确认.*上次执行.*暂无执行记录.*本机服务商.*未确认/s);
+  for (const localModel of [{ toolStatus: 'connected' }, { report: deviceReport, pending: 'local_model' },
+    { report: deviceReport, notice: 'localModelSaveUnconfirmed' }, { report: deviceReport, notice: 'localModelCheckFailed' },
+    { report: deviceReport, notice: 'localModelCheckChanged' }, { report: deviceReport, notice: 'localModelLoadFailed' },
+    { report: { ...deviceReport, provider: { ...deviceReport.provider!, source: 'agent' } } }] as const) {
+    const html = renderDeviceInspector({}, { view: { localModel } });
+    assert.match(html, /Device provider.*Unknown/s);
+    assert.doesNotMatch(html, /Last request succeeded|Tool protocol|Succeeded/);
+  }
+});
 
 test('the matching active Agent shows its openable path and file access inside Profile after the introduction', () => {
   const rendered = renderDeviceInspector();

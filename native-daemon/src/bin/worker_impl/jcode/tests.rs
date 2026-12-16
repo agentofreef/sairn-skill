@@ -396,10 +396,18 @@ async fn actual_jcode_uses_native_reads_and_exact_isolated_sessions() {
         .await
         .unwrap();
     assert_ne!(unrelated.session, resume.session);
-    let owned = turn("owned", "owner requests file", None, WorkspaceAccess::Full)
+    let trace = crate::turn::TurnTrace::default();
+    let owned = trace
+        .scope(turn(
+            "owned",
+            "owner requests file",
+            None,
+            WorkspaceAccess::Full,
+        ))
         .await
         .unwrap();
     assert_eq!(owned.text, "read confirmed");
+    assert_eq!(trace.tool_count(), 5);
     wait_for_tool_child_exit(fixture.completed_child.load(Ordering::Acquire)).await;
     assert!(!startup_marker.exists());
     assert_eq!(

@@ -14,6 +14,7 @@ import { agentPresence, authorization, introductionLimit, validSettings, type Ag
 import type { Desktop, View } from './state';
 import { copyText, Identity, Notice } from './ui';
 import { WorkspacePanel } from './workspace';
+import { ReplyStatus } from './reply-status';
 import { FindPeople, FriendActions } from './social';
 
 type Props = { desktop: Desktop; view: View; t: Translate; locale: Locale };
@@ -196,7 +197,7 @@ function isHidden(agent: Agent, view: View) {
   return agent.revoked && (agent.hidden || view.hidden.has(agent.id) || view.settings?.hidden.includes(agent.id));
 }
 
-export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice?: RefObject<LeaveDevice | null> }) {
+export function Devices({ desktop, view, t, locale, leaveDevice }: Props & { leaveDevice?: RefObject<LeaveDevice | null> }) {
   const [showHidden, setShowHidden] = useState(false);
   const [rosterNotice, setRosterNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
@@ -224,7 +225,7 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
     previous.current = selectedId;
   }, [selectedId]);
 
-  if (selected) return <Inspector key={selected.id} agent={selected} desktop={desktop} view={view} t={t} heading={heading}
+  if (selected) return <Inspector key={selected.id} agent={selected} desktop={desktop} view={view} t={t} locale={locale} heading={heading}
     report={setRosterNotice} leaveDevice={leaveDevice} />;
   return <main className="directory-page">
     <section className="directory-container">
@@ -309,7 +310,7 @@ export function Devices({ desktop, view, t, leaveDevice }: Props & { leaveDevice
 type RosterAction = 'hide_agent' | 'remove_agent';
 type SettingsActivity = 'idle' | 'dirty' | 'saving';
 
-function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Omit<Props, 'locale'> & {
+function Inspector({ agent, desktop, view, t, locale, heading, report, leaveDevice }: Props & {
   agent: Agent; heading: RefObject<HTMLHeadingElement | null>; report: (notice: string) => void; leaveDevice?: RefObject<LeaveDevice | null>;
 }) {
   const [confirm, setConfirm] = useState(false);
@@ -407,7 +408,7 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
         </dd>
       </HStack>
       <HStack gap={2} align="center">
-        <dt>{t('agentStatus')}</dt>
+        <dt>{t('agentConnection')}</dt>
         <dd className="overview-agent-status" data-presence={agent.presence}>{t(agent.presence)}</dd>
       </HStack>
       <HStack gap={2} align="center">
@@ -415,6 +416,7 @@ function Inspector({ agent, desktop, view, t, heading, report, leaveDevice }: Om
         <dd className="inspector-auth-pill" data-tone={authTone}>{t(removeFailed ? 'removalUnconfirmedStatus' : access)}</dd>
       </HStack>
     </dl>
+    <ReplyStatus agent={agent} desktop={desktop} view={view} t={t} locale={locale} />
     {agent.description && (access !== 'active' || !settings) && <p className="inspector-readonly-desc">{agent.description}</p>}
   </section>;
 

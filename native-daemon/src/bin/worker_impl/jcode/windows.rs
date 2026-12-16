@@ -348,6 +348,14 @@ fn clear_paths(record: &mut Value) -> Result<(), TurnError> {
 }
 
 impl SavedSession {
+    fn check_default_owner(sessions: &Path) -> Result<(), TurnError> {
+        let probe = sessions.join(".session-owner-check");
+        File::create_new(&probe).map_err(|_| TurnError::InvalidSession)?;
+        let check = ipc::windows::check_private_file(&probe);
+        fs::remove_file(probe).map_err(|_| TurnError::InvalidSession)?;
+        check.map_err(|_| TurnError::InvalidSession)
+    }
+
     fn id(&self) -> Option<&str> {
         self.snapshot["id"].as_str().filter(|id| session_id(id))
     }
@@ -674,6 +682,7 @@ async fn execute(
         Scratch::guarded(&runtime)?,
         Scratch::guarded(&sessions)?,
     ];
+    SavedSession::check_default_owner(&sessions)?;
     {
         let mut image = create_private_file(&binary).map_err(|_| TurnError::Isolation)?;
         let count = io::copy(&mut source.file.take(BINARY_CAP + 1), &mut image)

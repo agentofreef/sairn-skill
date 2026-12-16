@@ -7,7 +7,7 @@ import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
 import { ArrowPathIcon, CheckIcon, ClipboardDocumentIcon, FolderOpenIcon } from '@heroicons/react/24/outline';
 import type { Translate } from './locale';
-import { authorization, workspaceModes, type Agent, type AgentWorkspace, type WorkspaceAccess, type WorkspacePermission } from './model';
+import { authorization, workspaceConfig, workspaceModes, type Agent, type AgentWorkspace, type WorkspaceAccess, type WorkspacePermission } from './model';
 import { isOnline, localWorkspace, type Desktop, type View } from './state';
 import { Action, copyText, Notice } from './ui';
 
@@ -116,7 +116,7 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
           }} />
       </HStack>
       <Notice>{pathNotice && translate(notice)}</Notice>
-      <AccessControls key={JSON.stringify([workspace, reason])} workspace={workspace} choices={choices}
+      <AccessControls key={JSON.stringify([workspaceConfig(workspace), reason])} workspace={workspace} choices={choices}
         name={name} translate={translate} configured={Boolean(restriction) || reason === 'workspaceOffline'}
         offline={reason === 'workspaceOffline'} disabled={blocked || opening || editing} change={change} />
       <Notice>{pending ? translate('deviceActionPending') : !pathNotice && notice && translate(notice)}</Notice>

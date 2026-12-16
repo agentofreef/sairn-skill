@@ -3,6 +3,7 @@ use agent_social_local_ipc as ipc;
 use agent_social_local_ipc::windows::{
     PrivateDir as Directory, hold_ntfs_dir, hold_private_dir, same_file,
 };
+use agent_social_runtime::turn_evidence::LastTurn;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use icu_properties::{
@@ -41,6 +42,7 @@ pub(crate) type CredentialRoot<'a> = (&'a Path, (u64, u64));
 pub(crate) type CredentialRoot<'a> = &'a Directory;
 
 const SNAPSHOT_LIMIT: u64 = 1 << 20;
+const TURN_LIMIT: u64 = 1024;
 pub(crate) const MAX_AGENTS: usize = 64;
 const CREDENTIAL_WAIT: Duration = Duration::from_secs(1);
 #[cfg(unix)]
@@ -159,6 +161,13 @@ pub(crate) fn roster(state: &Path) -> Result<Value, RegistryError> {
     roster_for(state, None)
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct StoredTurn {
+    pub(crate) binding: String,
+    pub(crate) last_turn: LastTurn,
+}
+
 pub(crate) fn roster_for(
     state: &Path,
     inspector: Option<(&str, &str)>,
@@ -194,18 +203,10 @@ pub(crate) fn roster_for(
         entries.push(json!({"base": worker_base(&legacy.api_origin), "id": legacy.connection_id}));
         paths.push((PathBuf::from(legacy.credential_file), false));
     }
-    let runtime = state.runtime(&configs, Utc::now());
-    if guard.is_none()
-        && state
-            .lock_file("status.lock")
-            .map_err(|_| RegistryError::State)?
-            .is_some()
-    {
-        return Err(RegistryError::State);
-    }
-    drop(guard);
+    let now = Utc::now();
+    let runtime = state.runtime(&configs, now);
     if let Some((base, owner)) = inspector {
-        for ((_, config), entry) in configs.iter().zip(&mut entries) {
+        for ((raw, config), entry) in configs.iter().zip(&mut entries) {
             if config.device_id.is_empty()
                 || entry["base"] != base
                 || config.sender_id != owner
@@ -215,19 +216,51 @@ pub(crate) fn roster_for(
             {
                 continue;
             }
-            let checkout = state.workspace(config);
-            let repo = Path::new(&config.repo);
-            let available = super::worker_worktree::checkout_available(
-                repo,
-                &config.baseline,
-                &checkout,
-                &config.branch,
-            );
             entry["workspace"] = json!({
-                "owner":owner, "revision":config.revision, "available":available,
-                "path":checkout, "mode":config.workspace_mode(),
+                "owner":owner, "revision":config.revision,
+                "path":state.workspace(config), "mode":config.workspace_mode(),
                 "access":config.access(), "harness":config.harness,
             });
+            if entry["runnable"] == true {
+                let binding = super::local::fingerprint(raw);
+                let name = format!("managed-{}.last-turn.json", config.id);
+                let journal_name = format!("managed-{}.native-job.json", config.id);
+                if let Ok(record) = state.json::<StoredTurn>(&name, TURN_LIMIT)
+                    && record.last_turn.valid()
+                    && let Ok(journal) =
+                        state.json::<super::journal::Record>(&journal_name, SNAPSHOT_LIMIT)
+                    && journal
+                        .turn_binding(&super::local::journal_identity(base, raw), &binding)
+                        .as_ref()
+                        == Some(&record.binding)
+                {
+                    entry["workspace"]["lastTurn"] = json!(record.last_turn);
+                }
+                if let Ok(Some(view)) = state.stored_view(config)
+                    && view.binding == binding
+                {
+                    entry["workspace"]["inboxReady"] = json!(state.ready(config, &view, now));
+                }
+            }
+        }
+    }
+    if guard.is_none()
+        && state
+            .lock_file("status.lock")
+            .map_err(|_| RegistryError::State)?
+            .is_some()
+    {
+        return Err(RegistryError::State);
+    }
+    drop(guard);
+    for ((_, config), entry) in configs.iter().zip(&mut entries) {
+        if let Some(workspace) = entry.get_mut("workspace") {
+            workspace["available"] = json!(super::worker_worktree::checkout_available(
+                Path::new(&config.repo),
+                &config.baseline,
+                &state.workspace(config),
+                &config.branch,
+            ));
         }
     }
     collect_tokens(
@@ -430,34 +463,44 @@ impl State {
         }
     }
 
+    fn stored_view(&self, config: &ManagedConfig) -> io::Result<Option<StoredView>> {
+        let view_file = format!("managed-{}.view.json", config.id);
+        let view = self.json::<Option<StoredView>>(&view_file, SNAPSHOT_LIMIT)?;
+        Ok(view.filter(|view| {
+            config.supported_by_worker()
+                && view.id == config.id
+                && view.repo == config.repo
+                && same_workspace(&self.workspace(config), Path::new(&view.workspace))
+                && view.baseline == config.baseline
+                && safe_text(&view.status, 512)
+        }))
+    }
+
+    fn ready(&self, config: &ManagedConfig, view: &StoredView, now: DateTime<Utc>) -> bool {
+        view.online
+            && view.inbox_ready
+            && view.revision == config.revision
+            && view.last_seen.is_some_and(|time| {
+                nonzero_time(time)
+                    && time <= now
+                    && now.signed_duration_since(time) <= TimeDelta::seconds(36)
+            })
+            && matches!(
+                self.lock_busy(&format!("managed-{}.worker-lock.json", config.id)),
+                Ok(true)
+            )
+    }
+
     fn view(&self, config: &ManagedConfig, now: DateTime<Utc>) -> Value {
         let workspace = self.workspace(config);
         let (mut status, mut online, mut ready, mut last_seen) =
             ("configured".to_owned(), false, false, None);
-        let worker_lock = format!("managed-{}.worker-lock.json", config.id);
-        let view_file = format!("managed-{}.view.json", config.id);
-        match self.json::<Option<StoredView>>(&view_file, SNAPSHOT_LIMIT) {
-            Ok(Some(view))
-                if config.supported_by_worker()
-                    && view.id == config.id
-                    && view.repo == config.repo
-                    && same_workspace(&workspace, Path::new(&view.workspace))
-                    && view.baseline == config.baseline
-                    && safe_text(&view.status, 512) =>
-            {
+        match self.stored_view(config) {
+            Ok(Some(view)) => {
+                let current = self.ready(config, &view, now);
                 (status, online, ready, last_seen) =
                     (view.status, view.online, view.inbox_ready, view.last_seen);
-                if !config.paused
-                    && (status == "ready" || online || ready)
-                    && !(online
-                        && ready
-                        && view.revision == config.revision
-                        && last_seen.is_some_and(|time| {
-                            nonzero_time(time)
-                                && now.signed_duration_since(time) <= TimeDelta::seconds(36)
-                        })
-                        && matches!(self.lock_busy(&worker_lock), Ok(true)))
-                {
+                if !config.paused && (status == "ready" || online || ready) && !current {
                     (status, online, ready) = ("connecting".to_owned(), false, false);
                 }
             }
@@ -467,6 +510,7 @@ impl State {
             _ => {}
         }
         if config.paused {
+            let worker_lock = format!("managed-{}.worker-lock.json", config.id);
             let turn_lock = format!("managed-{}.turn-lock.json", config.id);
             status = if matches!(self.lock_busy(&worker_lock), Ok(false))
                 && matches!(self.lock_busy(&turn_lock), Ok(false))
@@ -1226,6 +1270,7 @@ impl StoredSession {
 #[allow(dead_code)]
 struct StoredView {
     id: String,
+    binding: String,
     repo: String,
     name: String,
     repo_name: String,

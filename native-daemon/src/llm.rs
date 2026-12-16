@@ -11,6 +11,8 @@ use std::{
 };
 
 pub mod anthropic;
+mod strict_json;
+pub mod tool_stream;
 
 pub const ROUTE: &str = "/local/v1/model";
 pub const ENVIRONMENT: &[&str] = &[
@@ -34,6 +36,8 @@ const CATALOG_PAGE_COUNT: usize = 50;
 const CATALOG_MODEL_LIMIT: usize = 5_000;
 const CATALOG_PAGE_LIMIT: usize = 1024 * 1024;
 const CATALOG_BYTE_LIMIT: usize = 4 * CATALOG_PAGE_LIMIT;
+const TOOL_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const TOOL_SAMPLE: &str = "sample.txt";
 
 #[derive(Debug, Serialize)]
 pub struct Catalog {
@@ -96,6 +100,52 @@ pub enum Status {
     Connected,
     Rejected,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureCode {
+    ModelConnectionFailed,
+    ModelRequestRejected,
+    ModelRateLimited,
+    ModelResponseInterrupted,
+    ModelStreamInvalid,
+    ModelServiceFailed,
+    ModelTimeout,
+    ToolCallInvalid,
+    WorkspaceAccessDenied,
+    JcodeExecutionFailed,
+    SessionConfirmationFailed,
+    LocalStateInvalid,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatFailure {
+    pub code: FailureCode,
+    pub http_status: Option<u16>,
+}
+
+impl ChatFailure {
+    pub fn status(&self) -> Status {
+        match self.http_status {
+            Some(400..=499) => Status::Rejected,
+            _ => Status::Unavailable,
+        }
+    }
+
+    fn transport(error: reqwest::Error, http_status: Option<u16>) -> Self {
+        let code = if error.is_timeout() {
+            FailureCode::ModelTimeout
+        } else if http_status.is_none() && error.is_connect() {
+            FailureCode::ModelConnectionFailed
+        } else if error.is_builder() {
+            FailureCode::LocalStateInvalid
+        } else {
+            FailureCode::ModelResponseInterrupted
+        };
+        Self { code, http_status }
+    }
 }
 
 #[derive(Deserialize)]
@@ -785,10 +835,24 @@ impl Provider {
         body: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<u8>, Status> {
+        self.complete_chat_detailed(client, body, limit)
+            .await
+            .map_err(|failure| failure.status())
+    }
+
+    pub async fn complete_chat_detailed(
+        &self,
+        client: &Client,
+        body: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>, ChatFailure> {
         let (body, accept) = match self.format {
             Format::Openai => (body, "text/event-stream"),
             Format::Anthropic => (
-                anthropic::request(&body).ok_or(Status::Unavailable)?,
+                anthropic::request(&body).ok_or(ChatFailure {
+                    code: FailureCode::LocalStateInvalid,
+                    http_status: None,
+                })?,
                 "application/json",
             ),
         };
@@ -800,37 +864,54 @@ impl Provider {
             .body(body)
             .send()
             .await
-            .map_err(|_| Status::Unavailable)?;
-        if response.status().is_client_error() {
-            return Err(Status::Rejected);
+            .map_err(|error| ChatFailure::transport(error, None))?;
+        let status = response.status().as_u16();
+        let http_status = (100..=599).contains(&status).then_some(status);
+        if status != 200 {
+            let code = match status {
+                408 | 504 => FailureCode::ModelTimeout,
+                429 => FailureCode::ModelRateLimited,
+                400..=499 => FailureCode::ModelRequestRejected,
+                _ => FailureCode::ModelServiceFailed,
+            };
+            return Err(ChatFailure { code, http_status });
         }
-        if response.status() != reqwest::StatusCode::OK
-            || !response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(accept))
+        let invalid = ChatFailure {
+            code: FailureCode::ModelStreamInvalid,
+            http_status,
+        };
+        let mut content_types = response.headers().get_all(header::CONTENT_TYPE).iter();
+        if !content_types
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(accept))
+            || content_types.next().is_some()
             || response.headers().contains_key(header::CONTENT_ENCODING)
             || response
                 .content_length()
                 .is_some_and(|length| length > limit as u64)
         {
-            return Err(Status::Unavailable);
+            return Err(invalid);
         }
         let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Status::Unavailable)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| ChatFailure::transport(error, http_status))?
+        {
             if chunk.len() > limit - data.len() {
-                return Err(Status::Unavailable);
+                return Err(invalid);
             }
             data.extend_from_slice(&chunk);
         }
         match self.format {
+            Format::Openai if data.is_empty() => Err(invalid),
             Format::Openai => Ok(data),
             Format::Anthropic => anthropic::stream(&data, &self.model)
                 .map(String::into_bytes)
                 .filter(|bytes| bytes.len() <= limit)
-                .ok_or(Status::Unavailable),
+                .ok_or(invalid),
         }
     }
 
@@ -864,6 +945,79 @@ impl Provider {
         let status = self.probe().await;
         self.record(status);
         status
+    }
+
+    pub async fn check_tools(&self, current: impl Fn() -> bool) -> Status {
+        let Ok(client) = provider_client() else {
+            return Status::Unavailable;
+        };
+        self.check_tools_with(&client, TOOL_CHECK_TIMEOUT, current)
+            .await
+    }
+
+    async fn check_tools_with(
+        &self,
+        client: &Client,
+        deadline: Duration,
+        current: impl Fn() -> bool,
+    ) -> Status {
+        tokio::time::timeout(deadline, async {
+            if !current() {
+                return Status::Unavailable;
+            }
+            let call = self.tool_probe_body(None);
+            let data = match self.complete_chat(client, call, LIMIT as usize).await {
+                Ok(data) => data,
+                Err(status) => return status,
+            };
+            let Some(id) = tool_stream::probe_call(&data, &self.key) else {
+                return Status::Unavailable;
+            };
+            if !current() {
+                return Status::Unavailable;
+            }
+            let follow_up = self.tool_probe_body(Some(&id));
+            match self.complete_chat(client, follow_up, LIMIT as usize).await {
+                Ok(data)
+                    if tool_stream::probe_answer(&data, &self.key)
+                        .is_some_and(|text| text.trim() == TOOL_SAMPLE) =>
+                {
+                    Status::Connected
+                }
+                Ok(_) => Status::Unavailable,
+                Err(status) => status,
+            }
+        })
+        .await
+        .unwrap_or(Status::Unavailable)
+    }
+
+    fn tool_probe_body(&self, call_id: Option<&str>) -> Vec<u8> {
+        let mut messages = vec![json!({
+            "role":"user",
+            "content":"Call list_files once with path . then reply with only the single file name returned."
+        })];
+        let choice = if let Some(id) = call_id {
+            messages.push(json!({"role":"assistant","tool_calls":[{
+                "id":id,"type":"function","function":{"name":"list_files","arguments":r#"{"path":"."}"#}
+            }]}));
+            messages.push(json!({"role":"tool","tool_call_id":id,
+                "content":json!({"entries":[TOOL_SAMPLE]}).to_string()}));
+            json!("none")
+        } else {
+            json!({"type":"function","function":{"name":"list_files"}})
+        };
+        json!({
+            "model":self.model,"messages":messages,"stream":true,"max_completion_tokens":256,
+            "tool_choice":choice,"parallel_tool_calls":false,
+            "tools":[{"type":"function","function":{
+                "name":"list_files","description":"List the synthetic sample directory.",
+                "parameters":{"type":"object","properties":{"path":{"type":"string","enum":["."]}},
+                    "required":["path"],"additionalProperties":false}
+            }}]
+        })
+        .to_string()
+        .into_bytes()
     }
 
     async fn probe(&self) -> Status {

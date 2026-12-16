@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use url::{Host, Url, form_urlencoded};
 
 use crate::client::{
-    Client, ClientError, MODEL_CATALOG_ROUTE, MODEL_CHECK_ROUTE, MODEL_ROUTE, ScopedClient,
-    UNREAD_ROUTE, WORKSPACE_ACCESS_ROUTE, invalid_response,
+    Client, ClientError, MODEL_CATALOG_ROUTE, MODEL_CHECK_ROUTE, MODEL_CHECK_TOOLS_ROUTE,
+    MODEL_ROUTE, ScopedClient, UNREAD_ROUTE, WORKSPACE_ACCESS_ROUTE, invalid_response,
 };
 
 const SETTINGS: &str = "/local/v1/agents";
@@ -130,6 +130,7 @@ enum Operation {
         settings: ModelUpdate,
     },
     CheckLocalModel,
+    CheckLocalTools(ToolCheck),
     ListLocalModels {
         connection: ManualProvider,
     },
@@ -311,6 +312,22 @@ impl ModelReport {
     fn projection(value: Value) -> Result {
         let report: Self = serde_json::from_value(value).map_err(|_| invalid_response())?;
         serde_json::to_value(report).map_err(|_| invalid_response())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCheck {}
+
+impl ToolCheck {
+    fn projection(value: Value) -> Result {
+        let status = value["status"].as_str().ok_or_else(invalid_response)?;
+        match status {
+            "connected" | "unavailable" | "rejected" | "missing" | "model_missing" | "invalid" => {
+                Ok(json!({"status":status}))
+            }
+            _ => Err(invalid_response()),
+        }
     }
 }
 
@@ -919,6 +936,12 @@ impl Desktop {
             CheckLocalModel => ModelReport::projection(
                 client
                     .request("POST", MODEL_CHECK_ROUTE, false, None)
+                    .await?,
+            ),
+            CheckLocalTools(_) if snapshot => Err(invalid()),
+            CheckLocalTools(_) => ToolCheck::projection(
+                client
+                    .confirmed_write("POST", MODEL_CHECK_TOOLS_ROUTE, None, 200)
                     .await?,
             ),
             ListLocalModels { connection } => ModelCatalog::projection(

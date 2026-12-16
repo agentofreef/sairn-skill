@@ -575,6 +575,9 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
             let event = &frame["event"];
             match event["type"].as_str() {
                 Some("kv_cache_request" | "retry_rollback" | "tool_exec") => {
+                    if event["type"] == "tool_exec" {
+                        crate::turn::TurnTrace::current().tool_started();
+                    }
                     text.clear();
                     ended = false;
                 }
@@ -876,10 +879,12 @@ mod tests {
             done.clone(),
         ]);
         let mut wire = Wire::new(good.as_slice(), tokio::io::sink(), &secrets);
+        let trace = crate::turn::TurnTrace::default();
         assert_eq!(
-            wire.turn(&attached, 6, &SHELL).await.unwrap(),
+            trace.scope(wire.turn(&attached, 6, &SHELL)).await.unwrap(),
             "ordinary answer"
         );
+        assert_eq!(trace.tool_count(), 1);
 
         let mut stale = done.clone();
         stale["identity"]["runtime_generation"] = json!("runtime-stale");

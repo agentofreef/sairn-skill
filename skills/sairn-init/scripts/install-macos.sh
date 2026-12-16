@@ -88,6 +88,7 @@ JCODE_REPO = '1jehuang/jcode'
 # site first, then GitHub's plain release download; nothing asks an API for "latest".
 RELEASE_SITE = 'https://social.foundry-router.online/release/'
 GITHUB_RELEASE = f'https://github.com/{REPO}/releases/download/'
+JCODE_RELEASE = f'https://github.com/{JCODE_REPO}/releases/download/'
 MAIN_PIN = f'https://raw.githubusercontent.com/{REPO}/main/skills/sairn-init/scripts/release-pin.json'
 # --update runs in two stages, like install-windows.cjs: stage 1 refreshes the Skills and re-runs
 # this file from disk as `--update` with these two variables. Never change that contract.
@@ -102,6 +103,7 @@ APP, BUNDLE_ID = 'SAIRN.app', 'com.agentofreef.sairn'
 ARCHES = {'arm64': 'arm64', 'x86_64': 'x64'}
 JCODE_ASSETS = {'arm64': 'jcode-macos-aarch64.tar.gz', 'x86_64': 'jcode-macos-x86_64.tar.gz'}
 MAX_ASSET = 256 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 3 * 1800 + 60
 SYSTEM = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
 UID = os.geteuid()
 LOCK = ('127.0.0.1', 28041)
@@ -163,8 +165,12 @@ def digest(path):
     return checksum.hexdigest()
 
 
+def matches_digest(path, expected):
+    return matches(DIGEST, expected) and digest(path) == expected
+
+
 def check_digest(path, expected):
-    require(matches(DIGEST, expected) and digest(path) == expected, f'SHA-256 mismatch: {path.name}')
+    require(matches_digest(path, expected), f'SHA-256 mismatch: {path.name}')
 
 
 def network_env():
@@ -172,31 +178,104 @@ def network_env():
     return dict(SYSTEM, **{name: os.environ[name] for name in PROXY_VARIABLES if os.environ.get(name)})
 
 
-def download(url, dest, *, max_bytes=MAX_ASSET):
+def download(url, dest, *, max_bytes, progress):
     # As on Windows: a transfer under 1 KB/s for a minute is aborted and retried; a slow one gets 30 minutes.
-    response = run('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
-                   '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15',
-                   '--speed-limit', '1024', '--speed-time', '60', '--max-time', '1800', '--retry', '2', '--retry-all-errors',
-                   '--max-filesize', str(max_bytes), '--output', dest, '--', url, env=network_env(), timeout=3 * 1800 + 60,
-                   check=False)
-    require(response.returncode == 0, f'download failed for {url}: {response.stderr.strip()}')
+    command = ('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '4',
+               '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15',
+               '--speed-limit', '1024', '--speed-time', '60', '--max-time', '1800', '--retry', '2', '--retry-all-errors',
+               '--max-filesize', str(max_bytes), '--output', dest, '--', url)
+    with subprocess.Popen(command, env=network_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as process:
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('curl', DOWNLOAD_TIMEOUT)
+                try:
+                    status = process.wait(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    received = dest.lstat().st_size
+                except FileNotFoundError:
+                    continue
+                progress(min(99, received * 100 // max_bytes))
+        finally:
+            if process.returncode is None:
+                process.kill()
+    if status != 0:
+        raise subprocess.CalledProcessError(status, 'curl')
 
 
-def fetch(urls, dest, size, checksum, label):
+def write_progress(line, end='\n'):
+    if sys.stderr is None or sys.stderr.closed:
+        return
+    try:
+        print(line, file=sys.stderr, end=end, flush=True)
+    except OSError:
+        pass
+
+
+def download_progress(component, source):
+    cli = os.environ.get('SAIRN_CLI_UPDATE') == '1'
+    terminal = not cli and sys.stderr and not sys.stderr.closed and sys.stderr.isatty()
+    previous = None
+
+    def report(progress):
+        nonlocal previous
+        if progress == previous:
+            return
+        failed = progress == 'failed'
+        if cli:
+            line = f'SAIRN_UPDATE download={component} source={source} progress={progress}'
+        elif terminal:
+            filled = (previous if failed else progress) // 5
+            bar = ('#' * filled).ljust(20, '-')
+            value = 'failed' if failed else f'{progress:3d}%'
+            line = f'\r{component} [{source}] [{bar}] {value}'
+        else:
+            if not failed and previous is not None and progress // 25 == previous // 25:
+                return
+            value = 'failed' if failed else f'{progress}%'
+            line = f'{component} [{source}] {value}'
+        end = '' if terminal and not failed and progress != 100 else '\n'
+        write_progress(line, end)
+        previous = progress
+
+    return report
+
+
+def fetch(urls, dest, size, checksum, label, *, component):
     """Download from the first URL whose bytes match the pinned size and SHA-256."""
+    require(component in ('Runtime', 'Desktop', 'Jcode'), 'unsupported download component')
+    github = JCODE_RELEASE if component == 'Jcode' else GITHUB_RELEASE
     failures = []
     for url in urls:
+        require(url.startswith((RELEASE_SITE, github)), 'unsupported download source')
+        source = 'R2' if url.startswith(RELEASE_SITE) else 'GitHub'
         dest.unlink(missing_ok=True)
+        progress = download_progress(component, source)
+        progress(0)
         try:
-            download(url, dest, max_bytes=size)
-            require(dest.lstat().st_size == size, f'size mismatch: {dest.name}')
-            check_digest(dest, checksum)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            failures.append(f'{url}: {error}')
-            continue
-        print(f'Downloaded {dest.name} from {url}', flush=True)
-        return
-    raise ValueError(f'{label} did not download with the pinned size and SHA-256 ({"; ".join(failures)})')
+            download(url, dest, max_bytes=size, progress=progress)
+            if dest.lstat().st_size != size:
+                failure = 'size mismatch'
+            elif not matches_digest(dest, checksum):
+                failure = 'SHA-256 mismatch'
+            else:
+                progress(100)
+                return
+        except subprocess.TimeoutExpired:
+            failure = 'download timed out'
+        except subprocess.CalledProcessError as error:
+            failure = f'curl exit {error.returncode}'
+        except (OSError, ValueError):
+            failure = 'download failed'
+        progress('failed')
+        failures.append(f'{source}: {failure}')
+    raise ValueError(f'Could not download {label} ({"; ".join(failures)})')
 
 
 def read_release_pin(path, machine):
@@ -232,7 +311,7 @@ def read_jcode_pin(path, machine):
             and matches(DIGEST, pin.get('sha256')) and matches(DIGEST, pin.get('binary_sha256')),
             f'invalid jcode-release.json pin for macOS {arch}')
     # The SAIRN release site keeps a copy of each pinned official Jcode; Jcode's own release is the fallback.
-    urls = [f'{RELEASE_SITE}jcode/{tag}/{name}', f'https://github.com/{JCODE_REPO}/releases/download/{tag}/{name}']
+    urls = [f'{RELEASE_SITE}jcode/{tag}/{name}', f'{JCODE_RELEASE}{tag}/{name}']
     return dict(tag=tag, name=name, size=pin['size'], sha256=pin['sha256'], binary_sha256=pin['binary_sha256'], urls=urls)
 
 
@@ -245,7 +324,7 @@ def check_runtime_manifest(manifest, version, arch):
 def download_official_jcode(pin, stage, machine):
     """The pinned official Jcode: installed only when there is no Jcode at all."""
     archive, binary = stage / pin['name'], stage / 'upstream-jcode'
-    fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'Jcode {pin["tag"]}')
+    fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'Jcode {pin["tag"]}', component='Jcode')
     with tarfile.open(archive, 'r:gz') as package:
         members = iter(package)
         item = next(members, None)
@@ -320,7 +399,7 @@ def stage_release(release, stage, machine, desktop_only):
     for kind in kinds:
         pin = release[kind]
         archive = stage / pin['name']
-        fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'SAIRN {release["version"]} {kind}')
+        fetch(pin['urls'], archive, pin['size'], pin['sha256'], f'SAIRN {release["version"]} {kind}', component=kind.capitalize())
         if kind == 'runtime':
             unpack_runtime(archive, stage / 'runtime', release['version'], ARCHES[machine])
         else:
@@ -1088,7 +1167,10 @@ def suite_update(release, jcode_pin, freshness, stage, machine, home, state, she
         if order == 0:
             # Same release: only its Jcode was missing or broken.
             return update_result('repaired', freshness, version, version)
-    suite = prepare_update(stage_release(release, work, machine, False), work, machine)
+    candidate = stage_release(release, work, machine, False)
+    if os.environ.get('SAIRN_CLI_UPDATE') == '1':
+        write_progress('SAIRN_UPDATE stage=preflight')
+    suite = prepare_update(candidate, work, machine)
     apply_update(suite, dict(kind='release', tag=release['tag']), work, machine, home, state, shell, env,
                  paths, baseline, installed, old_origin, jcode, init_skill_dir=init_skill_dir)
     result = update_result('updated', freshness, version, selected)

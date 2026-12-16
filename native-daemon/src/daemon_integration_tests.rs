@@ -236,6 +236,7 @@ async fn assert_error(response: reqwest::Response, status: StatusCode, code: &st
 
 const MODEL_HUMAN: &str = "as_h_model_settings_fixture";
 const MODEL_ORIGIN: &str = "http://127.0.0.1:9";
+const TOOL_CHECK: &str = "/local/v1/model/check-tools";
 const MODEL_KEY: &str = "model-settings-fixture-secret";
 
 async fn isolated_model_config(test: &str) -> Option<PathBuf> {
@@ -328,6 +329,7 @@ async fn local_model_owner_and_human_auth() {
         (Method::GET, llm::ROUTE),
         (Method::PUT, llm::ROUTE),
         (Method::POST, MODEL_CHECK),
+        (Method::POST, TOOL_CHECK),
     ] {
         if method != Method::GET {
             assert_error(
@@ -353,12 +355,21 @@ async fn local_model_owner_and_human_auth() {
     let human = |method, path| human_model_request(&local, &base, method, path);
     let save = || human(Method::PUT, llm::ROUTE).json(&put);
     assert_error(
+        human(Method::POST, TOOL_CHECK).send().await.unwrap(),
+        StatusCode::CONFLICT,
+        "session_changed",
+    )
+    .await;
+    assert_error(
         save().send().await.unwrap(),
         StatusCode::CONFLICT,
         "session_changed",
     )
     .await;
     let sessions = save_model_session(&config, &base);
+    let tools = human(Method::POST, TOOL_CHECK).send().await.unwrap();
+    assert_eq!(tools.headers()[ipc::ACTOR], "human");
+    assert_eq!(ok_json(tools).await, json!({"status":"missing"}));
     assert_eq!(
         ok_json(human(Method::POST, MODEL_CHECK).send().await.unwrap()).await,
         status
@@ -462,6 +473,26 @@ async fn local_model_validates_request_bodies() {
             human(Method::POST, MODEL_CHECK).body(MODEL_KEY),
             StatusCode::BAD_REQUEST,
             "invalid_request",
+        ),
+        (
+            human(Method::POST, TOOL_CHECK).json(&json!({"model":"custom","path":"."})),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            human(Method::POST, "/local/v1/model/check-tools?url=custom"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            human(Method::POST, TOOL_CHECK).header(ipc::SNAPSHOT, "snapshot"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            human(Method::GET, TOOL_CHECK),
+            StatusCode::NOT_FOUND,
+            "not_found",
         ),
         (
             local
@@ -586,6 +617,86 @@ async fn local_model_catalog_is_authenticated_read_only_and_body_bounded() {
     .await
     .unwrap();
     assert_error(response.unwrap(), StatusCode::CONFLICT, "session_changed").await;
+    assert!(local.state.scheduled.lock().unwrap().is_empty());
+    local.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_model_tool_check_is_ephemeral_and_discards_stale_results() {
+    let Some(config) =
+        isolated_model_config("local_model_tool_check_is_ephemeral_and_discards_stale_results")
+            .await
+    else {
+        return;
+    };
+    let directory = directory();
+    let local = Local::start(directory.path());
+    let sessions = save_model_session(&config, MODEL_ORIGIN);
+    let human = |method, path| human_model_request(&local, MODEL_ORIGIN, method, path);
+    let probe = || human(Method::POST, TOOL_CHECK).send();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_base = format!("https://{}/v1", listener.local_addr().unwrap());
+    let env_file = config.join("jcode.env");
+    std::fs::write(
+        &env_file,
+        format!("ANTHROPIC_API_KEY={MODEL_KEY}\nANTHROPIC_BASE_URL={provider_base}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&env_file, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        ok_json(probe().await.unwrap()).await,
+        json!({"status":"model_missing"})
+    );
+    std::fs::write(&env_file, "invalid").unwrap();
+    assert_eq!(
+        ok_json(probe().await.unwrap()).await,
+        json!({"status":"invalid"})
+    );
+    std::fs::remove_file(env_file).unwrap();
+    let save = |model| {
+        human(Method::PUT, llm::ROUTE).json(&json!({"model":model,"manual":{
+            "format":"openai","base_url":provider_base,"key":MODEL_KEY
+        }}))
+    };
+    let saved = ok_json(save("first").send().await.unwrap()).await;
+    assert_eq!(saved["status"], "unverified");
+    assert!(listener.accept().now_or_never().is_none());
+    let (response, ()) = timeout(DEADLINE, async {
+        tokio::join!(probe(), async {
+            let socket = listener.accept().await.unwrap();
+            assert!(sessions.try_hold(MODEL_ORIGIN).is_ok());
+            drop(socket);
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ok_json(response.unwrap()).await,
+        json!({"status":"unavailable"})
+    );
+    assert_eq!(
+        ok_json(human(Method::GET, llm::ROUTE).send().await.unwrap()).await,
+        saved
+    );
+    assert!(!config.join("llm-health.json").exists());
+
+    for code in ["model_settings_changed", "session_changed"] {
+        let (response, ()) = timeout(DEADLINE, async {
+            tokio::join!(probe(), async {
+                let socket = listener.accept().await.unwrap();
+                if code == "model_settings_changed" {
+                    ok_json(save("second").send().await.unwrap()).await;
+                } else {
+                    sessions.forget(MODEL_ORIGIN, MODEL_HUMAN).unwrap();
+                }
+                drop(socket);
+            })
+        })
+        .await
+        .unwrap();
+        assert_error(response.unwrap(), StatusCode::CONFLICT, code).await;
+    }
+    assert!(!config.join("llm-health.json").exists());
     assert!(local.state.scheduled.lock().unwrap().is_empty());
     local.shutdown().await;
 }

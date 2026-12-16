@@ -31,6 +31,8 @@ Report success only for a `verified` receipt with CLI, Jcode, Worker, Daemon and
 
 ## Update Agent Kit
 
+For a person watching a download, `sairn update` in text mode and the Windows Node helper show the package, source (`R2` then `GitHub` on fallback) and progress on stderr. The bar restarts for each source. `100%` confirms the package checksum, not activation. The CLI display requires Kit 0.3.11+; `--json` keeps a single result without progress.
+
 Use `sairn update --json` in the signed-in Windows desktop session after quitting Desktop from the tray, or `sairn update --check --json` for a read-only version check. Only when the installed CLI predates `update` and the Human explicitly asks to upgrade, run the following once from the installed `sairn-init` Skill directory. The helper refreshes the installed SAIRN Skills itself; do not run `npx skills update` beforehand.
 
 ```powershell

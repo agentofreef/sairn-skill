@@ -624,6 +624,123 @@ fn local_model_routes_require_the_human_session_and_return_redacted_reports() {
 
 #[cfg(unix)]
 #[test]
+fn local_tool_check_is_an_explicit_bodyless_human_operation() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let runtime = runtime();
+    let revision = desktop.session_revision().unwrap();
+    let check = || request(json!({"op":"check_local_tools","revision":revision}));
+    for invalid in [Value::Null, json!("stale")] {
+        let input = request(json!({"op":"check_local_tools","revision":invalid}));
+        assert_eq!(
+            runtime.block_on(desktop.handle(input)).unwrap_err().code,
+            "session_changed"
+        );
+    }
+    let snapshot = request(json!({"op":"check_local_tools","revision":revision,"snapshot":true}));
+    assert_eq!(
+        runtime.block_on(desktop.handle(snapshot)).unwrap_err().code,
+        "invalid_request"
+    );
+    let path = fixture.path().to_owned();
+    let listener = listen(&path);
+    let fixture_server = std::thread::spawn(move || {
+        for replace in [false, true] {
+            let (mut stream, headers, body) = accept_request(&listener);
+            assert!(headers.starts_with("POST /local/v1/model/check-tools HTTP/1.1\r\n"));
+            assert!(headers.contains("authorization: Bearer as_h_fixture\r\n"));
+            assert!(headers.contains(&format!("{}: human\r\n", ipc::EXPECT_ACTOR)));
+            assert!(!headers.contains(ipc::SNAPSHOT));
+            assert!(body.is_empty());
+            if replace {
+                save_user(&path, "as_h_replacement");
+            }
+            reply_json(
+                &mut stream,
+                json!({"status":"connected","output":"not-rendered"}),
+            );
+        }
+    });
+    assert_eq!(
+        runtime.block_on(desktop.handle(check())).unwrap(),
+        json!({"status":"connected"})
+    );
+    assert_eq!(
+        runtime.block_on(desktop.handle(check())).unwrap_err().code,
+        "session_changed"
+    );
+    fixture_server.join().unwrap();
+}
+
+#[test]
+fn local_tool_check_accepts_no_model_or_tool_inputs() {
+    assert!(serde_json::from_value::<Request>(json!({"op":"check_local_tools"})).is_ok());
+    for field in [
+        "model", "base_url", "key", "messages", "tools", "path", "command",
+    ] {
+        let mut input = json!({"op":"check_local_tools"});
+        input[field] = json!("unexpected");
+        assert!(serde_json::from_value::<Request>(input).is_err());
+    }
+}
+
+#[test]
+fn local_tool_check_projects_only_allowed_statuses() {
+    for status in [
+        "connected",
+        "unavailable",
+        "rejected",
+        "missing",
+        "model_missing",
+        "invalid",
+    ] {
+        let raw = json!({"status":status,"key":"not-rendered","output":"not-rendered"});
+        assert_eq!(
+            ToolCheck::projection(raw).unwrap(),
+            json!({"status":status})
+        );
+    }
+    for value in [
+        json!({}),
+        json!({"status":"unverified"}),
+        json!({"status":["connected"]}),
+        json!({"status":"provider output"}),
+    ] {
+        assert_eq!(
+            ToolCheck::projection(value).unwrap_err().code,
+            "invalid_response"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_tool_check_never_substitutes_a_plain_check_on_an_older_daemon() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let revision = desktop.session_revision().unwrap();
+    let fixture_server = serve_reply(fixture.path(), |headers, _, stream| {
+        assert!(headers.starts_with("POST /local/v1/model/check-tools HTTP/1.1\r\n"));
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\n{}: 1\r\n{}: not_found\r\ncontent-length: 0\r\n\r\n",
+            ipc::PROTOCOL,
+            ipc::ERROR_CODE
+        )
+        .unwrap();
+    });
+    let check = request(json!({"op":"check_local_tools","revision":revision}));
+    assert_eq!(
+        runtime().block_on(desktop.handle(check)).unwrap_err().code,
+        "not_found"
+    );
+    fixture_server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn local_model_catalog_forwards_only_the_draft_and_projects_secret_free_models() {
     let fixture = fixture();
     save_user(fixture.path(), "as_h_fixture");

@@ -14,6 +14,8 @@ Report success only after the helper verifies both commands, the Worker, the run
 
 ## Update Agent Kit
 
+For a person watching a download, `sairn update` in text mode and the macOS helper show the package, source (`R2` then `GitHub` on fallback) and progress on stderr. The bar restarts for each source. `100%` confirms the package checksum, not activation. The CLI display requires Kit 0.3.11+; `--json` keeps a single result without progress.
+
 Use `sairn update --json` as the owning GUI user, or `sairn update --check --json` for a read-only version check. Only when the installed CLI predates `update` and the Human explicitly asks to upgrade, run the following once from the installed `sairn-init` Skill directory. The helper refreshes the installed SAIRN Skills itself; do not refresh them beforehand.
 
 ```sh

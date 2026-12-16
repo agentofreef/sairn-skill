@@ -135,10 +135,10 @@ function pick(names, env = process.env) {
   return Object.fromEntries(names.filter(name => env[name]).map(name => [name, env[name]]));
 }
 
-function curl(ctx, args, timeout) {
+function curl(ctx, args, timeout, run = ctx.run) {
   const file = win32.join(ctx.windows.systemDir, 'curl.exe');
   requirePath(ctx, file);
-  return ctx.run(file, ['-q', '--fail', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15', ...args], {
+  return run(file, ['-q', '--fail', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15', ...args], {
     cwd: ctx.windows.systemDir, timeout, allowFailure: true, env: { ...ctx.env, ...pick(proxyVariables) },
   });
 }
@@ -223,22 +223,77 @@ function assertHash(ctx, file, expected) {
 const transfer = ['--speed-limit', '1024', '--speed-time', '60', '--max-time', '1800', '--retry', '2', '--retry-all-errors'];
 const transferTimeout = 3 * 1800_000 + 60_000;
 
+function downloadProgress(component, source, cli, stderr = process.stderr) {
+  const label = `${component} [${source}]`;
+  let previous = -1;
+  function write(text) {
+    if (stderr.destroyed) return;
+    try {
+      stderr.write(text, error => {
+        if (error && !stderr.listenerCount('error')) stderr.once('error', () => {});
+      });
+    } catch (error) {
+      if (error.code !== 'EPIPE') throw error;
+    }
+  }
+  return progress => {
+    if (progress === previous) return;
+    const failed = progress === 'failed';
+    if (cli) {
+      write(`SAIRN_UPDATE download=${component} source=${source} progress=${progress}\n`);
+    } else if (stderr.isTTY) {
+      const filled = Math.floor((failed ? previous : progress) / 5);
+      const bar = '#'.repeat(filled).padEnd(20, '-');
+      const value = failed ? 'failed' : `${String(progress).padStart(3)}%`;
+      write(`\r${label} [${bar}] ${value}${failed || progress === 100 ? '\n' : ''}`);
+    } else if (failed || Math.floor(progress / 25) !== Math.floor(previous / 25)) {
+      write(`${label} ${failed ? 'failed' : `${progress}%`}\n`);
+    }
+    previous = progress;
+  };
+}
+
 // Try each release location in order. A file is used only after it matches the pinned
 // size and SHA-256, so a partial file from a failed location can never be accepted.
-function download(ctx, asset, destination) {
+async function download(ctx, component, asset, destination) {
   if (ctx.checkPath(destination, { missing: true })) throw new Error('A release download destination already exists.');
-  const sizeLimit = asset.size === undefined ? [] : ['--max-filesize', String(asset.size), '--write-out', '%{size_download}'];
+  const size = String(asset.size);
+  const args = ['--location', '--max-redirs', '4', '--proto-redir', '=https', ...transfer,
+    '--max-filesize', size, '--write-out', '%{size_download}', '--output', destination, '--'];
+  const cli = process.env.SAIRN_CLI_UPDATE === '1';
   const failures = [];
   for (const url of asset.urls) {
-    const result = curl(ctx, ['--location', '--max-redirs', '4', '--proto-redir', '=https', ...transfer,
-      ...sizeLimit, '--output', destination, '--', url], transferTimeout);
-    if (result.status !== 0) { failures.push(`${url} (curl exit ${result.status})`); continue; }
-    if (asset.size !== undefined && result.stdout !== String(asset.size)) { failures.push(`${url} (size mismatch)`); continue; }
-    if (!ctx.checkPath(destination, { missing: true }) || ctx.hash(destination) !== asset.sha256) {
-      failures.push(`${url} (SHA-256 mismatch)`);
-      continue;
+    if (failures.length) {
+      try { fs.rmSync(destination, { force: true }); }
+      catch { throw new Error(`Could not remove the failed ${component} download.`); }
     }
-    return url;
+    const source = url.startsWith(cloudflareRelease) ? 'R2' : 'GitHub';
+    const location = cli ? source : url;
+    const report = downloadProgress(component, source, cli, ctx.stderr);
+    report(0);
+    const timer = setInterval(() => {
+      let bytes;
+      try { bytes = fs.statSync(destination, { throwIfNoEntry: false })?.size; } catch { return; }
+      if (bytes !== undefined) report(Math.min(99, Math.floor(bytes * 100 / asset.size)));
+    }, 200);
+    let verified = false;
+    try {
+      const result = await curl(ctx, [...args, url], transferTimeout, ctx.runDownload);
+      if (result.status !== 0) { failures.push(`${location} (curl exit ${result.status})`); continue; }
+      if (result.stdout !== size) { failures.push(`${location} (size mismatch)`); continue; }
+      if (!ctx.checkPath(destination, { missing: true }) || ctx.hash(destination) !== asset.sha256) {
+        failures.push(`${location} (SHA-256 mismatch)`);
+        continue;
+      }
+      verified = true;
+      return url;
+    } catch (error) {
+      if (!error.processError || error.code !== 'ETIMEDOUT') throw error;
+      failures.push(`${location} (download timed out)`);
+    } finally {
+      clearInterval(timer);
+      report(verified ? 100 : 'failed');
+    }
   }
   throw new Error(`Could not download ${asset.name} from any release location: ${failures.join(', ')}.`);
 }
@@ -265,7 +320,7 @@ function jcodeVersionOutput(ctx, file) {
 }
 
 // `jcode` lists local jcode.exe files to copy instead of downloading the pinned Jcode.
-function stageRelease(ctx, plan, { jcode = [] } = {}) {
+async function stageRelease(ctx, plan, { jcode = [] } = {}) {
   if (!releasePlans.has(plan) || plan.arch !== ctx.arch) throw new Error('Expected the validated release plan for this Windows architecture.');
   const root = win32.join(ctx.stage, 'release');
   const payload = win32.join(root, 'SAIRN');
@@ -276,13 +331,13 @@ function stageRelease(ctx, plan, { jcode = [] } = {}) {
   const archive = win32.join(root, runtime.name);
   const desktopInstaller = win32.join(root, desktop.name);
   const stagedJcode = win32.join(bin, 'jcode.exe');
-  download(ctx, runtime, archive);
-  download(ctx, desktop, desktopInstaller);
+  await download(ctx, 'Runtime', runtime, archive);
+  await download(ctx, 'Desktop', desktop, desktopInstaller);
   const zipError = ps(ctx, extractRuntime, { SAIRN_RELEASE_FILE: archive, SAIRN_RELEASE_BIN: bin }, 'extract-runtime');
   if (zipError) throw new Error(zipError);
   let reused = null;
   for (const file of jcode) if ((reused = reuseJcode(ctx, file, stagedJcode))) break;
-  if (!reused) download(ctx, plan.jcode, stagedJcode);
+  if (!reused) await download(ctx, 'Jcode', plan.jcode, stagedJcode);
   const staged = { ...(reused ?? jcodeVersionOutput(ctx, stagedJcode)), jcodeSha256: ctx.hash(stagedJcode) };
   const { desktopPins, tag: releaseTag, version } = plan;
   stagedDesktops.set(desktopPins, { root, arch: ctx.arch, desktopInstaller, version, releaseTag });

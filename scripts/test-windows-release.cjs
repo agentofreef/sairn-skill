@@ -2,8 +2,11 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { win32 } = require('node:path');
+const { tmpdir } = require('node:os');
+const { join, win32 } = require('node:path');
+const { Writable } = require('node:stream');
 const { test } = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const { releasePlan, pinnedRelease, stageRelease, verifyInstalledDesktop, installDesktop } = require('../skills/sairn-init/scripts/windows-release.cjs');
 const { parsePin, releaseBases } = require('../skills/sairn-init/scripts/release-pin.cjs');
 
@@ -55,26 +58,28 @@ function fixture(arch = 'arm64') {
   const files = new Map([[stage, {}], [win32.join(windows.systemDir, 'curl.exe'), {}]]);
   const events = [];
   const downloads = [];
+  const output = [];
   const faults = { receipt: 'absent', productVersion: `${version}.0`, responses: {} };
   const ctx = {
     arch, windows, stage, desktopDir, binFiles, plan: { jcode: { tag: jcodeTag, targets: { [`windows-${arch}`]: jcodeTarget } } },
+    stderr: { write: text => output.push(text) },
     checkPath(file, { missing = false } = {}) {
       if (missing && !files.has(file)) return false;
       assert(files.has(file), `Missing fixture path ${file}`);
       return true;
     },
     hash(file) { return files.get(file).hash; },
-    run(file, args, options) {
-      if (win32.basename(file) === 'jcode.exe') {
-        assert.deepEqual(args, ['--no-update', '--no-selfdev', '--version']);
-        events.push(['probe', file]);
-        const entry = files.get(file);
-        return { status: entry?.exit ?? 0, stdout: entry?.versionOutput ?? faults.jcodeVersion ?? jcodeVersionOutput };
-      }
+    run(file, args) {
+      assert.equal(win32.basename(file), 'jcode.exe');
+      assert.deepEqual(args, ['--no-update', '--no-selfdev', '--version']);
+      events.push(['probe', file]);
+      const entry = files.get(file);
+      return { status: entry?.exit ?? 0, stdout: entry?.versionOutput ?? faults.jcodeVersion ?? jcodeVersionOutput };
+    },
+    async runDownload(file, args, options) {
       assert.equal(file, win32.join(windows.systemDir, 'curl.exe'));
       assert.equal(options.cwd, windows.systemDir);
-      assert.equal(args[0], '-q');
-      assert.deepEqual(args.slice(args.indexOf('--proto'), args.indexOf('--proto') + 2), ['--proto', '=https']);
+      assert.deepEqual(args.slice(0, 9), ['-q', '--fail', '--silent', '--show-error', '--proto', '=https', '--connect-timeout', '15', '--location']);
       assert.equal(args.at(-2), '--');
       const url = args.at(-1);
       assert.doesNotMatch(url, /api\.github\.com/);
@@ -85,15 +90,16 @@ function fixture(arch = 'arm64') {
       assert.equal(args[args.indexOf('--max-filesize') + 1], String(asset.size));
       assert.equal(args[args.indexOf('--write-out') + 1], '%{size_download}');
       const destination = args[args.indexOf('--output') + 1];
+      const fault = faults.responses[url] ?? {};
       events.push(['download', url]);
       downloads.push({ args, timeout: options.timeout, env: options.env });
-      const fault = faults.responses[url] ?? {};
+      fault.transfer?.(destination);
       if (fault.status) {
-        if (fault.partial) files.set(destination, { hash: 'e'.repeat(64) });
+        if (fault.partial) files.set(destination, { hash: 'e'.repeat(64), size: Math.ceil(asset.size / 2) });
         return { status: fault.status, stdout: '' };
       }
       const hash = fault.hash ?? (faults.invalidDownload === asset.name ? 'f'.repeat(64) : asset.sha256);
-      files.set(destination, { hash });
+      files.set(destination, { hash, size: asset.size });
       return { status: 0, stdout: String(asset.size - (asset.stock && faults.badJcodeSize ? 1 : 0)) };
     },
     ps(command, env) {
@@ -153,7 +159,76 @@ function fixture(arch = 'arm64') {
       return '';
     },
   };
-  return { ctx, pin, jcodeTarget, jcodeUrl, jcodeGithubUrl, runtimeName, desktopName, files, events, downloads, faults, desktopApp };
+  return { ctx, pin, jcodeTarget, jcodeUrl, jcodeGithubUrl, runtimeName, desktopName, files, events, downloads, faults, desktopApp, output };
+}
+
+function cliUpdate(testContext, enabled = true) {
+  const previous = process.env.SAIRN_CLI_UPDATE;
+  process.env.SAIRN_CLI_UPDATE = enabled ? '1' : '0';
+  testContext.after(() => {
+    if (previous === undefined) delete process.env.SAIRN_CLI_UPDATE;
+    else process.env.SAIRN_CLI_UPDATE = previous;
+  });
+}
+
+test('CLI sees actual in-flight bytes once per change and 100 only after verification', async testContext => {
+  cliUpdate(testContext);
+  const { ctx, pin, runtimeName, output } = fixture();
+  const root = fs.mkdtempSync(join(tmpdir(), 'sairn-progress-'));
+  testContext.after(() => fs.rmSync(root, { recursive: true }));
+  const archive = join(root, runtimeName);
+  const destination = win32.join(ctx.stage, 'release', runtimeName);
+  const { statSync } = fs;
+  testContext.mock.method(fs, 'statSync', (file, options) => statSync(file === destination ? archive : file, options));
+  const runtime = 'SAIRN_UPDATE download=Runtime source=R2 progress=';
+  const { runDownload, hash } = ctx;
+  ctx.runDownload = async (file, args, options) => {
+    if (args.at(-1) === primaryBase + runtimeName) {
+      fs.writeFileSync(archive, Buffer.alloc(Math.ceil(runtimeSize / 4)));
+      await delay(500);
+      assert.deepEqual(output, [`${runtime}0\n`, `${runtime}25\n`]);
+      fs.truncateSync(archive, runtimeSize);
+      await delay(300);
+      assert.equal(output.at(-1), `${runtime}99\n`);
+    }
+    return runDownload(file, args, options);
+  };
+  ctx.hash = file => {
+    if (file === destination) assert.equal(output.at(-1), `${runtime}99\n`);
+    return hash(file);
+  };
+  await stageRelease(ctx, releasePlan(ctx, pin));
+  assert.deepEqual(output, [
+    `${runtime}0\n`, `${runtime}25\n`, `${runtime}99\n`, `${runtime}100\n`,
+    'SAIRN_UPDATE download=Desktop source=R2 progress=0\n', 'SAIRN_UPDATE download=Desktop source=R2 progress=100\n',
+    'SAIRN_UPDATE download=Jcode source=R2 progress=0\n', 'SAIRN_UPDATE download=Jcode source=R2 progress=100\n',
+  ]);
+});
+
+for (const terminal of [true, false]) {
+  test(`direct downloads render ${terminal ? 'a live terminal bar' : 'coarse piped lines'} on stderr`, async testContext => {
+    cliUpdate(testContext, false);
+    const { ctx, pin, faults, files, runtimeName, output } = fixture();
+    ctx.stderr.isTTY = terminal;
+    localFiles(testContext, files);
+    testContext.mock.timers.enable({ apis: ['setInterval'] });
+    faults.responses[primaryBase + runtimeName] = { status: 28, transfer(destination) {
+      for (const percent of [25, 26]) {
+        files.set(destination, { size: Math.ceil(runtimeSize * percent / 100) });
+        testContext.mock.timers.tick(1000);
+      }
+    } };
+    await stageRelease(ctx, releasePlan(ctx, pin));
+    assert.deepEqual(output.filter(line => line.includes('Runtime')), terminal ? [
+      '\rRuntime [R2] [--------------------]   0%',
+      '\rRuntime [R2] [#####---------------]  25%',
+      '\rRuntime [R2] [#####---------------]  26%',
+      '\rRuntime [R2] [#####---------------] failed\n',
+      '\rRuntime [GitHub] [--------------------]   0%',
+      '\rRuntime [GitHub] [####################] 100%\n',
+    ] : ['Runtime [R2] 0%\n', 'Runtime [R2] 25%\n', 'Runtime [R2] failed\n', 'Runtime [GitHub] 0%\n', 'Runtime [GitHub] 100%\n']);
+    assert.doesNotMatch(output.join(''), /SAIRN_UPDATE|https?:|\\/);
+  });
 }
 
 test('pinnedRelease builds every URL from the pin bases', () => {
@@ -163,33 +238,92 @@ test('pinnedRelease builds every URL from the pin bases', () => {
   assert.deepEqual(release.plan().assets[0].urls, [primaryBase + runtimeName, githubBase + runtimeName]);
 });
 
-test('falls back to GitHub when the primary serves wrong bytes', () => {
-  const { ctx, pin, faults, events, files, runtimeName } = fixture();
-  faults.responses[primaryBase + runtimeName] = { hash: 'f'.repeat(64) };
-  stageRelease(ctx, releasePlan(ctx, pin));
-  assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.endsWith(runtimeName)).map(([, url]) => url),
-    [primaryBase + runtimeName, githubBase + runtimeName]);
-  assert.equal(files.get(win32.join(ctx.stage, 'release', runtimeName)).hash, runtimeHash);
-});
+for (const [reason, response] of [['a bad digest', { hash: 'f'.repeat(64) }], ['a partial file', { status: 28, partial: true }]]) {
+  test(`GitHub stays at zero waiting for data after R2 leaves ${reason}`, async testContext => {
+    cliUpdate(testContext);
+    const { ctx, pin, faults, events, files, runtimeName, output } = fixture();
+    localFiles(testContext, files);
+    testContext.mock.timers.enable({ apis: ['setInterval'] });
+    faults.responses[primaryBase + runtimeName] = response;
+    faults.responses[githubBase + runtimeName] = { transfer(destination) {
+      testContext.mock.timers.tick(2000);
+      assert.equal(output.at(-1), 'SAIRN_UPDATE download=Runtime source=GitHub progress=0\n');
+      assert(!files.has(destination));
+      files.set(destination, { size: Math.ceil(runtimeSize / 3) });
+      testContext.mock.timers.tick(1000);
+    } };
+    await stageRelease(ctx, releasePlan(ctx, pin));
+    assert.deepEqual(output.filter(line => line.includes('Runtime')), [
+      'SAIRN_UPDATE download=Runtime source=R2 progress=0\n',
+      'SAIRN_UPDATE download=Runtime source=R2 progress=failed\n',
+      'SAIRN_UPDATE download=Runtime source=GitHub progress=0\n',
+      'SAIRN_UPDATE download=Runtime source=GitHub progress=33\n',
+      'SAIRN_UPDATE download=Runtime source=GitHub progress=100\n',
+    ]);
+    assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.endsWith(runtimeName)).map(([, url]) => url),
+      [primaryBase + runtimeName, githubBase + runtimeName]);
+    assert.equal(files.get(win32.join(ctx.stage, 'release', runtimeName)).hash, runtimeHash);
+  });
+}
 
-test('falls back when the primary is unreachable', () => {
-  const { ctx, pin, faults, events, desktopName } = fixture();
+test('falls back when the primary is unreachable', async testContext => {
+  const { ctx, pin, faults, events, desktopName, files } = fixture();
+  localFiles(testContext, files);
   faults.responses[primaryBase + desktopName] = { status: 7 };
-  stageRelease(ctx, releasePlan(ctx, pin));
+  await stageRelease(ctx, releasePlan(ctx, pin));
   assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.endsWith(desktopName)).map(([, url]) => url),
     [primaryBase + desktopName, githubBase + desktopName]);
 });
 
-test('a partial file from a failed location never survives the next one', () => {
-  const { ctx, pin, faults, files, runtimeName } = fixture();
-  faults.responses[primaryBase + runtimeName] = { status: 28, partial: true };
-  stageRelease(ctx, releasePlan(ctx, pin));
-  assert.equal(files.get(win32.join(ctx.stage, 'release', runtimeName)).hash, runtimeHash);
+test('a curl process deadline restarts the transfer from GitHub, not other launch failures', async testContext => {
+  cliUpdate(testContext);
+  const { ctx, pin, files, runtimeName, output, downloads } = fixture();
+  localFiles(testContext, files);
+  const { runDownload } = ctx;
+  let code = 'ETIMEDOUT';
+  ctx.runDownload = async (file, args, options) => {
+    if (args.at(-1) === primaryBase + runtimeName) {
+      throw Object.assign(new Error('private detail'), { processError: true, code });
+    }
+    return runDownload(file, args, options);
+  };
+  await stageRelease(ctx, releasePlan(ctx, pin));
+  assert.deepEqual(output.slice(1, 4), [
+    'SAIRN_UPDATE download=Runtime source=R2 progress=failed\n',
+    'SAIRN_UPDATE download=Runtime source=GitHub progress=0\n',
+    'SAIRN_UPDATE download=Runtime source=GitHub progress=100\n',
+  ]);
+  code = 'ENOENT';
+  ctx.stage = win32.join(ctx.stage, 'next');
+  await assert.rejects(stageRelease(ctx, releasePlan(ctx, pin)), { code });
+  assert.equal(downloads.length, 3);
 });
 
-test('a stalled download is retried, and a slow one that still moves is not cut off', () => {
+test('losing the progress pipe does not interrupt staging', async () => {
   const { ctx, pin, downloads } = fixture();
-  stageRelease(ctx, releasePlan(ctx, pin));
+  ctx.stderr = new Writable({ write(chunk, encoding, done) {
+    setImmediate(() => done(Object.assign(new Error('pipe closed'), { code: 'EPIPE' })));
+  } });
+  const closed = new Promise(resolve => ctx.stderr.once('close', resolve));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
+  await closed;
+  assert.equal(candidate.version, version);
+  assert.equal(downloads.length, 3);
+});
+
+test('a locked failed transfer stops safely before GitHub can inherit the file', async testContext => {
+  cliUpdate(testContext);
+  const { ctx, pin, faults, downloads, runtimeName, output } = fixture();
+  faults.responses[primaryBase + runtimeName] = { status: 28, partial: true };
+  testContext.mock.method(fs, 'rmSync', file => { throw new Error(`Access denied: ${file}`); });
+  await assert.rejects(stageRelease(ctx, releasePlan(ctx, pin)), { message: 'Could not remove the failed Runtime download.' });
+  assert.equal(downloads.length, 1);
+  assert.equal(output.at(-1), 'SAIRN_UPDATE download=Runtime source=R2 progress=failed\n');
+});
+
+test('a stalled download is retried, and a slow one that still moves is not cut off', async () => {
+  const { ctx, pin, downloads } = fixture();
+  await stageRelease(ctx, releasePlan(ctx, pin));
   assert.equal(downloads.length, 3);
   for (const { args, timeout } of downloads) {
     const value = flag => args[args.indexOf(flag) + 1];
@@ -202,21 +336,23 @@ test('a stalled download is retried, and a slow one that still moves is not cut 
   }
 });
 
-test("downloads use the proxy from the person's shell", t => {
+test("downloads use the proxy from the person's shell", async testContext => {
   const saved = process.env.HTTPS_PROXY;
   process.env.HTTPS_PROXY = 'http://proxy.example:8080';
-  t.after(() => { if (saved === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = saved; });
+  testContext.after(() => { if (saved === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = saved; });
   const { ctx, pin, downloads } = fixture();
-  stageRelease(ctx, releasePlan(ctx, pin));
+  await stageRelease(ctx, releasePlan(ctx, pin));
   assert.equal(downloads.length, 3);
   for (const { env } of downloads) assert.equal(env?.HTTPS_PROXY, 'http://proxy.example:8080');
 });
 
-test('rejects when no location serves the pinned bytes', () => {
-  const { ctx, pin, faults, runtimeName } = fixture();
+test('rejects when no location serves the pinned bytes', async testContext => {
+  cliUpdate(testContext, false);
+  const { ctx, pin, faults, runtimeName, files } = fixture();
+  localFiles(testContext, files);
   faults.responses[primaryBase + runtimeName] = { status: 7 };
   faults.responses[githubBase + runtimeName] = { hash: 'f'.repeat(64) };
-  assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin)), error => {
+  await assert.rejects(stageRelease(ctx, releasePlan(ctx, pin)), error => {
     assert.match(error.message, /Could not download sairn-runtime-windows-arm64\.zip from any release location/);
     assert(error.message.includes(primaryBase + runtimeName) && error.message.includes(githubBase + runtimeName));
     return true;
@@ -247,14 +383,14 @@ test('upstream Jcode pins fail closed on wrong arch, unsafe names, digests, and 
   }
 });
 
-test('stages upstream Jcode separately from the signed Runtime and NSIS stub', () => {
+test('stages upstream Jcode separately from the signed Runtime and NSIS stub', async () => {
   for (const arch of ['arm64', 'x64']) {
     const { ctx, pin, events, files, jcodeUrl, runtimeName, desktopName } = fixture(arch);
     const plan = releasePlan(ctx, pin);
     assert.equal(plan.tag, tag);
-    assert.throws(() => stageRelease(ctx, { ...plan }), /validated release plan/);
-    assert.throws(() => stageRelease({ ...ctx, arch: 'x86' }, plan), /architecture/);
-    const candidate = stageRelease(ctx, plan);
+    await assert.rejects(stageRelease(ctx, { ...plan }), /validated release plan/);
+    await assert.rejects(stageRelease({ ...ctx, arch: 'x86' }, plan), /architecture/);
+    const candidate = await stageRelease(ctx, plan);
     assert.deepEqual(Object.keys(candidate).sort(), ['bin', 'desktopInstaller', 'desktopPins', 'jcodeSha256', 'jcodeTag', 'jcodeVersion', 'releaseTag', 'version']);
     assert.equal(candidate.releaseTag, tag);
     assert.equal(candidate.version, version);
@@ -268,7 +404,7 @@ test('stages upstream Jcode separately from the signed Runtime and NSIS stub', (
   }
 });
 
-test('staging runs no signature, attachment or zone check and still verifies every hash', () => {
+test('staging runs no signature, attachment or zone check and still verifies every hash', async () => {
   for (const arch of ['arm64', 'x64']) {
     const { ctx, pin, desktopApp, files, runtimeName, desktopName } = fixture(arch);
     const commands = [];
@@ -276,7 +412,7 @@ test('staging runs no signature, attachment or zone check and still verifies eve
     const { ps, hash } = ctx;
     ctx.ps = (command, ...rest) => { commands.push(command); return ps(command, ...rest); };
     ctx.hash = file => { hashed.push(file); return hash(file); };
-    const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+    const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
     assert.equal(installDesktop(ctx, candidate), desktopApp);
     assert(!commands.some(command => /Get-AuthenticodeSignature|Zone\.Identifier|IAttachmentExecute|CheckPolicy/.test(command)));
     for (const file of [win32.join(ctx.stage, 'release', runtimeName), win32.join(ctx.stage, 'release', desktopName), win32.join(candidate.bin, 'jcode.exe')]) {
@@ -317,96 +453,107 @@ function localFiles(t, files) {
   t.mock.method(fs, 'rmSync', file => files.delete(file));
 }
 
-test('reuses an installed Jcode of any build that runs, before the jcode on PATH', t => {
-  const { ctx, pin, files, events } = fixture();
+test('reuses an installed Jcode of any build that runs, before the jcode on PATH', async testContext => {
+  cliUpdate(testContext);
+  const { ctx, pin, files, events, output } = fixture();
   const onPath = 'C:\\Tools\\jcode.exe';
   files.set(installedJcode, { hash: 'c'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.6.0 (self-updated)' });
   files.set(onPath, { hash: jcodeHash, size: jcodeSize });
-  localFiles(t, files);
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
+  localFiles(testContext, files);
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
   assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
+  assert.deepEqual(output.map(line => line.split(' ')[1]), ['download=Runtime', 'download=Runtime', 'download=Desktop', 'download=Desktop']);
   assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, 'c'.repeat(64));
   assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], ['jcode v1.6.0 (self-updated)', 'v1.6.0', 'c'.repeat(64)]);
 });
 
-test('copies the jcode on PATH when the installed one is missing or does not run', t => {
+test('copies the jcode on PATH when the installed one is missing or does not run', async testContext => {
   for (const installed of [null, { hash: 'd'.repeat(64), size: jcodeSize, exit: 1 }]) {
     const { ctx, pin, files, events } = fixture();
     const onPath = 'C:\\Tools\\jcode.exe';
     if (installed) files.set(installedJcode, installed);
     files.set(onPath, { hash: 'e'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.7.0' });
-    localFiles(t, files);
-    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
+    localFiles(testContext, files);
+    const candidate = await stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode, onPath] });
     assert(!events.some(([kind, url]) => kind === 'download' && url.includes('/jcode/')));
     assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, 'e'.repeat(64));
     assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag], ['jcode v1.7.0', 'v1.7.0']);
-    t.mock.restoreAll();
+    testContext.mock.restoreAll();
   }
 });
 
-test('a local Jcode that cannot be read is skipped, and the pinned Jcode is downloaded', t => {
+test('a local Jcode that cannot be read is skipped, and the pinned Jcode is downloaded', async testContext => {
   for (const failure of ['statError', 'readError']) {
     const { ctx, pin, files, events, jcodeUrl } = fixture();
     const onPath = 'C:\\Tools\\jcode.exe';
     files.set(onPath, { hash: jcodeHash, size: jcodeSize, [failure]: 'EPERM' });
-    localFiles(t, files);
-    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [onPath] });
+    localFiles(testContext, files);
+    const candidate = await stageRelease(ctx, releasePlan(ctx, pin), { jcode: [onPath] });
     assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url), [jcodeUrl]);
     assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
-    t.mock.restoreAll();
+    testContext.mock.restoreAll();
   }
 });
 
-test('downloads the pinned Jcode when no local one runs', t => {
+test('downloads the pinned Jcode when no local one runs', async testContext => {
   for (const installed of [null, { hash: 'c'.repeat(64), size: 256 * 1024 * 1024 + 1 }, { hash: 'c'.repeat(64), size: jcodeSize, exit: 1 },
     { hash: 'c'.repeat(64), size: jcodeSize, versionOutput: 'jcode v1.4.0-sairn.1' }]) {
     const { ctx, pin, files, events, jcodeUrl } = fixture();
     if (installed) files.set(installedJcode, installed);
-    localFiles(t, files);
-    const candidate = stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
+    localFiles(testContext, files);
+    const candidate = await stageRelease(ctx, releasePlan(ctx, pin), { jcode: [installedJcode] });
     assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url), [jcodeUrl]);
     assert.equal(files.get(win32.join(candidate.bin, 'jcode.exe')).hash, jcodeHash);
     assert.deepEqual([candidate.jcodeVersion, candidate.jcodeTag, candidate.jcodeSha256], [jcodeVersionOutput, jcodeTag, jcodeHash]);
-    t.mock.restoreAll();
+    testContext.mock.restoreAll();
   }
 });
 
-test('downloads Jcode from the SAIRN release site first and falls back to its GitHub release', () => {
-  const { ctx, pin, faults, events, jcodeUrl, jcodeGithubUrl } = fixture();
+test('downloads Jcode from the SAIRN release site first and falls back to its GitHub release', async testContext => {
+  const { ctx, pin, faults, events, files, jcodeUrl, jcodeGithubUrl } = fixture();
+  localFiles(testContext, files);
   faults.responses[jcodeUrl] = { status: 22 };
-  stageRelease(ctx, releasePlan(ctx, pin));
+  await stageRelease(ctx, releasePlan(ctx, pin));
   assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url),
     [jcodeUrl, jcodeGithubUrl]);
 });
 
-test('downloads the pinned Jcode once when none is available', () => {
+test('downloads the pinned Jcode once when none is available', async () => {
   const { ctx, pin, events } = fixture();
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   assert.deepEqual(events.filter(([kind, url]) => kind === 'download' && url.includes('/jcode/')).map(([, url]) => url),
     ['https://social.foundry-router.online/release/jcode/v1.5.0/jcode-windows-aarch64.exe']);
   assert.equal(candidate.jcodeVersion, jcodeVersionOutput);
   const legacy = fixture();
   legacy.faults.jcodeVersion = 'jcode v1.4.0-sairn.1';
-  assert.throws(() => stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report a stable version/);
+  await assert.rejects(stageRelease(legacy.ctx, releasePlan(legacy.ctx, legacy.pin)), /did not report a stable version/);
 });
 
-test('rejects downloads that do not match the pinned size and SHA-256', () => {
+test('rejects downloads that do not match the pinned size and SHA-256', async testContext => {
+  cliUpdate(testContext);
   for (const [assigned, detail] of [
     [{ invalidDownload: 'sairn-runtime-windows-arm64.zip' }, /SHA-256 mismatch/],
     [{ invalidDownload: 'jcode-windows-aarch64.exe' }, /SHA-256 mismatch/],
     [{ badJcodeSize: true }, /size mismatch/],
   ]) {
-    const { ctx, pin, faults, events } = fixture('arm64');
+    const { ctx, pin, faults, events, files, output } = fixture('arm64');
+    localFiles(testContext, files);
     Object.assign(faults, assigned);
-    assert.throws(() => stageRelease(ctx, releasePlan(ctx, pin)), detail);
+    await assert.rejects(stageRelease(ctx, releasePlan(ctx, pin)), error => {
+      assert.match(error.message, detail);
+      assert.doesNotMatch(error.message, /https?:|\\/);
+      return true;
+    });
+    assert.deepEqual(output.slice(-4).map(line => line.split('progress=')[1]), ['0\n', 'failed\n', '0\n', 'failed\n']);
     if (assigned.invalidDownload === 'sairn-runtime-windows-arm64.zip') assert(!events.some(([kind]) => kind === 'extract'));
     assert(!events.some(([kind]) => kind === 'install'));
+    testContext.mock.restoreAll();
   }
 });
 
-test('Desktop will not install over an existing or partial receipt', () => {
+test('Desktop will not install over an existing or partial receipt', async () => {
   const { ctx, pin, events, faults, files } = fixture();
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   const verifyNotStarted = detail => error => {
     assert.match(error.message, detail);
     assert.equal(error.installerNotStarted, true);
@@ -420,9 +567,9 @@ test('Desktop will not install over an existing or partial receipt', () => {
   assert(!events.some(([kind]) => kind === 'install'));
 });
 
-test('Desktop runs NSIS only once and returns the verified application, not a launched GUI', () => {
+test('Desktop runs NSIS only once and returns the verified application, not a launched GUI', async () => {
   const { ctx, pin, desktopApp, events, faults } = fixture();
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   assert.equal(installDesktop(ctx, candidate), desktopApp);
   assert.equal(verifyInstalledDesktop(ctx, candidate.desktopPins, version), true);
   assert.throws(() => installDesktop(ctx, candidate), /already exists/);
@@ -431,9 +578,9 @@ test('Desktop runs NSIS only once and returns the verified application, not a la
   assert.throws(() => verifyInstalledDesktop(ctx, candidate.desktopPins, version), /product version/);
 });
 
-test('a verified Desktop requires its bundled license notice to match the pin', () => {
+test('a verified Desktop requires its bundled license notice to match the pin', async () => {
   const { ctx, pin, files } = fixture();
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   installDesktop(ctx, candidate);
   const notice = win32.join(ctx.desktopDir, 'licenses', 'OFL-KaTeX.txt');
   files.get(notice).hash = appHash;
@@ -442,17 +589,17 @@ test('a verified Desktop requires its bundled license notice to match the pin', 
   assert.throws(() => verifyInstalledDesktop(ctx, candidate.desktopPins, version), /Missing fixture path .*OFL-KaTeX\.txt/);
 });
 
-test('a successful installer process without a verified receipt is a failure', () => {
+test('a successful installer process without a verified receipt is a failure', async () => {
   const { ctx, pin, faults } = fixture();
   faults.noDesktop = true;
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   assert.throws(() => installDesktop(ctx, candidate), /did not produce a verified installation/);
 });
 
-test('signed update still requires an empty Desktop path and runs the scoped silent route', () => {
+test('signed update still requires an empty Desktop path and runs the scoped silent route', async () => {
   const { ctx, pin, faults, files } = fixture();
   faults.update = true;
-  const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+  const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
   files.set(ctx.desktopDir, {});
   assert.throws(() => installDesktop(ctx, candidate, { update: true }), /incomplete or differs/);
   files.delete(ctx.desktopDir);
@@ -470,9 +617,9 @@ for (const [label, outcome, flag, message] of [
   ['ambiguous outcome', JSON.stringify({ notStarted: 'Refused', exit: 0 }), 'installerUnconfirmed', /not confirmed/],
   ['missing process evidence', '', 'installerUnconfirmed', /not confirmed/],
 ]) {
-  test(`classifies NSIS ${label} without inferring a launch outcome`, () => {
+  test(`classifies NSIS ${label} without inferring a launch outcome`, async () => {
     const { ctx, pin, faults } = fixture();
-    const candidate = stageRelease(ctx, releasePlan(ctx, pin));
+    const candidate = await stageRelease(ctx, releasePlan(ctx, pin));
     Object.assign(faults, { update: true, nsisOutcome: outcome });
     assert.throws(() => installDesktop(ctx, candidate, { update: true }), error => {
       assert.match(error.message, message);

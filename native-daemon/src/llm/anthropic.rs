@@ -119,7 +119,7 @@ pub fn request(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn stream(raw: &[u8], model: &str) -> Option<String> {
-    let message: Value = serde_json::from_slice(raw).ok()?;
+    let message = super::strict_json::parse(raw).ok()?;
     if message["type"] != "message"
         || message["role"] != "assistant"
         || message.get("error").is_some()

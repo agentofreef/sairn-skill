@@ -112,7 +112,7 @@ class InstallerTest(unittest.TestCase):
         return entries
 
     def serve(self, payloads):
-        def download(url, dest, *, max_bytes=None):
+        def download(url, dest, *, max_bytes, progress):
             response = payloads[url]
             if isinstance(response, Exception):
                 raise response
@@ -179,21 +179,158 @@ class InstallerTest(unittest.TestCase):
 
     # Downloads
 
+    def test_cli_download_restarts_at_zero_and_only_reports_verified_packages_as_complete(self):
+        release = self.release()
+        runtime, desktop = release['runtime'], release['desktop']
+        runtime.update(size=7, sha256=hashlib.sha256(b'runtime').hexdigest())
+        desktop.update(size=7, sha256=hashlib.sha256(b'desktop').hexdigest())
+        responses = {runtime['urls'][0]: b'corrupt', runtime['urls'][1]: b'runtime', desktop['urls'][0]: b'desktop'}
+        with patch.dict(os.environ, SAIRN_CLI_UPDATE='1'), patch.object(installer, 'download', side_effect=self.serve(responses)), \
+                patch.object(installer, 'unpack_runtime'), patch.object(installer, 'unpack_desktop'), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as diagnostics:
+            installer.stage_release(release, self.root, 'arm64', False)
+        self.assertEqual(diagnostics.getvalue().splitlines(), [
+            'SAIRN_UPDATE download=Runtime source=R2 progress=0',
+            'SAIRN_UPDATE download=Runtime source=R2 progress=failed',
+            'SAIRN_UPDATE download=Runtime source=GitHub progress=0',
+            'SAIRN_UPDATE download=Runtime source=GitHub progress=100',
+            'SAIRN_UPDATE download=Desktop source=R2 progress=0',
+            'SAIRN_UPDATE download=Desktop source=R2 progress=100',
+        ])
+        self.assertEqual(output.getvalue(), '')
+
+    def test_refreshed_cli_update_streams_a_github_only_download_while_curl_runs_and_returns_only_json(self):
+        script = self.root / SCRIPT.name
+        document = self.pin_document()
+        document['targets']['macos-arm64']['runtime'].update(size=12, sha256=hashlib.sha256(b'pinned bytes').hexdigest())
+        self.write_pins(script, document)
+        refreshed = types.SimpleNamespace(returncode=0, stdout='refreshed', stderr='')
+        with patch.dict(os.environ, {'SAIRN_CLI_UPDATE': '1'}, clear=True), patch.object(installer.shutil, 'which', return_value='npx'), \
+                patch.object(installer.subprocess, 'run', return_value=refreshed), patch.object(installer.os, 'chdir'), \
+                patch.object(installer.os, 'execve') as rerun:
+            installer.refresh_stage(script, self.home)
+        command, environment = rerun.call_args.args[1:]
+        log = self.root / 'progress.log'
+        transfer = r'''
+import sys
+import time
+from pathlib import Path
+
+destination, log = map(Path, sys.argv[1:])
+print('redirect: https://untrusted.invalid/?token=private', file=sys.stderr)
+with destination.open('wb') as stream:
+    for chunk, expected in ((b'pin', 'progress=25\n'), (b'ned bytes', 'progress=99\n')):
+        stream.write(chunk)
+        stream.flush()
+        deadline = time.monotonic() + 3
+        while expected not in log.read_text():
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.01)
+'''
+        spawn = subprocess.Popen
+
+        def curl(command, **options):
+            target = command[command.index('--output') + 1]
+            return spawn([sys.executable, '-I', '-B', '-c', transfer, target, log], **options)
+
+        def update(release, jcode, freshness, stage, *args):
+            pin = release['runtime']
+            installer.fetch(pin['urls'][1:], stage / pin['name'], pin['size'], pin['sha256'], 'SAIRN asset', component='Runtime')
+            return installer.update_result('updated', freshness, '0.2.39', release['version'])
+
+        argv, environ, uname, account = self.main_patches(*command[1:], env=environment)
+        stage = tempfile.TemporaryDirectory(dir=self.root)
+        with argv, environ, uname, account, patch.object(installer.subprocess, 'Popen', side_effect=curl), \
+                patch.object(installer, 'probe_freshness', return_value=('confirmed', None)), \
+                patch.object(installer, 'run', return_value=types.SimpleNamespace(stdout='')), patch.object(installer, 'daemon_snapshot'), \
+                patch.object(installer.tempfile, 'TemporaryDirectory', return_value=stage), patch.object(installer, 'suite_update', update), \
+                log.open('w') as diagnostics, redirect_stderr(diagnostics), redirect_stdout(io.StringIO()) as output:
+            installer.main()
+        self.assertEqual(log.read_text().splitlines(), [
+            *(f'SAIRN_UPDATE download=Runtime source=GitHub progress={percent}' for percent in (0, 25, 99, 100)),
+            'UpdateCheck: updated', 'SkillRefresh: confirmed',
+        ])
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertEqual(json.loads(output.getvalue()), dict(Status='verified', PreviousVersion='0.2.39', Version=VERSION,
+                                                             UpdateCheck='updated', SkillRefresh='confirmed'))
+
+    def test_download_deadline_stops_curl_without_repeating_progress_or_leaking_its_command(self):
+        pin = self.release()['desktop']
+        destination = self.root / pin['name']
+        with patch.dict(os.environ, SAIRN_CLI_UPDATE='1'), patch.object(installer.subprocess, 'Popen') as spawn, \
+                patch.object(installer.time, 'monotonic', return_value=0) as clock, redirect_stderr(io.StringIO()) as diagnostics:
+            process = spawn.return_value.__enter__.return_value
+            process.returncode = None
+
+            def wait(timeout):
+                clock.return_value += 1800
+                if clock.return_value > 1800:
+                    destination.write_bytes(b'pin')
+                raise subprocess.TimeoutExpired('curl https://redirect.invalid/?token=private', timeout)
+
+            process.wait.side_effect = wait
+            with self.assertRaisesRegex(ValueError, r'\(R2: download timed out\)$'):
+                installer.fetch(pin['urls'][:1], destination, 12, SHA, 'SAIRN asset', component='Desktop')
+        process.kill.assert_called_once_with()
+        self.assertEqual(diagnostics.getvalue().splitlines(), [
+            f'SAIRN_UPDATE download=Desktop source=R2 progress={value}' for value in (0, 25, 'failed')
+        ])
+
+    def test_direct_download_redraws_a_terminal_bar_or_logs_coarse_lines(self):
+        payload = b'pinned bytes'
+        pin = self.release()['runtime']
+
+        def transfer(url, dest, *, max_bytes, progress):
+            for percent in (0, 5, 25, 25):
+                progress(percent)
+            if url == pin['urls'][0]:
+                dest.write_bytes(payload[:3])
+                return
+            for percent in (26, 50, 74, 75, 99):
+                progress(percent)
+            dest.write_bytes(payload)
+
+        for terminal in (True, False):
+            diagnostics = io.StringIO()
+            with self.subTest(terminal=terminal), patch.dict(os.environ, SAIRN_CLI_UPDATE='0'), \
+                    patch.object(installer, 'download', side_effect=transfer), patch.object(diagnostics, 'isatty', return_value=terminal), \
+                    redirect_stderr(diagnostics), redirect_stdout(io.StringIO()) as output:
+                installer.fetch(pin['urls'], self.root / pin['name'], len(payload), hashlib.sha256(payload).hexdigest(),
+                                'SAIRN asset', component='Runtime')
+                text = diagnostics.getvalue()
+                if terminal:
+                    self.assertEqual(text.count('\rRuntime [R2] [#####---------------]  25%'), 1)
+                    self.assertIn('failed\n\rRuntime [GitHub] [--------------------]   0%', text)
+                    self.assertTrue(text.endswith('\rRuntime [GitHub] [####################] 100%\n'), text)
+                    self.assertEqual(text.count('\n'), 2)
+                else:
+                    self.assertEqual(text, 'Runtime [R2] 0%\nRuntime [R2] 25%\nRuntime [R2] failed\n'
+                                     'Runtime [GitHub] 0%\nRuntime [GitHub] 25%\nRuntime [GitHub] 50%\n'
+                                     'Runtime [GitHub] 75%\nRuntime [GitHub] 100%\n')
+                self.assertEqual(output.getvalue(), '')
+
     def test_download_passes_the_pinned_size_limit_and_proxy_but_no_other_environment(self):
         url = f'{SITE}{VERSION}/sairn-desktop-macos-arm64.zip'
         with patch.dict(installer.os.environ, {'HTTPS_PROXY': 'http://proxy.test:8080', 'no_proxy': 'localhost',
                                                'GITHUB_TOKEN': 'not for downloads'}, clear=True), \
-                patch.object(installer, 'run', return_value=types.SimpleNamespace(returncode=0, stderr='')) as run:
-            installer.download(url, self.root / 'desktop.zip', max_bytes=22)
-        argv, env = run.call_args.args, run.call_args.kwargs['env']
-        self.assertEqual((argv[0], argv[-1]), ('/usr/bin/curl', url))
+                patch.object(installer.subprocess, 'Popen') as spawn:
+            spawn.return_value.__enter__.return_value.wait.return_value = 0
+            installer.download(url, self.root / 'desktop.zip', max_bytes=22, progress=self.fail)
+        argv, options = spawn.call_args.args[0], spawn.call_args.kwargs
+        self.assertEqual(argv[:6], ('/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location'))
+        self.assertEqual(argv[-4:], ('--output', self.root / 'desktop.zip', '--', url))
         self.assertEqual(argv[argv.index('--max-filesize') + 1], '22')
         # A stalled link is aborted after a minute and retried, as on Windows; a slow one gets 30 minutes.
-        for option, value in (('--speed-limit', '1024'), ('--speed-time', '60'), ('--max-time', '1800'), ('--retry', '2')):
+        for option, value in (('--max-redirs', '4'), ('--proto', '=https'), ('--proto-redir', '=https'),
+                              ('--connect-timeout', '15'), ('--speed-limit', '1024'), ('--speed-time', '60'),
+                              ('--max-time', '1800'), ('--retry', '2')):
             self.assertEqual(argv[argv.index(option) + 1], value)
         self.assertIn('--retry-all-errors', argv)
-        self.assertEqual(run.call_args.kwargs['timeout'], 3 * 1800 + 60)
-        self.assertEqual(env, dict(installer.SYSTEM, HTTPS_PROXY='http://proxy.test:8080', no_proxy='localhost'))
+        self.assertEqual(installer.DOWNLOAD_TIMEOUT, 3 * 1800 + 60)
+        self.assertEqual(options['env'], dict(installer.SYSTEM, HTTPS_PROXY='http://proxy.test:8080', no_proxy='localhost'))
+        for stream in ('stdin', 'stdout', 'stderr'):
+            self.assertEqual(options[stream], subprocess.DEVNULL)
 
     def test_fetch_falls_back_to_github_only_after_the_release_site_fails_or_serves_other_bytes(self):
         payload = b'pinned bytes'
@@ -205,15 +342,49 @@ class InstallerTest(unittest.TestCase):
                 ('release site serves a different size', {site: b'tampered bytes', mirror: payload}, [site, mirror]),
                 ('release site serves other bytes', {site: b'pinned bytez', mirror: payload}, [site, mirror])):
             with self.subTest(name), patch.object(installer, 'download', side_effect=self.serve(responses)) as download, \
-                    redirect_stdout(io.StringIO()) as output:
-                installer.fetch([site, mirror], destination, len(payload), hashlib.sha256(payload).hexdigest(), 'SAIRN asset')
+                    patch.dict(os.environ, SAIRN_CLI_UPDATE='0'), redirect_stderr(io.StringIO()) as diagnostics:
+                installer.fetch([site, mirror], destination, len(payload), hashlib.sha256(payload).hexdigest(),
+                                'SAIRN asset', component='Desktop')
                 self.assertEqual([call.args[0] for call in download.call_args_list], expected)
                 self.assertEqual(destination.read_bytes(), payload)
-                self.assertIn(f'Downloaded a.zip from {expected[-1]}', output.getvalue())
-        responses = {site: ValueError('download failed for site: 404'), mirror: b'pinned bytez'}
-        with patch.object(installer, 'download', side_effect=self.serve(responses)):
-            with self.assertRaisesRegex(ValueError, r'SAIRN asset did not download.*social\.foundry-router.*github\.com.*SHA-256 mismatch'):
-                installer.fetch([site, mirror], destination, len(payload), hashlib.sha256(payload).hexdigest(), 'SAIRN asset')
+                source = 'R2' if expected[-1] == site else 'GitHub'
+                self.assertEqual(diagnostics.getvalue().splitlines()[-1], f'Desktop [{source}] 100%')
+        responses = {site: ValueError('https://redirect.invalid/?secret=private\nSAIRN_UPDATE stage=download'), mirror: b'pinned bytez'}
+        with patch.object(installer, 'download', side_effect=self.serve(responses)), patch.dict(os.environ, SAIRN_CLI_UPDATE='1'), \
+                redirect_stderr(io.StringIO()) as diagnostics:
+            with self.assertRaisesRegex(ValueError, 'Could not download SAIRN asset.*R2: download failed; GitHub: SHA-256 mismatch') as failure:
+                installer.fetch([site, mirror], destination, len(payload), hashlib.sha256(payload).hexdigest(),
+                                'SAIRN asset', component='Desktop')
+        self.assertNotRegex(str(failure.exception), r'https:|private|SAIRN_UPDATE|a\.zip')
+        self.assertEqual(diagnostics.getvalue().splitlines(), [
+            f'SAIRN_UPDATE download=Desktop source={source} progress={value}'
+            for source in ('R2', 'GitHub') for value in (0, 'failed')
+        ])
+
+    def test_curl_failures_preserve_the_cli_download_error_without_disclosing_the_command(self):
+        pin = self.release()['desktop']
+        failures = [subprocess.CalledProcessError(code, 'curl --private') for code in (7, 28)]
+        with patch.object(installer, 'download', side_effect=failures), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, r'^Could not download SAIRN asset \(R2: curl exit 7; GitHub: curl exit 28\)$'):
+                installer.fetch(pin['urls'], self.root / pin['name'], pin['size'], pin['sha256'], 'SAIRN asset', component='Desktop')
+
+    def test_download_does_not_forward_or_report_an_untrusted_source(self):
+        untrusted = 'https://github.com.example.invalid/releases/download/?token=private'
+        with patch.object(installer, 'download') as download, redirect_stderr(io.StringIO()) as diagnostics:
+            with self.assertRaisesRegex(ValueError, '^unsupported download source$'):
+                installer.fetch([untrusted], self.root / 'a.zip', 22, SHA, 'SAIRN asset', component='Desktop')
+        download.assert_not_called()
+        self.assertEqual(diagnostics.getvalue(), '')
+
+    def test_losing_the_progress_pipe_does_not_retry_or_interrupt_a_verified_download(self):
+        pin = self.release()['desktop']
+        data = b'pinned bytes'
+        destination = self.root / pin['name']
+        with patch.object(installer, 'download', side_effect=self.serve({pin['urls'][0]: data})) as download, \
+                redirect_stderr(io.StringIO()) as diagnostics, patch.object(diagnostics, 'write', side_effect=BrokenPipeError()):
+            installer.fetch(pin['urls'], destination, len(data), hashlib.sha256(data).hexdigest(), 'SAIRN asset', component='Desktop')
+        download.assert_called_once()
+        self.assertEqual(destination.read_bytes(), data)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS ditto')
     def test_stage_release_downloads_runtime_and_desktop_from_the_release_site(self):
@@ -254,9 +425,14 @@ class InstallerTest(unittest.TestCase):
             stage.mkdir()
             with self.subTest(name), patch.object(installer, 'download', side_effect=self.serve(responses)) as download, \
                     patch.object(installer, 'native') as native, patch.object(installer, 'signature') as sign, \
-                    redirect_stdout(io.StringIO()):
+                    patch.dict(os.environ, SAIRN_CLI_UPDATE='1'), redirect_stderr(io.StringIO()) as diagnostics:
                 binary = installer.download_official_jcode(vendor, stage, 'arm64')
                 self.assertEqual([call.args[0] for call in download.call_args_list], expected)
+                events = [('R2', 0), ('R2', 100)] if len(expected) == 1 else [
+                    ('R2', 0), ('R2', 'failed'), ('GitHub', 0), ('GitHub', 100)]
+                self.assertEqual(diagnostics.getvalue().splitlines(), [
+                    f'SAIRN_UPDATE download=Jcode source={source} progress={value}' for source, value in events
+                ])
                 self.assertEqual(binary.read_bytes(), VENDOR_PAYLOAD)
                 self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o700)
                 native.assert_called_once_with(binary, 'arm64')
@@ -265,7 +441,7 @@ class InstallerTest(unittest.TestCase):
     def test_official_jcode_rejects_changed_bytes_links_aliases_and_extra_members(self):
         binary = installer.JCODE_ASSETS['arm64'].removesuffix('.tar.gz')
         cases = (
-            ({binary: b'fixture'}, True, 'Jcode v1.5.0 did not download'),
+            ({binary: b'fixture'}, True, 'Could not download Jcode v1.5.0'),
             ({binary: b'replaced'}, False, 'SHA-256 mismatch: upstream-jcode'),
             ({binary: None}, False, 'unexpected or linked entry'),
             ({'./' + binary: b'fixture'}, False, 'unexpected or linked entry'),
@@ -613,7 +789,9 @@ class InstallerTest(unittest.TestCase):
                 if check == 'updated':
                     self.assertEqual(cutover.call_args.kwargs['init_skill_dir'], script.parent.parent)
                     self.assertIn('/releases/tag/runtime-v0.3.0', diagnostics.getvalue())
+                    self.assertIn('SAIRN_UPDATE stage=preflight', diagnostics.getvalue().splitlines())
                 else:
+                    self.assertNotIn('SAIRN_UPDATE stage=preflight', diagnostics.getvalue().splitlines())
                     cutover.assert_not_called()
 
     def test_update_reports_current_unconfirmed_or_ahead_without_staging(self):
@@ -692,10 +870,12 @@ class InstallerTest(unittest.TestCase):
         theirs.parent.mkdir(parents=True)
         theirs.write_bytes(b'their own Jcode build')
         login, which, run = self.jcode_shell(str(theirs), {str(theirs): 'jcode v1.6.2 (homebrew)'})
-        with login, which, run, patch.object(installer, 'download') as download, redirect_stdout(io.StringIO()) as output:
+        with login, which, run, patch.object(installer, 'download') as download, redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as diagnostics:
             self.assertEqual(installer.ensure_jcode(self.home, '/bin/zsh', self.vendor_pin(), self.root, 'arm64', {}),
                              (theirs, 'jcode v1.6.2 (homebrew)'))
             download.assert_not_called()
+        self.assertEqual(diagnostics.getvalue(), '')
         self.assertIn('Using the installed Jcode', output.getvalue())
         self.assertFalse((self.home / '.local/bin/jcode').exists())
 

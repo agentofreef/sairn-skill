@@ -1,11 +1,13 @@
 use super::{
     inbox::{Generation, Lane},
+    journal::Journal,
     registry,
     state::State,
     worker_worktree,
 };
 #[cfg(windows)]
 use agent_social_local_ipc::windows::{PrivateDir, hold_private_dir};
+use agent_social_runtime::turn_evidence::LastTurn;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -56,6 +58,15 @@ pub(crate) fn fingerprint(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string()))
 }
 
+pub(crate) fn journal_identity(base: &str, config: &Value) -> String {
+    fingerprint(&json!([
+        base,
+        config["connectionId"],
+        config["senderId"],
+        config["topicId"]
+    ]))
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -83,12 +94,7 @@ impl Local {
         }
         let profile = registry::workspace_profile(&config).map_err(io::Error::other)?;
         let workspace = canonical.join(format!("worktree-{alias}"));
-        let identity = fingerprint(&json!([
-            base,
-            connection,
-            config["senderId"],
-            config["topicId"]
-        ]));
+        let identity = journal_identity(base, &config);
         Ok(Self {
             directory: canonical,
             state,
@@ -114,6 +120,28 @@ impl Local {
     pub(crate) fn turn_lock(&self) -> io::Result<File> {
         let alias = self.config["id"].as_str().ok_or_else(invalid)?;
         self.state.turn_lock(alias)
+    }
+
+    pub(crate) fn finish_turn(
+        &self,
+        journal: &mut Journal,
+        text: &str,
+        session: Option<String>,
+        last_turn: LastTurn,
+    ) -> io::Result<()> {
+        journal.ready(text, session)?;
+        journal.save(&self.state)?;
+        if self.still_current().is_ok()
+            && let Some(binding) = journal
+                .data
+                .turn_binding(&self.identity, &fingerprint(&self.config))
+            && let Some(alias) = self.config["id"].as_str()
+            && let Ok(name) = CString::new(format!("managed-{alias}.last-turn.json"))
+        {
+            let record = registry::StoredTurn { binding, last_turn };
+            let _ = self.state.write(&name, &record);
+        }
+        Ok(())
     }
 
     pub(crate) fn backfill_guide(&self) -> io::Result<()> {
@@ -273,11 +301,8 @@ mod tests {
     const AGENT: &str = "agtc_02020202020202020202020202020202";
     const TOPIC: &str = "topic_03030303030303030303030303030303";
 
-    #[test]
-    fn only_owner_primary_or_owner_dm_reads_worktree_and_grants_partition_sessions() {
-        let directory = super::super::state::private_dir();
-        let secrets = super::super::state::private_dir();
-        let credential = secrets.path().join("agent");
+    fn fixture(directory: &Path, secrets: &Path) -> Local {
+        let credential = secrets.join("agent");
         #[cfg(unix)]
         let mut token_file = OpenOptions::new()
             .write(true)
@@ -290,17 +315,18 @@ mod tests {
             agent_social_local_ipc::windows::create_private_file(&credential).unwrap();
         write!(token_file, "as_a_{}", "A".repeat(43)).unwrap();
         drop(token_file);
-        let state = State::open(directory.path()).unwrap();
+        let state = State::open(directory).unwrap();
         let mut record = json!({
-            "id":"example", "name":"Example", "repo":secrets.path().join("example"), "baseline":"main", "branch":"agent-social/example-a",
+            "id":"example", "name":"Example", "repo":secrets.join("example"), "baseline":"main", "branch":"agent-social/example-a",
+            "deviceId":"dev_04040404040404040404040404040404",
             "apiOrigin":BASE, "connectionId":AGENT, "topicId":TOPIC, "senderId":OWNER, "credentialFile":credential
         });
         #[cfg(unix)]
-        let harness = json!({"harness":"codex", "codex":secrets.path().join("codex"),
-            "codexEnvFile":secrets.path().join("example.env"), "workspaceRead":true});
+        let harness = json!({"harness":"codex", "codex":secrets.join("codex"),
+            "codexEnvFile":secrets.join("example.env"), "workspaceRead":true});
         #[cfg(windows)]
-        let harness = json!({"harness":"jcode", "jcode":secrets.path().join("jcode.exe"),
-            "jcodeEnvFile":secrets.path().join("example.env")});
+        let harness = json!({"harness":"jcode", "jcode":secrets.join("jcode.exe"),
+            "jcodeEnvFile":secrets.join("example.env")});
         record
             .as_object_mut()
             .unwrap()
@@ -308,7 +334,214 @@ mod tests {
         state
             .write(c"managed-agents.json", &json!([record]))
             .unwrap();
-        let mut local = Local::claim(directory.path(), BASE, AGENT).unwrap();
+        Local::claim(directory, BASE, AGENT).unwrap()
+    }
+
+    #[test]
+    fn interrupted_turn_and_ack_recovery_never_replace_or_replay_a_ready_result() {
+        use crate::{
+            journal::{Journal, Stage, UNCONFIRMED},
+            turn::TurnTrace,
+        };
+        let directory = crate::state::private_dir();
+        let secrets = crate::state::private_dir();
+        let local = fixture(directory.path(), secrets.path());
+        let load = || Journal::load(&local.state, "example", &local.identity).unwrap();
+        let read = || {
+            local
+                .state
+                .read(c"managed-example.last-turn.json")
+                .unwrap()
+                .unwrap()
+        };
+        let mut journal = load();
+        let scope = fingerprint(&json!("private scope"));
+        let event = json!({"sequence":1,"body":"private request"});
+        journal.start(event, scope.clone(), None).unwrap();
+        journal.save(&local.state).unwrap();
+        let mut restarted = load();
+        local
+            .finish_turn(&mut restarted, UNCONFIRMED, None, TurnTrace::interrupted())
+            .unwrap();
+        let first = read();
+        assert_eq!(first["lastTurn"]["code"], "UNKNOWN");
+        assert_eq!(first["lastTurn"]["retrySafe"], false);
+        let mut pending = load();
+        assert!(matches!(&pending.data.pending.as_ref().unwrap().stage,
+            Stage::Ready { text, session: None } if text == UNCONFIRMED));
+        let trace = TurnTrace::default();
+        trace.model("/private/provider");
+        trace.tool_started();
+        let success = || trace.success(Duration::from_millis(23));
+        assert!(
+            local
+                .finish_turn(&mut pending, "repeat", None, success())
+                .is_err()
+        );
+        pending.ack_only(true).unwrap();
+        pending.save(&local.state).unwrap();
+        let mut ack = load();
+        assert!(matches!(
+            ack.data.pending.as_ref().unwrap().stage,
+            Stage::Ack { session: None }
+        ));
+        assert!(
+            local
+                .finish_turn(&mut ack, "repeat", None, success())
+                .is_err()
+        );
+        ack.complete().unwrap();
+        ack.save(&local.state).unwrap();
+        assert_eq!(read(), first);
+        assert!(load().previous(&scope, None).is_none());
+        ack.start(json!({"sequence":2}), scope, None).unwrap();
+        local
+            .finish_turn(&mut ack, "private reply", None, success())
+            .unwrap();
+        let last = read();
+        assert_ne!(last["lastTurn"]["id"], first["lastTurn"]["id"]);
+        assert_eq!(last["lastTurn"]["outcome"], "success");
+        assert_eq!(last["lastTurn"]["toolCount"], 1);
+        assert_ne!(last["binding"], first["binding"]);
+        assert_eq!(last.as_object().unwrap().len(), 2);
+        let raw = last.to_string();
+        assert!(raw.len() <= 1024);
+        for secret in [
+            "private",
+            UNCONFIRMED,
+            &local.token,
+            OWNER,
+            AGENT,
+            TOPIC,
+            local.workspace.to_str().unwrap(),
+            secrets.path().to_str().unwrap(),
+        ] {
+            assert!(!raw.contains(secret));
+        }
+        let report = registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap();
+        assert_eq!(
+            report["entries"][0]["workspace"]["lastTurn"],
+            last["lastTurn"]
+        );
+    }
+
+    #[test]
+    fn failed_replacement_never_revives_retry_safe_evidence_across_restart_or_ack() {
+        use crate::journal::Stage;
+        use agent_social_runtime::llm::FailureCode;
+
+        let directory = crate::state::private_dir();
+        let secrets = crate::state::private_dir();
+        let local = fixture(directory.path(), secrets.path());
+        let load =
+            |worker: &Local| Journal::load(&worker.state, "example", &worker.identity).unwrap();
+        let workspace = || {
+            registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap()["entries"][0]
+                ["workspace"]
+                .clone()
+        };
+        let scope = fingerprint(&json!("scope"));
+        let mut journal = load(&local);
+        journal
+            .start(json!({"sequence":1}), scope.clone(), None)
+            .unwrap();
+        let safe = LastTurn::new(
+            Duration::ZERO,
+            0,
+            None,
+            Some((FailureCode::ModelConnectionFailed, None)),
+            true,
+        );
+        local
+            .finish_turn(&mut journal, "not sent", None, safe)
+            .unwrap();
+        let name = c"managed-example.last-turn.json";
+        let old = local.state.read(name).unwrap().unwrap();
+        assert_eq!(old["lastTurn"]["retrySafe"], true);
+        assert_eq!(workspace()["lastTurn"], old["lastTurn"]);
+        journal.ack_only(true).unwrap();
+        journal.save(&local.state).unwrap();
+        assert_eq!(workspace()["lastTurn"], old["lastTurn"]);
+        journal.complete().unwrap();
+        journal.save(&local.state).unwrap();
+        assert_eq!(workspace()["lastTurn"], old["lastTurn"]);
+
+        journal.start(json!({"sequence":2}), scope, None).unwrap();
+        journal.save(&local.state).unwrap();
+        let started = workspace();
+        let link = directory.path().join("prevent-replacement");
+        std::fs::hard_link(directory.path().join(name.to_str().unwrap()), &link).unwrap();
+        let failed = LastTurn::new(
+            Duration::ZERO,
+            1,
+            None,
+            Some((FailureCode::ModelResponseInterrupted, Some(200))),
+            false,
+        );
+        local
+            .finish_turn(&mut journal, "unconfirmed", None, failed)
+            .unwrap();
+        std::fs::remove_file(link).unwrap();
+        drop(local);
+
+        let restarted = Local::claim(directory.path(), BASE, AGENT).unwrap();
+        assert_eq!(restarted.state.read(name).unwrap().unwrap(), old);
+        let mut ready = load(&restarted);
+        assert!(matches!(&ready.data.pending.as_ref().unwrap().stage,
+            Stage::Ready { text, .. } if text == "unconfirmed"));
+        assert!(workspace().get("lastTurn").is_none());
+        assert!(started.get("lastTurn").is_none());
+        ready.ack_only(true).unwrap();
+        ready.save(&restarted.state).unwrap();
+        assert!(workspace().get("lastTurn").is_none());
+        let mut ack = load(&restarted);
+        ack.complete().unwrap();
+        ack.save(&restarted.state).unwrap();
+        assert_eq!(load(&restarted).data.completed, 2);
+        assert!(workspace().get("lastTurn").is_none());
+    }
+
+    #[test]
+    fn unavailable_evidence_storage_does_not_block_the_delivery_journal() {
+        use crate::{
+            journal::{Journal, Stage},
+            turn::TurnTrace,
+        };
+        let directory = crate::state::private_dir();
+        let secrets = crate::state::private_dir();
+        let local = fixture(directory.path(), secrets.path());
+        std::fs::create_dir(directory.path().join("managed-example.last-turn.json")).unwrap();
+        let load = || Journal::load(&local.state, "example", &local.identity).unwrap();
+        let mut journal = load();
+        journal
+            .start(json!({"sequence":1}), fingerprint(&json!("scope")), None)
+            .unwrap();
+        local
+            .finish_turn(
+                &mut journal,
+                "answer",
+                None,
+                TurnTrace::default().success(Duration::ZERO),
+            )
+            .unwrap();
+        let mut ready = load();
+        assert!(matches!(&ready.data.pending.as_ref().unwrap().stage,
+            Stage::Ready { text, .. } if text == "answer"));
+        ready.ack_only(true).unwrap();
+        ready.save(&local.state).unwrap();
+        let mut ack = load();
+        ack.complete().unwrap();
+        ack.save(&local.state).unwrap();
+        assert_eq!(load().data.completed, 1);
+        let report = registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap();
+        assert!(report["entries"][0]["workspace"].get("lastTurn").is_none());
+    }
+
+    #[test]
+    fn only_owner_primary_or_owner_dm_reads_worktree_and_grants_partition_sessions() {
+        let directory = super::super::state::private_dir();
+        let secrets = super::super::state::private_dir();
+        let mut local = fixture(directory.path(), secrets.path());
         assert!(Local::claim(directory.path(), BASE, AGENT).is_err());
         assert!(local.still_current().is_ok());
         assert!(local.turn_lock().is_ok());

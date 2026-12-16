@@ -9,7 +9,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import type { LocalModelRequest } from './ipc';
 import type { Translate } from './locale';
 import type { LocalModelReport, ModelConnection, ModelOption, ProviderFormat } from './model';
-import type { Desktop, View } from './state';
+import { canCheckTools, needsModelRefresh as needsRefresh, type Desktop, type View } from './state';
 import { ProviderLogo, providerVendor } from './provider-logos';
 import { Notice } from './ui';
 
@@ -59,8 +59,6 @@ export function modelSettings(draft: ModelDraft, report: LocalModelReport): Extr
   if (!connection || draft.request !== undefined || !draft.catalog?.some(model => model.id === draft.model)) return;
   return { model: draft.model!, manual: connection };
 }
-
-const needsRefresh = (notice?: string) => notice === 'localModelLoadFailed' || notice === 'localModelSaveUnconfirmed' || notice === 'localModelCheckChanged';
 
 type Props = { desktop: Desktop; view: View; t: Translate };
 
@@ -114,11 +112,14 @@ export function ModelSetupPrompt({ view, t, onOpen }: { view: View; t: Translate
 
 // The full form. `bare` drops the panel frame and heading when a dialog supplies them.
 export function LocalModel({ desktop, view, t, bare = false }: Props & { bare?: boolean }) {
-  const { report, pending, notice } = view.localModel;
+  const { report, pending, notice, toolStatus, toolRefreshRequired } = view.localModel;
   const title = useId();
+  const testHint = useId();
   const missing = report === undefined;
   useEffect(() => { if (missing) void desktop.localModel({ op: 'local_model' }); }, [desktop, missing]);
   const provider = report?.provider ?? report?.manual;
+  const toolMessage = pending === 'check_local_tools' ? 'localToolsChecking'
+    : toolRefreshRequired ?? (toolStatus ? `localToolsStatus_${toolStatus}` : undefined);
 
   return <VStack as="section" className={bare ? 'model-configuration' : 'overview-panel model-configuration'} gap={4} padding={bare ? 0 : 4}
     aria-labelledby={bare ? undefined : title}>
@@ -134,17 +135,25 @@ export function LocalModel({ desktop, view, t, bare = false }: Props & { bare?: 
         <dt>{t('localModelProvider')}</dt><dd>{t(`localModelFormat_${provider.format}`)}</dd>
         <dt>{t('localModelBaseUrl')}</dt><dd>{provider.base_url}</dd>
       </>}
-      <dt>{t('localModelStatus')}</dt><dd role="status">{t(pending === 'check_local_model' ? 'localModelChecking' : `localModelStatus_${report.status}`)}</dd>
+      <dt>{t('localModelStatus')}</dt><dd role="status">{t(pending === 'check_local_model' ? 'localModelChecking'
+        : needsRefresh(notice) ? 'localModelRefreshNeeded' : `localModelStatus_${report.status}`)}</dd>
     </dl> : !notice && <Notice>{t('localModelLoading')}</Notice>}
-    <Notice>{notice && !notice.startsWith('localModelList') && t(notice)}</Notice>
+    <Notice>{notice && notice !== 'localModelRefreshNeeded' && !notice.startsWith('localModelList') && t(notice)}</Notice>
     {report && <ModelForm desktop={desktop} view={view} report={report} t={t} />}
-    {(report || notice) && <HStack gap={2} wrap="wrap">
-      {report && <Button type="button" label={t('localModelTest')} isDisabled={pending !== undefined || needsRefresh(notice)} isLoading={pending === 'check_local_model'}
-        onClick={() => { void desktop.localModel({ op: 'check_local_model' }); }} />}
-      <Button type="button" label={t('localModelRefresh')} variant="ghost" isDisabled={pending !== undefined} isLoading={pending === 'local_model'}
-        onClick={() => { void desktop.localModel({ op: 'local_model' }); }} />
-    </HStack>}
-    <Text as="p" color="secondary" size="sm">{t('localModelTestHint')}</Text>
+    {(report || notice || toolMessage) && <VStack gap={2}>
+      <HStack gap={2} wrap="wrap">
+        {report && <>
+          <Button type="button" label={t('localModelTest')} aria-describedby={testHint} isDisabled={pending !== undefined || needsRefresh(notice)} isLoading={pending === 'check_local_model'}
+            onClick={() => { void desktop.localModel({ op: 'check_local_model' }); }} />
+          <Button type="button" label={t('localToolsTest')} aria-describedby={testHint} isDisabled={!canCheckTools(view)} isLoading={pending === 'check_local_tools'}
+            onClick={() => { void desktop.localModel({ op: 'check_local_tools' }); }} />
+        </>}
+        <Button type="button" label={t('localModelRefresh')} variant="ghost" isDisabled={pending !== undefined} isLoading={pending === 'local_model'}
+          onClick={() => { void desktop.localModel({ op: 'local_model' }); }} />
+      </HStack>
+      {report && <Text as="p" id={testHint} color="secondary" size="sm">{t('localModelTestHint')}</Text>}
+      {toolMessage && <Text as="p" role="status" size="sm"><strong>{t('localToolsLabel')}</strong> {t(toolMessage)}</Text>}
+    </VStack>}
   </VStack>;
 }
 

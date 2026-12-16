@@ -1,4 +1,5 @@
 use super::{AgentKey, Failure, Grant, StatusCode, enrollment, ipc, runtime_unavailable, valid_id};
+use agent_social_runtime::turn_evidence::LastTurn;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -44,6 +45,7 @@ pub(super) struct WorkerEntry {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Workspace {
     owner: String,
     available: bool,
@@ -52,6 +54,8 @@ struct Workspace {
     access: String,
     harness: String,
     revision: u64,
+    last_turn: Option<Value>,
+    inbox_ready: Option<Value>,
 }
 
 impl WorkerEntry {
@@ -84,11 +88,21 @@ impl WorkerEntry {
             "codex" if cfg!(target_os = "macos") => "read",
             _ => "none",
         };
-        Some(serde_json::json!({
+        let mut result = serde_json::json!({
             "alias": self.alias, "deviceId": device, "path": workspace.path,
             "mode": workspace.mode, "access": workspace.access, "harness": workspace.harness,
             "revision": workspace.revision.to_string(), "available": workspace.available, "capability": capability,
-        }))
+        });
+        if let Some(value) = &workspace.last_turn
+            && let Ok(turn) = LastTurn::deserialize(value)
+            && turn.valid()
+        {
+            result["lastTurn"] = serde_json::json!(turn);
+        }
+        if let Some(ready) = workspace.inbox_ready.as_ref().and_then(Value::as_bool) {
+            result["inboxReady"] = Value::Bool(ready);
+        }
+        Some(result)
     }
 }
 

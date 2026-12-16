@@ -156,26 +156,33 @@ impl Journal {
                 ..Record::default()
             },
         };
-        let invalid = data.binding != binding
-            || !baseline(&data.base)
-            || data.completed < legacy.completed
-            || data.sessions.len() > MAX_SESSIONS
-            || data.sessions.iter().any(|(scope, session)| {
+        data.validate(binding, legacy.completed)?;
+        Ok(Self { name, data })
+    }
+}
+
+impl Record {
+    fn validate(&self, binding: &str, minimum_completed: i64) -> io::Result<()> {
+        let invalid = self.binding != binding
+            || !baseline(&self.base)
+            || self.completed < minimum_completed
+            || self.sessions.len() > MAX_SESSIONS
+            || self.sessions.iter().any(|(scope, session)| {
                 !digest(scope)
                     || !valid_session(&session.native)
                     || session
                         .model_session
                         .as_ref()
                         .is_some_and(|model| !model.valid())
-                    || !(1..=data.completed).contains(&session.confirmed)
+                    || !(1..=self.completed).contains(&session.confirmed)
             })
-            || data.pending.as_ref().is_some_and(|pending| {
+            || self.pending.as_ref().is_some_and(|pending| {
                 !digest(&pending.scope)
                     || pending
                         .model_session
                         .as_ref()
                         .is_some_and(|model| !model.valid())
-                    || pending.sequence <= data.completed
+                    || pending.sequence <= self.completed
                     || pending.event["sequence"].as_i64() != Some(pending.sequence)
                     || match &pending.stage {
                         Stage::Ready { text, session } => {
@@ -195,9 +202,24 @@ impl Journal {
         if invalid {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self { name, data })
+        Ok(())
     }
 
+    pub(crate) fn turn_binding(&self, identity: &str, config_binding: &str) -> Option<String> {
+        self.validate(identity, 0).ok()?;
+        let sequence = match &self.pending {
+            Some(pending) if matches!(pending.stage, Stage::Started) => return None,
+            Some(pending) => pending.sequence,
+            None if self.completed > 0 => self.completed,
+            None => return None,
+        };
+        Some(agent_social_local_ipc::digest(&format!(
+            "{config_binding}\0{sequence}"
+        )))
+    }
+}
+
+impl Journal {
     pub(crate) fn save(&self, state: &State) -> io::Result<()> {
         state.write(&self.name, &self.data)
     }

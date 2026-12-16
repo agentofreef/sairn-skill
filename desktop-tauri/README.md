@@ -26,6 +26,14 @@ To stop file access, choose **Revoke file access** and confirm. This works even 
 
 Only your requests as the owner in a direct message or the linked Topic can use files. Other participants may see replies in that Topic, including file contents. Use a direct message for private information.
 
+### Reply diagnostics
+
+In Kit 0.3.10+, open **Devices** and select your local Agent. Connection status does not prove that the Worker inbox is ready, a model request succeeded or a reply reached another person. **Device provider** reports the saved connection's last known status, not a live check; an Agent can use a different provider.
+
+**Last turn** describes local execution, not message delivery. The Worker hides a result that no longer matches the current binding and delivery journal, including after a newer delivery is discarded. No record means unknown. **Private turn details** may include the time, turn ID, stage, error code, HTTP status, duration, observed tool count and a recognized model name. A partial HTTP 200 stream can still fail. The Worker retains one bounded diagnostic record without the prompt, reply, tool content, credentials, paths or raw errors. These details are not added to conversations. An older Runtime may omit them.
+
+For a connection failure, check the model settings. For a tool error, test tool calling before considering access changes. For session confirmation errors on Windows, make sure the Runtime runs as the signed-in user without elevation. If the outcome is uncertain, check the conversation and workspace before repeating a request. A zero observed tool count alone does not prove the request is safe to repeat.
+
 ## Model configuration
 
 After signing in, use **Model configuration** near the top of **Overview**. Choose OpenAI-compatible or Anthropic, enter the HTTPS service URL and API key, and select **Get model list**. Choose a model returned by that connection, then **Save and apply**. The model selector is populated from the provider, not a list of hardcoded model IDs or a free-text field. Changing the protocol, URL or entered key requires fetching a matching list again.
@@ -35,6 +43,8 @@ Fetching or refreshing a model list does not apply the draft settings, perform i
 Changing a provider's saved URL, model or key starts a fresh Jcode session without deleting messages or replaying a pending turn. Older pinned sessions without a provider fingerprint also start fresh once after upgrading.
 
 Select **Test current model** only when you want to send the saved provider a short real test prompt. Listing models is not evidence that inference works. Saving does not restart the Daemon. Entered keys are sent only through the local Daemon to the configured provider and are never returned in configuration/catalog reports or written to application logs.
+
+**Test tool calling** sends up to two potentially billable model requests using a fixed example. The Daemon verifies a `list_files` call, supplies a synthetic `sample.txt` result and checks the answer. It never reads a directory or executes model-supplied actions. It does not change model health, grant access, test a particular Agent's workspace or rerun a message. If the result is unconfirmed, refresh model status before deciding whether to test again.
 
 ## Topic discussions
 

@@ -526,6 +526,108 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
 }
 
 #[tokio::test]
+async fn unsafe_default_session_owner_fails_before_launch_or_binding_invalidation() {
+    let layout = Layout::new();
+    let sample = layout.state.join("default-owner");
+    File::create_new(&sample).unwrap();
+    let owned = ipc::windows::check_private_file(&sample).is_ok();
+    fs::remove_file(sample).unwrap();
+    if owned {
+        return;
+    }
+    write_private(&layout.binary, b"must not be launched").unwrap();
+    write_private(
+        &layout.provider,
+        config("http://127.0.0.1:1/v1", FIXTURE_KEY).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        layout.run("synthetic", None).await,
+        Err(TurnError::InvalidSession)
+    );
+    assert!(!layout.state.join("binding.json").exists());
+    layout.check_clean();
+}
+
+#[tokio::test]
+#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
+async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() {
+    use crate::turn::TurnTrace;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let layout = Layout::new();
+    let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
+        .or_else(|| std::env::var_os("SAIRN_TEST_JCODE_ARM64"))
+        .unwrap();
+    fs::copy(harness, &layout.binary).unwrap();
+    fs::write(
+        layout.checkout.join("README.md"),
+        "MoonCove and PineMint. Start with FieldMap.md.",
+    )
+    .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    write_private(&layout.provider, config(&base, FIXTURE_KEY).as_bytes()).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&requests);
+    let provider = tokio::spawn(async move {
+        let app = Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(body["parallel_tool_calls"], false);
+                assert!(!body["tools"].to_string().contains("write_file"));
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let result = last["content"].as_str().unwrap();
+                let call = |id: &str, name: &str, path: &str| {
+                    let frame = |delta: Value, reason: Value| format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]}));
+                    let mut stream = frame(json!({"tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":""}}]}),Value::Null);
+                    for fragment in ["{\"", "path", "\":\"", path, "\"}"] {
+                        stream.push_str(&frame(json!({"tool_calls":[{"index":0,"function":{"arguments":fragment}}]}),Value::Null));
+                    }
+                    stream + &frame(json!({}),json!("tool_calls")) + "data: [DONE]\n\n"
+                };
+                let payload = match index {
+                    0 | 3 => call("call_ls", "list_files", "."),
+                    1 if last["tool_call_id"] == "call_ls" && result.contains("README.md") => call("call_read", "read_file", "README.md"),
+                    2 if last["tool_call_id"] == "call_read" && result.contains("MoonCove and PineMint") => event(json!({"role":"assistant","content":"MoonCove 和 PineMint，先读 FieldMap.md。"}),"stop"),
+                    4 if last["tool_call_id"] == "call_ls" => event(json!({"content":"incomplete"}),"stop").replace("data: [DONE]", ""),
+                    _ => panic!("unexpected request {index}"),
+                };
+                ([(header::CONTENT_TYPE,"text/event-stream")],payload)
+            }
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = || {
+        crate::jcode::run(
+            layout.turn("示例项目有哪些组件？先读哪份文档？", None),
+            WorkspaceAccess::Read,
+            &layout.runtime,
+            &layout.repo,
+            true,
+        )
+    };
+    let trace = TurnTrace::default();
+    let first = trace.scope(run()).await.unwrap();
+    assert_eq!(
+        first.text.trim(),
+        "MoonCove 和 PineMint，先读 FieldMap.md。"
+    );
+    assert_eq!(trace.tool_count(), 2);
+    let failed = TurnTrace::default();
+    let error = failed.scope(run()).await.unwrap_err();
+    let (record, safe) = failed.failed(Duration::ZERO, &error, "jcode", true);
+    let record = json!(record);
+    assert_eq!(record["toolCount"], 1);
+    assert_eq!(record["code"], "MODEL_RESPONSE_INTERRUPTED");
+    assert_eq!(record["httpStatus"], 200);
+    assert_eq!(record["retrySafe"], false);
+    assert!(safe.is_none());
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    layout.check_clean();
+    provider.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires a local official Jcode executable and a standard user"]
 async fn upstream_jcode_owner_turn_reads_writes_and_runs_a_command_then_revokes() {
     let layout = Layout::new();

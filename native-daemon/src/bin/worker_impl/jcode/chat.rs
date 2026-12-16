@@ -1,6 +1,11 @@
 use crate::codex::TurnError;
-#[cfg(target_os = "macos")]
-pub(super) use crate::codex::darwin::{private_json, private_text};
+#[cfg(any(windows, test))]
+use agent_social_runtime::llm::ChatFailure;
+pub(super) use agent_social_runtime::llm::tool_stream::{private_json, private_text};
+use agent_social_runtime::llm::{
+    FailureCode,
+    tool_stream::{chat, no_call_fields},
+};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -20,35 +25,63 @@ enum Phase {
     Failed,
 }
 
-#[cfg(windows)]
-pub(super) fn private_text(text: &str, secrets: &[&str]) -> bool {
-    secrets.iter().any(|secret| text.contains(secret))
-        || text.as_bytes().windows(48).any(|token| {
-            token.starts_with(b"as_")
-                && token[3].is_ascii_lowercase()
-                && token[4] == b'_'
-                && token[5..]
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(byte))
-        })
-}
-
-#[cfg(windows)]
-pub(super) fn private_json(data: &Value, secrets: &[&str]) -> bool {
-    match data {
-        Value::String(text) => private_text(text, secrets),
-        Value::Array(items) => items.iter().any(|item| private_json(item, secrets)),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, item)| private_text(key, secrets) || private_json(item, secrets)),
-        _ => false,
+#[cfg(any(windows, test))]
+pub(super) async fn send_chat<Attempt: Future<Output = Result<Vec<u8>, ChatFailure>>>(
+    body: Vec<u8>,
+    tools: u16,
+    mut send: impl FnMut(Vec<u8>) -> Attempt,
+) -> Result<Vec<u8>, ChatFailure> {
+    if tools != 0 {
+        return send(body).await;
+    }
+    match send(body.clone()).await {
+        Err(ChatFailure {
+            code: FailureCode::ModelConnectionFailed,
+            http_status: None,
+        }) => {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            send(body).await
+        }
+        result => result,
     }
 }
 
-fn no_call_fields(value: &Value) -> bool {
-    ["tool_calls", "function_call", "audio", "tool_call_id"]
-        .iter()
-        .all(|key| value[key].is_null())
+#[cfg(test)]
+#[tokio::test]
+async fn retries_only_one_proven_unsent_attempt_before_tools() {
+    use FailureCode::*;
+    for (tools, code, http_status, expected) in [
+        (0, ModelConnectionFailed, None, 2),
+        (1, ModelConnectionFailed, None, 1),
+        (0, ModelConnectionFailed, Some(200), 1),
+        (0, ModelRequestRejected, Some(401), 1),
+        (0, ModelServiceFailed, Some(503), 1),
+        (0, ModelRateLimited, Some(429), 1),
+        (0, ModelResponseInterrupted, None, 1),
+        (0, ModelStreamInvalid, Some(200), 1),
+        (0, ModelTimeout, None, 1),
+    ] {
+        let failure = ChatFailure { code, http_status };
+        let mut count = 0;
+        let result = send_chat(vec![1, 2], tools, |body| {
+            count += 1;
+            assert_eq!(body, [1, 2]);
+            std::future::ready(Err(failure))
+        })
+        .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!(count, expected);
+    }
+    let mut attempts = [
+        Err(ChatFailure {
+            code: ModelConnectionFailed,
+            http_status: None,
+        }),
+        Ok(vec![7]),
+    ]
+    .into_iter();
+    let result = send_chat(vec![9], 0, |_| std::future::ready(attempts.next().unwrap())).await;
+    assert_eq!(result, Ok(vec![7]));
 }
 
 fn is_text_request(body: &Value) -> bool {
@@ -120,89 +153,30 @@ impl Chat {
         Some(raw.to_vec())
     }
 
+    #[cfg(test)]
     pub(crate) fn response(&self, raw: &[u8], secrets: &[&str]) -> Option<String> {
-        let mut phase = self.phase.lock().ok()?;
+        self.response_detailed(raw, secrets).ok()
+    }
+
+    pub(crate) fn response_detailed(
+        &self,
+        raw: &[u8],
+        secrets: &[&str],
+    ) -> Result<String, FailureCode> {
+        let mut phase = self
+            .phase
+            .lock()
+            .map_err(|_| FailureCode::LocalStateInvalid)?;
         if *phase != Phase::Waiting {
-            return None;
+            return Err(FailureCode::LocalStateInvalid);
         }
         *phase = Phase::Failed;
-        let (text, next) = validate_stream(raw, secrets, self.text_only, |_| Some(()))?;
-        *phase = next;
-        Some(text.to_owned())
+        let (text, called) = chat(raw, secrets, self.text_only)?;
+        *phase = if called {
+            Phase::Ready
+        } else {
+            Phase::Complete
+        };
+        Ok(text.to_owned())
     }
-}
-
-#[cfg(any(windows, test))]
-pub(super) fn tool_stream(
-    raw: &[u8],
-    secrets: &[&str],
-    capture: impl FnMut(&Value) -> Option<()>,
-) -> Option<bool> {
-    validate_stream(raw, secrets, false, capture).map(|(_, next)| next == Phase::Ready)
-}
-
-fn validate_stream<'raw>(
-    raw: &'raw [u8],
-    secrets: &[&str],
-    text_only: bool,
-    mut capture: impl FnMut(&Value) -> Option<()>,
-) -> Option<(&'raw str, Phase)> {
-    let raw = std::str::from_utf8(raw).ok()?;
-    if !raw.ends_with('\n') || private_text(raw, secrets) {
-        return None;
-    }
-    let mut finish = None;
-    let mut done = false;
-    let mut output = String::new();
-    for line in raw
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with(':'))
-    {
-        if done {
-            return None;
-        }
-        let line = line.strip_prefix("data:")?.trim_start();
-        if line == "[DONE]" {
-            done = true;
-            continue;
-        }
-        let frame: Value = serde_json::from_str(line).ok()?;
-        if private_json(&frame, secrets) || frame.get("error").is_some() {
-            return None;
-        }
-        match frame["choices"].as_array()?.as_slice() {
-            [] => (),
-            [choice] if choice["index"].as_u64() == Some(0) && finish.is_none() => {
-                let delta = &choice["delta"];
-                if !choice["message"].is_null() || (text_only && !no_call_fields(delta)) {
-                    return None;
-                }
-                capture(delta)?;
-                for key in ["content", "reasoning_content"] {
-                    if let Some(value) = delta[key].as_str() {
-                        output.push_str(value);
-                    }
-                }
-                if let Some(calls) = delta["tool_calls"].as_array() {
-                    for call in calls {
-                        if let Some(value) = call["function"]["arguments"].as_str() {
-                            output.push_str(value);
-                        }
-                    }
-                }
-                if let Some(reason) = choice["finish_reason"].as_str() {
-                    finish = Some(match reason {
-                        "stop" => Phase::Complete,
-                        "tool_calls" if !text_only => Phase::Ready,
-                        _ => return None,
-                    });
-                }
-            }
-            _ => return None,
-        }
-    }
-    if !done || private_text(&output, secrets) {
-        return None;
-    }
-    Some((raw, finish?))
 }

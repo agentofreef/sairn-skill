@@ -240,8 +240,8 @@ function runtimeFiles(bin) {
   return Object.fromEntries(binFiles.map(name => [name, join(bin, name)]));
 }
 
-function stageVerifiedRelease(ctx, release, plan, options) {
-  const candidate = release.stageRelease(ctx, plan, options);
+async function stageVerifiedRelease(ctx, release, plan, options) {
+  const candidate = await release.stageRelease(ctx, plan, options);
   candidate.runtimeDigests = fileDigests(ctx, runtimeFiles(candidate.bin));
   verifyVersions(ctx, candidate);
   return candidate;
@@ -518,7 +518,7 @@ async function update(ctx, release, build, initial, { freshness = 'unconfirmed' 
   }
   // Jcode is a dependency: the installed one, or the jcode on PATH, is kept whatever its build.
   progress('download');
-  const candidate = stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });
+  const candidate = await stageVerifiedRelease(ctx, release, selected.plan(), { jcode: localJcode(ctx) });
   if (candidate.desktopPins.UninstallKey !== 'SAIRN') throw new Error('The pinned suite does not use the supported per-user Desktop receipt.');
   progress('preflight');
   const preflight = updatePreflight(ctx, previous);
@@ -532,7 +532,7 @@ async function install(ctx, release, build, initial, ready) {
   if (!ready.plan) throw releaseOnlyError(ctx, ready);
   const jcode = localJcode(ctx);
   let candidate;
-  try { candidate = stageVerifiedRelease(ctx, release, ready.plan, { jcode }); }
+  try { candidate = await stageVerifiedRelease(ctx, release, ready.plan, { jcode }); }
   catch (error) {
     if (error.processError) throw error;
     throw releaseOnlyError(ctx, ready, error.message);

@@ -33,6 +33,7 @@ use {
 
 const MAX_BODY: usize = 100_000_000;
 const MODEL_CHECK: &str = "/local/v1/model/check";
+const MODEL_CHECK_TOOLS: &str = "/local/v1/model/check-tools";
 const MODEL_CATALOG: &str = "/local/v1/model/catalog";
 const SYNC_PERIOD: Duration = Duration::from_secs(12);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -964,7 +965,7 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
     let method = request.method().clone();
     let catalog = path == MODEL_CATALOG && method == Method::POST;
     let model = path == llm::ROUTE && matches!(method, Method::GET | Method::PUT)
-        || path == MODEL_CHECK && method == Method::POST
+        || matches!(path, MODEL_CHECK | MODEL_CHECK_TOOLS) && method == Method::POST
         || catalog;
     if (local_route || snapshot)
         && !((agents || model) && method == Method::PUT
@@ -989,7 +990,7 @@ async fn handle(state: &Daemon, mut request: Request<Body>) -> Result<Response, 
             .map(|value| Json(value).into_response());
     }
     if model {
-        if request.uri().query().is_some() {
+        if request.uri().query().is_some() || path == MODEL_CHECK_TOOLS && snapshot {
             return Err(invalid());
         }
         if !headers.contains_key(header::AUTHORIZATION) {
@@ -1113,9 +1114,12 @@ async fn local_model(
     }
     let store = llm::Store::current()
         .ok_or_else(|| Failure::new(StatusCode::SERVICE_UNAVAILABLE, "model_config_unavailable"))?;
-    if request.uri().path() == MODEL_CATALOG {
+    if matches!(request.uri().path(), MODEL_CATALOG | MODEL_CHECK_TOOLS) {
         let profile =
             profile.ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+        if request.uri().path() == MODEL_CHECK_TOOLS {
+            return model_tools(&store, profile).await;
+        }
         return model_catalog(request, &store, profile).await;
     }
     let method = request.method().clone();
@@ -1127,19 +1131,12 @@ async fn local_model(
     let session_lock = if let Some(profile) = profile {
         let sessions = ipc::Sessions::at(store.directory().to_owned());
         let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
-        let current = || {
-            let (revision, session) = sessions.inspect(&profile.base).map_err(|_| changed())?;
-            session
-                .filter(|session| session.token == profile.token)
-                .map(|_| revision)
-                .ok_or_else(changed)
-        };
-        let revision = current()?;
+        let revision = model_session(&sessions, profile)?;
         if method == Method::GET {
             None
         } else {
             let lock = sessions.try_hold(&profile.base).map_err(|_| changed())?;
-            if current()? != revision {
+            if model_session(&sessions, profile)? != revision {
                 return Err(changed());
             }
             Some(lock)
@@ -1178,6 +1175,45 @@ async fn local_model(
     })
 }
 
+fn model_session(
+    sessions: &ipc::Sessions,
+    profile: &Profile,
+) -> Result<ipc::SessionRevision, Failure> {
+    let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
+    let (revision, session) = sessions.inspect(&profile.base).map_err(|_| changed())?;
+    session
+        .filter(|session| session.token == profile.token)
+        .map(|_| revision)
+        .ok_or_else(changed)
+}
+
+async fn model_tools(store: &llm::Store, profile: &Profile) -> Result<Response, Failure> {
+    let sessions = ipc::Sessions::at(store.directory().to_owned());
+    let revision = model_session(&sessions, profile)?;
+    let tested = store.resolve();
+    let expected = tested.as_ref().map(llm::Provider::fingerprint);
+    let current = || {
+        let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
+        let _lock = sessions.try_hold(&profile.base).map_err(|_| changed())?;
+        if model_session(&sessions, profile)? != revision {
+            return Err(changed());
+        }
+        if store.resolve().as_ref().map(llm::Provider::fingerprint) != expected {
+            return Err(Failure::new(StatusCode::CONFLICT, "model_settings_changed"));
+        }
+        Ok(())
+    };
+    let status = match &tested {
+        Ok(provider) => provider.check_tools(|| current().is_ok()).await,
+        Err(status) => *status,
+    };
+    current()?;
+    Ok(response_actor(
+        Json(json!({"status":status})).into_response(),
+        "human",
+    ))
+}
+
 async fn model_catalog(
     request: Request<Body>,
     store: &llm::Store,
@@ -1185,20 +1221,13 @@ async fn model_catalog(
 ) -> Result<Response, Failure> {
     let sessions = ipc::Sessions::at(store.directory().to_owned());
     let changed = || Failure::new(StatusCode::CONFLICT, "session_changed");
-    let current = || {
-        let (revision, session) = sessions.inspect(&profile.base).map_err(|_| changed())?;
-        session
-            .filter(|session| session.token == profile.token)
-            .map(|_| revision)
-            .ok_or_else(changed)
-    };
-    let revision = current()?;
+    let revision = model_session(&sessions, profile)?;
     let connection = read_model_body(request).await?;
-    if current()? != revision {
+    if model_session(&sessions, profile)? != revision {
         return Err(changed());
     }
     let result = store.catalog(connection).await;
-    if current()? != revision {
+    if model_session(&sessions, profile)? != revision {
         return Err(changed());
     }
     let catalog = result.map_err(|error| {

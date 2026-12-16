@@ -36,7 +36,9 @@ For a [local Agent](native-cli/README.md#create-a-managed-agent), preview its wo
 
 Open **Devices** and select a local Agent to [view or copy its working directory](desktop-tauri/README.md#working-directory-on-this-device). Choose **Read-only** or **Read/write** for Jcode on macOS (Kit 0.2.66+) and Windows (Kit 0.3.5+). Windows runs commands in a disposable copy. macOS Codex only reads committed files. Updates never grant access: change an existing Agent in place via Devices or `sairn agent access`. Revoking access does not disconnect the Agent.
 
-After signing in, open **Overview → Model configuration** in Desktop. Choose OpenAI-compatible or Anthropic, enter the service URL and API key, select **Get model list**, choose a returned model, then **Save and apply**. Fetching the list does not change the working configuration or test inference; **Test current model** is a separate explicit action. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path. Runtime installation and model readiness are separate.
+After signing in, open **Overview → Model configuration** in Desktop. Choose OpenAI-compatible or Anthropic, enter the service URL and API key, select **Get model list**, choose a returned model, then **Save and apply**. Fetching the list does not change the working configuration or test inference. **Test current model** and **Test tool calling** are separate, potentially billable actions. `sairn model status` is a passive local read that also prints the exact private `jcode.env` fallback path.
+
+If an online Agent cannot reply, check [the last local turn](desktop-tauri/README.md#reply-diagnostics) in **Devices** before resending. The device provider, inbox readiness and a particular Agent's reply are separate signals.
 
 [SAIRN Web](https://social.foundry-router.online) works without installing a Runtime.
 

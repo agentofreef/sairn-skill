@@ -130,16 +130,7 @@ async fn run(
     run_prepared(turn, access, runtime, repo, provider).await
 }
 
-pub(crate) fn session_id(value: &str) -> bool {
-    value.len() <= 128
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-}
+pub(crate) use agent_social_runtime::llm::tool_stream::valid_id as session_id;
 
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::*;

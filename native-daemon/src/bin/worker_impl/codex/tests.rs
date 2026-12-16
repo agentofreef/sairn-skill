@@ -188,6 +188,63 @@ fn state_binds_worktree_and_confirmed_session_and_refuses_a_second_turn() {
     );
 }
 
+#[tokio::test]
+async fn jcode_relay_preserves_only_failure_codes_and_http_status_without_replay() {
+    use llm::{ChatFailure, FailureCode, Status};
+
+    let request = json!({"model":MODEL, "stream":true,
+        "messages":[{"role":"user","content":"synthetic prompt"}]})
+    .to_string();
+    let limited = ChatFailure {
+        code: FailureCode::ModelRateLimited,
+        http_status: Some(429),
+    };
+    let disconnected = ChatFailure {
+        code: FailureCode::ModelConnectionFailed,
+        http_status: None,
+    };
+    let invalid = ChatFailure {
+        code: FailureCode::ModelStreamInvalid,
+        http_status: Some(200),
+    };
+    let interrupted = ChatFailure {
+        code: FailureCode::ModelResponseInterrupted,
+        http_status: Some(200),
+    };
+    let private_stream = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"content":KEY},"finish_reason":"stop"}]})
+    );
+    for (upstream, expected, health) in [
+        (Err(limited), limited, Status::Rejected),
+        (Err(disconnected), disconnected, Status::Unavailable),
+        (Ok(b"data: {".to_vec()), interrupted, Status::Unavailable),
+        (
+            Ok(private_stream.into_bytes()),
+            invalid,
+            Status::Unavailable,
+        ),
+    ] {
+        let trace = TurnTrace::default();
+        let captured = trace.scope(async { TurnTrace::current() }).await;
+        let chat = jcode::Chat::default();
+        chat.arm().unwrap();
+        assert!(chat.request(request.as_bytes(), MODEL, &[KEY]).is_some());
+        let result = jcode_response(&captured, &chat, upstream, &[KEY]);
+        assert_eq!(result, Err(health));
+        let (record, retry) = trace.failed(Duration::ZERO, &TurnError::Execution, "jcode", false);
+        let evidence = json!(record);
+        assert_eq!(evidence["code"], json!(expected.code));
+        assert_eq!(evidence["httpStatus"], json!(expected.http_status));
+        assert_eq!(evidence["toolCount"], 0);
+        assert_eq!(evidence["retrySafe"], false);
+        assert!(retry.is_none());
+        assert!(!evidence.to_string().contains(KEY));
+        assert!(!chat.confirmed());
+        assert!(chat.request(request.as_bytes(), MODEL, &[KEY]).is_none());
+    }
+}
+
 #[test]
 fn text_gate_rejects_tools_and_incomplete_or_credential_bearing_streams() {
     let text_request =

@@ -18,7 +18,7 @@ export type TopicPublish = {
   op: 'publish_topic'; id: string; text: string; visibility: 'public' | 'private' | 'unlisted';
   root_id?: string; reply_to?: string; mention?: string; key: string;
 };
-export type LocalModelRequest = { op: 'local_model' } | { op: 'check_local_model' } | {
+export type LocalModelRequest = { op: 'local_model' } | { op: 'check_local_model' } | { op: 'check_local_tools' } | {
   op: 'save_local_model'; settings: {
     model: string | null; manual: { format: ProviderFormat; base_url: string; key?: string | null } | null;
   };

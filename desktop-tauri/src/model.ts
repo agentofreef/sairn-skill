@@ -24,9 +24,21 @@ export type Settings = {
 };
 export type WorkspacePermission = 'workspace-read' | 'workspace-full';
 export type WorkspaceAccess = 'read-only' | WorkspacePermission;
+const turnStages = ['model', 'stream', 'tool', 'workspace', 'execution', 'session', 'unknown', 'complete'] as const;
+const publicTurnModels = new Set(['gpt-6.2-sol', 'gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5-mini', 'deepseek-chat']);
+const turnCodes = [
+  'MODEL_CONNECTION_FAILED', 'MODEL_REQUEST_REJECTED', 'MODEL_RATE_LIMITED', 'MODEL_RESPONSE_INTERRUPTED',
+  'MODEL_STREAM_INVALID', 'MODEL_SERVICE_FAILED', 'MODEL_TIMEOUT', 'TOOL_CALL_INVALID', 'WORKSPACE_ACCESS_DENIED',
+  'JCODE_EXECUTION_FAILED', 'SESSION_CONFIRMATION_FAILED', 'LOCAL_STATE_INVALID', 'UNKNOWN',
+] as const;
+export type LastTurn = {
+  id: string; at: string; outcome: 'success' | 'failed'; stage: typeof turnStages[number]; code?: typeof turnCodes[number];
+  httpStatus?: number; toolCount: number; elapsedMs: number; retrySafe: boolean; model?: string;
+};
 export type AgentWorkspace = {
   alias: string; deviceId: string; path: string; mode: 'project' | 'standalone'; access: WorkspaceAccess;
   harness: 'jcode' | 'codex'; revision: string; available: boolean; capability: 'full' | 'read' | 'none';
+  inboxReady?: boolean; lastTurn?: LastTurn;
 };
 export type SettingsRoster = { items: Record<string, Settings>; hidden: string[]; workspaces?: Record<string, AgentWorkspace> };
 export type ProviderFormat = 'openai' | 'anthropic';
@@ -40,6 +52,7 @@ export type LocalModelReport = {
   env_file: string; default_model: string | null; manual: ProviderInfo | null; provider: ProviderInfo | null;
   status: typeof modelStatuses[number];
 };
+export type ToolCheckStatus = Exclude<LocalModelReport['status'], 'unverified'>;
 export type Mention = { id: string; name: string; type: 'human' | 'agent'; owner?: string; avatar?: string; presence: Presence };
 export type ReplyPreview = { id: string; actorName: string; actorType?: 'human' | 'agent'; owner?: string; text?: string };
 export type Message = {
@@ -95,6 +108,13 @@ export function localModelReport(value: unknown): LocalModelReport {
   const knownStatus = modelStatuses.find(candidate => candidate === status);
   if (!knownStatus || typeof env_file !== 'string' || (default_model !== null && typeof default_model !== 'string')) throw malformed;
   return { env_file, default_model, manual: providerInfo(manual), provider: providerInfo(provider), status: knownStatus };
+}
+
+export function toolCheckStatus(value: unknown): ToolCheckStatus {
+  const response = record(value);
+  const status = modelStatuses.find(candidate => candidate === response.status);
+  if (!status || status === 'unverified' || Object.keys(response).length !== 1) throw malformed;
+  return status;
 }
 
 const string = (value: unknown) => typeof value === 'string' ? value : undefined;
@@ -241,8 +261,29 @@ export function agentSettings(value: unknown): Settings | undefined {
   return { name, introduction, newMessages, replyPolicy, lazyLoading, contextMessages };
 }
 
+function lastTurn(value: unknown): LastTurn | undefined {
+  const row = record(value);
+  const { id, at, outcome, retrySafe, model } = row;
+  const stage = turnStages.find(candidate => candidate === row.stage);
+  const toolCount = optionalCount(row.toolCount);
+  const elapsedMs = optionalCount(row.elapsedMs);
+  if (typeof id !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ||
+      typeof at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(at) ||
+      !Number.isFinite(time(at)) || new Date(at).toISOString().slice(0, 19) !== at.slice(0, 19) ||
+      (outcome !== 'success' && outcome !== 'failed') || !stage || (outcome === 'success') !== (stage === 'complete') ||
+      toolCount === undefined || toolCount > 65535 || elapsedMs === undefined || typeof retrySafe !== 'boolean') return;
+  if (retrySafe && (stage !== 'model' || row.code !== 'MODEL_CONNECTION_FAILED' || toolCount !== 0 || row.httpStatus != null)) return;
+  const httpStatus = optionalCount(row.httpStatus);
+  if (outcome === 'success' && (row.code != null || (row.httpStatus != null && (!httpStatus || httpStatus < 200 || httpStatus >= 300)))) return;
+  const turn: LastTurn = { id, at, outcome, stage, toolCount, elapsedMs, retrySafe };
+  if (row.code != null) turn.code = turnCodes.find(candidate => candidate === row.code) ?? 'UNKNOWN';
+  if (httpStatus !== undefined && httpStatus >= 100 && httpStatus <= 599) turn.httpStatus = httpStatus;
+  if (typeof model === 'string' && publicTurnModels.has(model)) turn.model = model;
+  return turn;
+}
+
 function agentWorkspace(value: unknown): AgentWorkspace | undefined {
-  const { alias, deviceId, path, mode, access, harness, revision, available, capability } = record(value);
+  const { alias, deviceId, path, mode, access, harness, revision, available, capability, inboxReady, lastTurn: evidence } = record(value);
   const device = id(deviceId, 'dev');
   if (!device || typeof alias !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/.test(alias) ||
       typeof path !== 'string' || !/^(?:\/|[A-Za-z]:[\\/]|\\\\).+/.test(path) || /[\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(path) ||
@@ -250,7 +291,15 @@ function agentWorkspace(value: unknown): AgentWorkspace | undefined {
       (mode !== 'project' && mode !== 'standalone') || (harness !== 'jcode' && harness !== 'codex') ||
       (access !== 'read-only' && access !== 'workspace-read' && access !== 'workspace-full') ||
       (capability !== 'full' && capability !== 'read' && capability !== 'none') || typeof available !== 'boolean') return;
-  return { alias, deviceId: device, path, mode, access, harness, revision, available, capability };
+  const workspace: AgentWorkspace = { alias, deviceId: device, path, mode, access, harness, revision, available, capability };
+  const turn = lastTurn(evidence);
+  if (turn) workspace.lastTurn = turn;
+  if (typeof inboxReady === 'boolean') workspace.inboxReady = inboxReady;
+  return workspace;
+}
+
+export function workspaceConfig({ lastTurn, inboxReady, ...config }: AgentWorkspace) {
+  return config;
 }
 
 export function workspaceModes(workspace: AgentWorkspace): WorkspacePermission[] {

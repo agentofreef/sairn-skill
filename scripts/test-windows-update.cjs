@@ -33,8 +33,11 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
   });
   const localAppData = 'C:\\Users\\Fixture Name\\AppData\\Local';
   const path = (...parts) => win32.join(localAppData, ...parts);
-  const local = file => typeof file === 'string' && file.startsWith(`${localAppData}\\`)
-    ? join(scratch, ...file.slice(localAppData.length + 1).split('\\')) : file;
+  function local(file) {
+    if (file === localAppData) return scratch;
+    return typeof file === 'string' && file.startsWith(`${localAppData}\\`)
+      ? join(scratch, ...file.slice(localAppData.length + 1).split('\\')) : file;
+  }
   for (const method of ['mkdirSync', 'lstatSync', 'statSync', 'readFileSync', 'writeFileSync', 'renameSync', 'rmSync']) {
     const original = fs[method];
     t.mock.method(fs, method, (file, ...args) => original(local(file), ...(method === 'renameSync' ? [local(args[0])] : args)));
@@ -231,7 +234,7 @@ function fixture(t, { running = true, same = false, stockInstalled = same, witho
         return { version, desktopPins: config.pinnedDesktop };
       } };
     },
-    stageRelease(_, plan, options) {
+    async stageRelease(_, plan, options) {
       checks.stages++;
       stageOptions.push(options);
       if (config.stageError) throw config.stageError;
