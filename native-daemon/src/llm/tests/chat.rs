@@ -189,7 +189,53 @@ fn sse(message: Value) -> String {
 }
 
 #[test]
-fn workspace_answer_matches_probe_and_preserves_text_and_usage() {
+fn chat_preserves_raw_tool_frames_with_fragmented_arguments() {
+    let first = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call.1","type":"function",
+        "function":{"name":"read_file","arguments":r#"{"path":"sam"#}
+    }]},"finish_reason":null}]});
+    let last = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"function":{"arguments":r#"ple.txt"}"#}
+    }]},"finish_reason":"tool_calls"}]});
+    let raw = format!("data:  {first}\r\n\r\ndata:{last}\r\n\r\ndata: [DONE]\r\n\r\n");
+    assert_eq!(
+        tool_stream::chat(raw.as_bytes(), &[], false),
+        Ok((raw.as_str(), true))
+    );
+    assert_eq!(
+        tool_stream::chat(raw.as_bytes(), &["sample.txt"], false),
+        Err(FailureCode::ModelStreamInvalid)
+    );
+}
+
+#[test]
+fn chat_requires_tool_finish_to_match_nonempty_call_deltas() {
+    let calls = sse(call());
+    let no_calls = sse(answer()).replace(
+        r#""finish_reason":"stop""#,
+        r#""finish_reason":"tool_calls""#,
+    );
+    assert_eq!(
+        tool_stream::chat(calls.as_bytes(), &[], false),
+        Ok((calls.as_str(), true))
+    );
+    for raw in [
+        calls.replace(
+            r#""finish_reason":"tool_calls""#,
+            r#""finish_reason":"stop""#,
+        ),
+        no_calls.replace(r#""delta":{}"#, r#""delta":{"tool_calls":[]}"#),
+        no_calls,
+    ] {
+        assert_eq!(
+            tool_stream::chat(raw.as_bytes(), &[], false),
+            Err(FailureCode::ToolCallInvalid)
+        );
+    }
+}
+
+#[test]
+fn probe_answer_accepts_empty_tool_arrays_but_text_only_chat_rejects_them() {
     let first = json!({"choices":[{"index":0,"delta":{
         "role":"assistant","content":"sample.","reasoning_content":"checking"
     },"finish_reason":null}]});
@@ -211,20 +257,15 @@ fn workspace_answer_matches_probe_and_preserves_text_and_usage() {
             tool_stream::chat(data.as_bytes(), &[key], true),
             Err(FailureCode::ToolCallInvalid)
         );
-        let answer = tool_stream::workspace_answer(data.into_bytes()).unwrap();
         assert_eq!(
-            tool_stream::chat(&answer, &[key], true),
-            Ok((expected.as_str(), false))
-        );
-        assert_eq!(
-            tool_stream::workspace_answer(answer).unwrap(),
-            expected.as_bytes()
+            tool_stream::chat(data.as_bytes(), &[key], false),
+            Ok((data.as_str(), false))
         );
     }
 }
 
 #[test]
-fn workspace_answer_never_hides_calls_or_invalid_fields() {
+fn probe_answer_rejects_calls_and_invalid_fields() {
     let text = sse(answer());
     let calls = sse(call());
     let with_delta = |delta: &str| text.replace(r#""delta":{}"#, &format!(r#""delta":{delta}"#));
@@ -247,7 +288,6 @@ fn workspace_answer_never_hides_calls_or_invalid_fields() {
         ),
     ] {
         assert!(tool_stream::probe_answer(data.as_bytes(), "fixture-private-key").is_none());
-        assert!(tool_stream::workspace_answer(data.into_bytes()).is_err());
     }
 }
 

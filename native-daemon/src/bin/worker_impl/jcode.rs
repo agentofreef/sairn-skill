@@ -157,12 +157,8 @@ pub(crate) use chat::Chat;
 #[path = "jcode/windows.rs"]
 mod windows;
 
-#[cfg(any(
-    all(windows, target_pointer_width = "64", feature = "native-worker"),
-    all(test, target_os = "macos")
-))]
-#[path = "jcode/workspace_tools.rs"]
-mod workspace_tools;
+#[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
+pub(crate) use windows::exec::bridge;
 
 #[cfg(target_os = "macos")]
 #[path = "jcode/bridge.rs"]

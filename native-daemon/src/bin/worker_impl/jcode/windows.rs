@@ -31,6 +31,8 @@ use std::{
 use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, sync::watch, time::timeout};
 use uuid::Uuid;
 
+#[path = "windows_exec.rs"]
+pub(crate) mod exec;
 #[path = "windows_relay.rs"]
 mod relay;
 #[path = "windows_tools.rs"]
@@ -424,11 +426,19 @@ impl SavedSession {
             || self.journal.iter().any(|line| private_json(line, &[key]))
     }
 
-    fn confirms(&self, prompt: &str, response: &str) -> bool {
+    fn confirms(&self, prompt: &str, response: &str, audit: &exec::Audit) -> bool {
+        if !audit.complete()
+            || audit
+                .session
+                .as_deref()
+                .is_some_and(|id| Some(id) != self.id())
+        {
+            return false;
+        }
         let Some(base) = self.snapshot["messages"].as_array() else {
             return false;
         };
-        let mut messages = base
+        let messages = base
             .iter()
             .chain(
                 self.journal
@@ -436,25 +446,75 @@ impl SavedSession {
                     .flat_map(|line| line["append_messages"].as_array().into_iter().flatten()),
             )
             .filter(|message| message["display_role"].is_null());
-        let mut previous = None;
-        let mut latest = messages.next();
+        let mut started = false;
+        let mut finished = false;
+        let mut pending = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
         for message in messages {
-            previous = latest;
-            latest = Some(message);
+            let Some(blocks) = message["content"].as_array() else {
+                return false;
+            };
+            if !started {
+                started = message["role"] == "user"
+                    && matches!(blocks.as_slice(), [block] if block["type"] == "text" && block["text"] == prompt);
+                continue;
+            }
+            if finished || blocks.is_empty() {
+                return false;
+            }
+            match message["role"].as_str() {
+                Some("assistant") if pending.is_empty() => {
+                    let mut text = String::new();
+                    for block in blocks {
+                        match block["type"].as_str() {
+                            Some("text") => {
+                                text.push_str(block["text"].as_str().unwrap_or_default())
+                            }
+                            Some("tool_use") => {
+                                let (Some(id), Some(name)) =
+                                    (block["id"].as_str(), block["name"].as_str())
+                                else {
+                                    return false;
+                                };
+                                if id.is_empty() || name.is_empty() || !seen.insert(id) {
+                                    return false;
+                                }
+                                pending.insert(id, name);
+                            }
+                            Some(
+                                "reasoning" | "reasoning_trace" | "anthropic_thinking"
+                                | "open_ai_reasoning",
+                            ) => (),
+                            _ => return false,
+                        }
+                    }
+                    if pending.is_empty() {
+                        if text.trim() != response.trim() {
+                            return false;
+                        }
+                        finished = true;
+                    }
+                }
+                Some("user") => {
+                    for block in blocks {
+                        let Some(id) = block["tool_use_id"].as_str() else {
+                            return false;
+                        };
+                        let Some(name) = pending.remove(id) else {
+                            return false;
+                        };
+                        if block["type"] != "tool_result"
+                            || !block["content"].is_string()
+                            || !audit.confirms(id, name, block["is_error"] == true)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
         }
-        let matches = |message: &Value, role: &str, expected: &str| {
-            message["role"] == role
-                && message["content"].as_array().is_some_and(|blocks| {
-                    let text: String = blocks
-                        .iter()
-                        .filter(|block| block["type"] == "text")
-                        .filter_map(|block| block["text"].as_str())
-                        .collect();
-                    text.trim() == expected.trim()
-                })
-        };
-        previous.is_some_and(|message| matches(message, "user", prompt))
-            && latest.is_some_and(|message| matches(message, "assistant", response))
+        finished && audit.calls.keys().all(|id| seen.contains(id.as_str()))
     }
 }
 
@@ -588,6 +648,7 @@ fn command(
     previous: Option<&str>,
     relay_authority: &str,
     prompt_id: Uuid,
+    names: &[&str],
 ) -> Result<Command, TurnError> {
     let system = ipc::windows::system_dir().map_err(|_| TurnError::Isolation)?;
     let proxy = format!("http://{relay_authority}");
@@ -644,6 +705,15 @@ fn command(
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         command.env(name, &proxy);
     }
+    if !names.is_empty() {
+        let directory = binary.parent().ok_or(TurnError::Isolation)?;
+        let search = std::env::join_paths([directory, &system.join("System32")])
+            .map_err(|_| TurnError::Isolation)?;
+        command
+            .env("PATH", search)
+            .arg("--tools")
+            .arg(names.join(","));
+    }
     if let Some(previous) = previous {
         command.args(["--resume", previous]);
     }
@@ -659,6 +729,44 @@ struct Report {
     provider: String,
     model: String,
     text: String,
+}
+
+fn install_image(source: Binary, binary: &Path) -> Result<File, TurnError> {
+    {
+        let mut image = create_private_file(binary).map_err(|_| TurnError::Isolation)?;
+        let count = io::copy(&mut source.file.take(BINARY_CAP + 1), &mut image)
+            .map_err(|_| TurnError::Isolation)?;
+        if count > BINARY_CAP {
+            return Err(TurnError::JcodeStockRequired);
+        }
+        image.sync_all().map_err(|_| TurnError::Isolation)?;
+    }
+    if let Some(zone) = source.zone {
+        write_zone_mark(binary, &zone)?;
+        if read_zone_mark(binary)?.as_deref() != Some(zone.as_slice()) {
+            return Err(TurnError::Isolation);
+        }
+    }
+    let executable = open_binary(binary)?;
+    verify_binary(&executable)?;
+    Ok(executable)
+}
+
+fn write_profile(
+    home: &Path,
+    address: &str,
+    capability: &str,
+    model: &str,
+) -> Result<(), TurnError> {
+    write_private(
+        &home.join("config.toml"),
+        format!(
+            "[features]\nmemory = false\nswarm = false\n\n[tools]\nauto_background_timeout_ms = 0\ncodemode = false\n\n[providers.{PROFILE}]\n\
+         type = \"openai-compatible\"\nauth = \"none\"\nrequires_api_key = false\n\
+         base_url = \"http://{address}/{capability}/v1\"\ndefault_model = \"{model}\"\n"
+        )
+        .as_bytes(),
+    )
 }
 
 async fn execute(
@@ -683,23 +791,21 @@ async fn execute(
         Scratch::guarded(&sessions)?,
     ];
     SavedSession::check_default_owner(&sessions)?;
-    {
-        let mut image = create_private_file(&binary).map_err(|_| TurnError::Isolation)?;
-        let count = io::copy(&mut source.file.take(BINARY_CAP + 1), &mut image)
-            .map_err(|_| TurnError::Isolation)?;
-        if count > BINARY_CAP {
-            return Err(TurnError::JcodeStockRequired);
-        }
-        image.sync_all().map_err(|_| TurnError::Isolation)?;
-    }
-    if let Some(zone) = source.zone {
-        write_zone_mark(&binary, &zone)?;
-        if read_zone_mark(&binary)?.as_deref() != Some(zone.as_slice()) {
-            return Err(TurnError::Isolation);
-        }
-    }
-    let executable = open_binary(&binary)?;
-    verify_binary(&executable)?;
+    let executable = install_image(source, &binary)?;
+    let allowed = exec::allowed(
+        tools
+            .as_ref()
+            .map_or(WorkspaceAccess::None, |workspace| workspace.access),
+    );
+    let _bridge = if allowed.is_empty() {
+        None
+    } else {
+        let bridge = exec::install(scratch).map_err(|_| TurnError::ToolUnavailable)?;
+        exec::verify(&binary, scratch, allowed)
+            .await
+            .map_err(|_| TurnError::ToolUnavailable)?;
+        Some(bridge)
+    };
     let mut prompts = previous
         .as_mut()
         .map(|saved| std::mem::take(&mut saved.prompts))
@@ -719,16 +825,7 @@ async fn execute(
         return Err(TurnError::Relay);
     }
     let capability = Uuid::new_v4().simple().to_string();
-    write_private(
-        &home.join("config.toml"),
-        format!(
-            "[features]\nmemory = false\nswarm = false\n\n[providers.{PROFILE}]\n\
-         type = \"openai-compatible\"\nauth = \"none\"\nrequires_api_key = false\n\
-         base_url = \"http://{address}/{capability}/v1\"\ndefault_model = \"{}\"\n",
-            provider.model
-        )
-        .as_bytes(),
-    )?;
+    write_profile(&home, &address.to_string(), &capability, &provider.model)?;
 
     let mut command = command(
         &binary,
@@ -738,8 +835,17 @@ async fn execute(
         turn.previous,
         &address.to_string(),
         prompt_id,
+        allowed,
     )?;
-    let chat = Arc::new(Chat::text_only());
+    let endpoint = tools
+        .as_ref()
+        .map(|_| exec::Endpoint::bind(&runtime, &mut command))
+        .transpose()?;
+    let chat = Arc::new(if tools.is_some() {
+        Chat::default()
+    } else {
+        Chat::text_only()
+    });
     chat.arm()?;
     before_launch()?;
     let mut child = spawn_job(&mut command).map_err(|_| TurnError::Isolation)?;
@@ -753,13 +859,17 @@ async fn execute(
         pid,
         chat: chat.clone(),
         prompts: Arc::clone(&prompts),
-        tools,
+        allowed,
         provider: provider.clone(),
         cancel: cancelled,
     })
     .router()?;
+    let verify = child.pipe_verifier().map_err(|_| TurnError::Isolation)?;
+    let mut audit = exec::Audit::default();
+    audit.session = turn.previous.map(str::to_owned);
     let result = timeout(TURN_TIMEOUT, async { tokio::select! {
         biased;
+        status = audit.serve(endpoint, verify, tools.as_ref(), &binary, &provider.key, &chat) => Err(status.err().unwrap_or(TurnError::Isolation)),
         output = async {
             let collect = async {
                 let mut bytes = Vec::new();
@@ -806,7 +916,7 @@ async fn execute(
         return Err(TurnError::Execution);
     }
     let mut session = SavedSession::load(&sessions, &report.session_id, &provider.key)?;
-    if !session.confirms(&reference(prompt_id), &report.text) {
+    if !session.confirms(&reference(prompt_id), &report.text, &audit) {
         return Err(TurnError::InvalidSession);
     }
     session.prompts = Arc::unwrap_or_clone(prompts);
@@ -855,9 +965,9 @@ pub(super) async fn run(
             }
             scope.workspace_mode = Some(
                 if access == WorkspaceAccess::Full {
-                    "workspace-full"
+                    "native-workspace-full"
                 } else {
-                    "workspace-read"
+                    "native-workspace-read"
                 }
                 .to_owned(),
             );

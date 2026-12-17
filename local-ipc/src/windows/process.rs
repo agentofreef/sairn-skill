@@ -35,14 +35,15 @@ use windows_sys::{
             IO::IO_STATUS_BLOCK,
             Ioctl::FILE_DEVICE_NAMED_PIPE,
             JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, TerminateJobObject,
+                AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
             },
-            Pipes::PeekNamedPipe,
+            Pipes::{GetNamedPipeClientProcessId, PeekNamedPipe},
             Threading::{
                 CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessIdOfThread,
-                OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+                OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
+                THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
             },
         },
     },
@@ -170,6 +171,26 @@ impl DerefMut for JobChild {
 }
 
 impl JobChild {
+    pub fn pipe_verifier(&self) -> io::Result<impl Fn(&super::NamedPipeServer) -> bool + use<>> {
+        let job = self.job.try_clone()?;
+        Ok(move |pipe: &super::NamedPipeServer| {
+            let mut pid = 0;
+            if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+                return false;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let mut member = 0;
+            unsafe {
+                IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) != 0
+                    && member != 0
+            }
+        })
+    }
+
     pub fn terminate_job(&mut self) -> io::Result<()> {
         terminate(&self.job)
     }

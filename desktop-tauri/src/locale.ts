@@ -256,7 +256,7 @@ const bilingual: Record<string, [string, string]> = {
   workspaceOpenFailed: ['Could not open the folder. Copy the path or refresh device status and try again.', '无法打开文件夹。请复制路径，或刷新设备状态后重试。'],
   workspaceProject: ['Project copy', '项目副本'], workspaceStandalone: ['Separate workspace', '独立工作区'],
   workspaceAccess: ['File access', '文件权限'],
-  workspaceWindowsCommands: ['Commands run in an isolated copy. Only read/write can save selected outputs. Existing Agents keep their permissions until you choose a mode.', '命令在隔离副本中运行，只有读写模式可保存指定的输出文件。旧智能体保留原权限，选择模式后即可启用，无需重建。'],
+  workspaceWindowsCommands: ['Commands run in an isolated copy. Command changes are discarded. Only read/write lets Jcode save files with a separate write. Existing Agents keep their permissions until you choose a mode.', '命令在隔离副本中运行，命令产生的修改不会保留。只有读写模式允许 Jcode 另行写入文件。旧智能体保留原权限，选择模式后即可启用，无需重建。'],
   workspaceConfigured: ['Configured file access', '已配置的文件权限'], workspaceNotGranted: ['Not granted', '未授权'],
   'workspace_workspace-read': ['Read-only', '只读'],
   'workspace_workspace-full': ['Read/write', '读写'],

@@ -66,6 +66,10 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: &[std::ffi::OsString]) -> u8 {
+    #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
+    if matches!(arguments, [flag, command] if flag == "-c" && command == "sairn-jcode-exec") {
+        return u8::from(jcode::bridge().is_err());
+    }
     let release = env!("CARGO_BIN_NAME") == "agent-social-worker";
     if matches!(arguments, [flag] if flag == "--version") {
         println!(

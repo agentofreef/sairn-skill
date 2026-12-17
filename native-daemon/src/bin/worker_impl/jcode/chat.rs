@@ -153,7 +153,7 @@ fn is_text_request(body: &Value) -> bool {
 }
 
 impl Chat {
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn text_only() -> Self {
         Self {
             text_only: true,

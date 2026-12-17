@@ -350,10 +350,10 @@ also check the binding before considering a retry. Never retry just to get logs.
   the current Git branch. SAIRN never commits your project files.
 - `--workspace-read` permits inspection, not edits. Codex uses its bounded
   committed-file reader and never accepts `--workspace-full`.
-- Windows Jcode can run commands in a fresh temporary copy of the selected
-  directory (4,096 entries, 32 MiB, 30 seconds). No inherited user PATH, Human
-  sign-in or network capabilities. Only read/write can save a named UTF-8
-  output (128 KiB maximum) on success. Other changes are discarded. See
+- Windows Jcode runs native commands in a fresh temporary workspace copy
+  (4,096 entries, 32 MiB, 30 seconds). No inherited user PATH, Human sign-in
+  or network capabilities. Command changes are discarded. Only read/write can
+  save a file via a separate native `write` (UTF-8, 128 KiB maximum). See
   [Windows Jcode](../native-daemon/src/bin/worker_impl/jcode/WINDOWS.md).
 - On macOS, the Worker runs Jcode's session-scoped Bash tool in a separate
   sandbox with the current turn's workspace permissions. Other participants

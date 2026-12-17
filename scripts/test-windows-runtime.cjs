@@ -134,7 +134,7 @@ async function main() {
       assert.ok(body.stream);
       const tools = (body.tools || []).map(tool => tool.function.name).sort();
       assert.deepEqual(tools, current.sender !== owner ? [] : permission === 'workspace-full'
-        ? ['list_files', 'read_file', 'run_cli', 'write_file'] : ['list_files', 'read_file', 'run_cli']);
+        ? ['agentgrep', 'bash', 'read', 'write'] : ['agentgrep', 'bash', 'read']);
       const last = body.messages.at(-1);
       const requestMessage = body.messages.findLast(message => message.role === 'user');
       const text = typeof requestMessage.content === 'string' ? requestMessage.content : requestMessage.content.map(part => part.text).join('');
@@ -154,15 +154,18 @@ async function main() {
         .some(marker => commandLine.includes(marker)), 'Private message or credential on command line');
       let tool;
       if (current === turns[0]) {
-        const inspect = (id, path, name = 'read_file') => ({ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify({ path }) } });
+        const inspect = (id, file) => ({ index: 0, id, type: 'function', function: {
+          name: file ? 'read' : 'agentgrep',
+          arguments: JSON.stringify(file ? { file_path: file } : { mode: 'find', path: '.', paths_only: true }),
+        } });
         if (last.role === 'user') {
-          tool = inspect('list_root', '.', 'list_files');
+          tool = inspect('list_root');
         } else if (last.tool_call_id === 'list_root') {
-          const { entries } = JSON.parse(last.content);
+          const entries = last.content.replaceAll('\\', '/');
           assert.ok(entries.includes('Agent.md'));
           assert.equal(entries.includes('README.md'), mode === 'project');
-          assert.equal(entries.includes('src/'), mode === 'project');
-          assert.ok(!entries.some(name => ['untouched.txt', '.env', '.git/', 'credentials.json'].includes(name)));
+          assert.equal(entries.includes('src/main.js'), mode === 'project');
+          assert.ok(!['untouched.txt', '.env', '.git/', 'credentials.json'].some(name => entries.includes(name)));
           tool = inspect('read_guide', 'Agent.md');
         } else if (last.tool_call_id === 'read_guide') {
           assert.ok(last.content.includes(description));

@@ -338,6 +338,7 @@ fn argv_contains_only_fixed_flags_the_session_id_and_an_opaque_reference() {
         Some("session-1"),
         "127.0.0.1:4088",
         prompt_id,
+        &[],
     )
     .unwrap();
     let command = child.as_std();
@@ -401,206 +402,6 @@ fn text_only_relay_never_admits_tool_definitions_or_finishes() {
     assert!(!chat.confirmed());
 }
 
-#[test]
-#[ignore = "requires a standard user without elevated directory access"]
-fn batch_checks_listing_permission_not_just_traversal() {
-    use crate::jcode::workspace_tools::Action;
-    use agent_social_runtime::llm::FailureCode::WorkspaceAccessDenied;
-
-    let layout = Layout::new();
-    let workspace = tools::Workspace {
-        root: Arc::new(CheckedWorkspace::open(&layout.checkout).unwrap()),
-        access: WorkspaceAccess::Read,
-        scratch: layout.state.clone(),
-    };
-    fs::write(layout.checkout.join("guide.txt"), "fixture").unwrap();
-    let restricted = layout.checkout.join("no-list");
-    fs::create_dir(&restricted).unwrap();
-    assert!(
-        std::process::Command::new("icacls.exe")
-            .current_dir(&layout.checkout)
-            .args(["no-list", "/deny", "*S-1-1-0:(RD)"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(hold_ntfs_dir(&restricted).is_ok());
-    assert_eq!(
-        restricted.read_dir().unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    let result = workspace.check_batch(&[
-        (
-            "first".into(),
-            Action::ReadFile {
-                path: "guide.txt".into(),
-            },
-        ),
-        (
-            "second".into(),
-            Action::ListFiles {
-                path: "no-list".into(),
-            },
-        ),
-    ]);
-    fs::remove_dir(restricted).unwrap();
-    assert_eq!(result, Err(WorkspaceAccessDenied));
-}
-
-#[tokio::test]
-async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_escapes() {
-    use crate::jcode::workspace_tools::Action;
-    use agent_social_runtime::llm::FailureCode::WorkspaceAccessDenied;
-    let layout = Layout::new();
-    let mut workspace = tools::Workspace {
-        root: Arc::new(CheckedWorkspace::open(&layout.checkout).unwrap()),
-        access: WorkspaceAccess::Read,
-        scratch: layout.state.clone(),
-    };
-    fs::write(layout.checkout.join("source.txt"), "readable").unwrap();
-    fs::write(layout.checkout.join(".git"), "private git metadata").unwrap();
-    let run = |out: bool| Action::RunCli {
-        command: "type source.txt > result.txt && type result.txt".into(),
-        directory: None,
-        output: out.then(|| "result.txt".to_owned()),
-    };
-    let save = |path: &str| Action::WriteFile {
-        path: path.into(),
-        content: "new text".into(),
-    };
-    assert_eq!(
-        workspace.invoke(save("source.txt"), &[]).await,
-        Err(WorkspaceAccessDenied)
-    );
-    assert_eq!(
-        workspace.invoke(run(true), &[]).await,
-        Err(WorkspaceAccessDenied)
-    );
-    let result = workspace.invoke(run(false), &[]).await.unwrap();
-    assert_eq!(result["exit_code"], 0, "{result}");
-    assert_eq!(result["output"], "readable");
-    assert!(!layout.checkout.join("result.txt").exists());
-    fs::write(layout.checkout.join("ignored.txt"), "do-not-copy").unwrap();
-    fs::write(layout.checkout.join("private.env"), "fixture").unwrap();
-    let listing = workspace
-        .invoke(Action::ListFiles { path: ".".into() }, &[])
-        .await
-        .unwrap();
-    assert_eq!(listing["entries"], json!(["ignored.txt", "source.txt"]));
-    let result = workspace
-        .invoke(
-            Action::RunCli {
-                command: "for %F in (*) do @echo %F".into(),
-                directory: None,
-                output: None,
-            },
-            &["do-not-copy"],
-        )
-        .await
-        .unwrap();
-    assert_eq!(result["exit_code"], 0, "{result}");
-    let visible = result["output"].as_str().unwrap();
-    assert!(visible.contains("source.txt"), "{result}");
-    for omitted in [".git", "ignored.txt", "private.env"] {
-        assert!(!visible.contains(omitted));
-    }
-    workspace.access = WorkspaceAccess::Full;
-    let failed = workspace
-        .invoke(
-            Action::RunCli {
-                command: "echo not-saved > result.txt & exit /b 9".into(),
-                directory: None,
-                output: Some("result.txt".into()),
-            },
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(failed["exit_code"], 9);
-    assert!(!layout.checkout.join("result.txt").exists());
-    let result = workspace.invoke(run(true), &[]).await.unwrap();
-    assert_eq!(result["saved"], "result.txt", "{result}");
-    assert_eq!(
-        fs::read(layout.checkout.join("result.txt")).unwrap(),
-        b"readable"
-    );
-    assert_eq!(
-        workspace
-            .invoke(save("folder/文件.txt"), &[])
-            .await
-            .unwrap()["bytes"],
-        8
-    );
-    assert_eq!(
-        workspace.invoke(save("source.txt"), &[]).await.unwrap()["bytes"],
-        8
-    );
-    let outside = layout.repo.join("owner.txt");
-    fs::write(&outside, "sensitive").unwrap();
-    fs::hard_link(&outside, layout.checkout.join("linked.txt")).unwrap();
-    let junction = layout.checkout.join("junction");
-    let dos = |path: &Path| {
-        path.to_str()
-            .unwrap()
-            .trim_start_matches(r"\\?\")
-            .to_owned()
-    };
-    assert!(
-        std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/j"])
-            .arg(dos(&junction))
-            .arg(dos(&layout.repo))
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    for path in [
-        "../escape",
-        r"a\..\escape",
-        r"C:\escape",
-        r"\\host\share\file",
-        ".git",
-        ".GiT/config",
-        "GIT~1",
-        ".env",
-        "NUL.txt",
-        "source.txt:stream",
-        "linked.txt",
-        "junction/owner.txt",
-    ] {
-        let read = || Action::ReadFile { path: path.into() };
-        let batch = [
-            ("list".into(), Action::ListFiles { path: ".".into() }),
-            ("read".into(), read()),
-        ];
-        assert_eq!(
-            workspace.check_batch(&batch),
-            Err(WorkspaceAccessDenied),
-            "{path}"
-        );
-        assert_eq!(
-            workspace.invoke(save(path), &[]).await,
-            Err(WorkspaceAccessDenied),
-            "{path}"
-        );
-        assert_eq!(
-            workspace.invoke(read(), &[]).await,
-            Err(WorkspaceAccessDenied),
-            "{path}"
-        );
-    }
-    assert_eq!(fs::read(&outside).unwrap(), b"sensitive");
-    fs::remove_dir(junction).unwrap();
-    workspace.access = WorkspaceAccess::None;
-    assert_eq!(
-        workspace.invoke(run(false), &[]).await,
-        Err(WorkspaceAccessDenied)
-    );
-    layout.check_clean();
-}
-
 #[tokio::test]
 async fn unsafe_default_session_owner_fails_before_launch_or_binding_invalidation() {
     let layout = Layout::new();
@@ -628,6 +429,67 @@ async fn unsafe_default_session_owner_fails_before_launch_or_binding_invalidatio
 const GUIDE_README: &str = "MoonCove and PineMint. Start with FieldMap.md.";
 const GUIDE_MAP: &str = "MoonCove routes messages. PineMint stores them.";
 
+#[tokio::test]
+#[ignore = "requires a candidate Worker executable and a standard Windows user"]
+async fn incompatible_executable_cannot_receive_workspace_traffic_or_trigger_a_fallback() {
+    let layout = Layout::new();
+    let incompatible = std::env::var_os("SAIRN_TEST_WORKER_WINDOWS").unwrap();
+    fs::copy(incompatible, &layout.binary).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    write_private(&layout.provider, config(&base, FIXTURE_KEY).as_bytes()).unwrap();
+    let trace = TurnTrace::default();
+    let run = crate::jcode::run(
+        layout.turn("do not forward this", None),
+        WorkspaceAccess::Full,
+        &layout.runtime,
+        &layout.repo,
+        true,
+    );
+    let error = tokio::select! {
+        _ = listener.accept() => panic!("provider contacted during preflight"),
+        result = trace.scope(run) => result.unwrap_err(),
+    };
+    assert_eq!(error, TurnError::ToolUnavailable);
+    assert_eq!(trace.tool_count(), 0);
+    assert_eq!(fs::read_dir(&layout.checkout).unwrap().count(), 0);
+    layout.check_clean();
+}
+
+#[tokio::test]
+#[ignore = "requires an official Jcode executable and a standard Windows user"]
+async fn upstream_jcode_sandbox_cannot_read_owner_or_inherit_credentials() {
+    use agent_social_local_ipc::windows::CommandSandbox;
+    let (layout, _listener) = guide_fixture().await;
+    let scratch = Scratch::new(&layout.state).unwrap();
+    let binary = scratch.path.join("jcode.exe");
+    let image = install_image(
+        Binary {
+            file: open_binary(&layout.binary).unwrap(),
+            zone: None,
+        },
+        &binary,
+    )
+    .unwrap();
+    let outside = scratch.path.join("owner.txt");
+    write_private(&outside, b"OWNER_SENTINEL").unwrap();
+    let sandbox = CommandSandbox::new(&scratch.path).unwrap();
+    fs::write(sandbox.path().join("inside.txt"), "ALLOW_SENTINEL").unwrap();
+    let frame = json!({"type":"call", "id":1, "session_id":"session_test", "message_id":"one", "tool_call_id":"cli", "name":"bash", "working_dir":".", "input":{"command":"type ..\\..\\owner.txt & type inside.txt & if defined SAIRN_EXEC_NONCE echo LEAK"}});
+    let response = sandbox
+        .jcode(&binary, &serde_json::to_vec(&frame).unwrap())
+        .await
+        .unwrap();
+    let result: Value = serde_json::from_slice(&response).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    let text = result["output"].as_str().unwrap();
+    assert!(!text.contains("OWNER_SENTINEL") && !text.contains("LEAK"));
+    assert!(text.contains("ALLOW_SENTINEL"), "{result}");
+    drop(sandbox);
+    drop(image);
+    scratch.close().unwrap();
+}
+
 async fn guide_fixture() -> (Layout, TcpListener) {
     let layout = Layout::new();
     let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
@@ -642,43 +504,50 @@ async fn guide_fixture() -> (Layout, TcpListener) {
 }
 
 #[tokio::test]
-#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
-async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() {
+#[ignore = "requires the candidate Worker and installed Jcode as a standard user"]
+async fn upstream_jcode_native_read_guide_resumes_and_rejects_interruption() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (layout, listener) = guide_fixture().await;
+    fs::write(layout.checkout.join("FieldMap.md"), GUIDE_MAP).unwrap();
+    fs::write(layout.checkout.join(".env"), "CHECKOUT_PRIVATE").unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&requests);
     let provider = tokio::spawn(async move {
         let app = Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
             let index = count.fetch_add(1, Ordering::SeqCst);
             async move {
-                assert_eq!(body["parallel_tool_calls"], false);
-                assert!(!body["tools"].to_string().contains("write_file"));
+                assert!(exec::exact_tools(body.to_string().as_bytes(), exec::allowed(WorkspaceAccess::Read)));
+                assert!(!body.to_string().contains("sairn-prompt-ref-"));
+                assert!(!body.to_string().contains("CHECKOUT_PRIVATE"));
                 let last = body["messages"].as_array().unwrap().last().unwrap();
-                let result = last["content"].as_str().unwrap();
-                let call = |id: &str, name: &str, path: &str| {
+                let result = last["content"].as_str().unwrap_or_default();
+                let call = |id: &str, name: &str, input: Value| {
                     let frame = |delta: Value, reason: Value| format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]}));
-                    let mut stream = frame(json!({"tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":""}}]}),Value::Null);
-                    for fragment in ["{\"", "path", "\":\"", path, "\"}"] {
-                        stream.push_str(&frame(json!({"tool_calls":[{"index":0,"function":{"arguments":fragment}}]}),Value::Null));
+                    let mut stream = frame(json!({"role":"assistant","tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":""}}]}),Value::Null);
+                    for fragment in input.to_string().as_bytes().chunks(5) {
+                        stream.push_str(&frame(json!({"tool_calls":[{"index":0,"function":{"arguments":std::str::from_utf8(fragment).unwrap()}}]}),Value::Null));
                     }
                     stream + &frame(json!({}),json!("tool_calls")) + "data: [DONE]\n\n"
                 };
                 let payload = match index {
-                    0 | 3 => call("call_ls", "list_files", "."),
-                    1 if last["tool_call_id"] == "call_ls" && result.contains("README.md") => call("call_read", "read_file", "README.md"),
-                    2 if last["tool_call_id"] == "call_read" && result.contains("MoonCove and PineMint") => event(json!({"role":"assistant","content":"MoonCove 和 PineMint，先读 FieldMap.md。"}),"stop"),
-                    4 if last["tool_call_id"] == "call_ls" => event(json!({"content":"incomplete"}),"stop").replace("data: [DONE]", ""),
-                    _ => panic!("unexpected request {index}"),
+                    0 => call("list", "agentgrep", json!({"mode":"find","path":".","query":"*.md"})),
+                    1 if last["tool_call_id"] == "list" && result.contains("README.md") => call("read", "read", json!({"file_path":"README.md"})),
+                    2 if last["tool_call_id"] == "read" && result.contains(GUIDE_README) => event(json!({"role":"assistant","content":"先读 FieldMap.md。"}),"stop"),
+                    3 if body["messages"].to_string().contains(GUIDE_README) && result.contains("如何实现") => call("missing", "read", json!({})),
+                    4 if last["tool_call_id"] == "missing" && result.contains("file_path") => call("map", "read", json!({"file_path":"FieldMap.md"})),
+                    5 if last["tool_call_id"] == "map" && result.contains(GUIDE_MAP) => event(json!({"role":"assistant","content":"MoonCove 路由，PineMint 存储。"}),"stop"),
+                    6 => call("again", "read", json!({"file_path":"FieldMap.md"})),
+                    7 if last["tool_call_id"] == "again" => event(json!({"content":"incomplete"}),"stop").replace("data: [DONE]", ""),
+                    _ => panic!("unexpected request {index}: {last}"),
                 };
                 ([(header::CONTENT_TYPE,"text/event-stream")],payload)
             }
         }));
         axum::serve(listener, app).await.unwrap();
     });
-    let run = || {
+    let run = |prompt, previous| {
         crate::jcode::run(
-            layout.turn("示例项目有哪些组件？先读哪份文档？", None),
+            layout.turn(prompt, previous),
             WorkspaceAccess::Read,
             &layout.runtime,
             &layout.repo,
@@ -686,211 +555,99 @@ async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() 
         )
     };
     let trace = TurnTrace::default();
-    let first = trace.scope(run()).await.unwrap();
-    assert_eq!(
-        first.text.trim(),
-        "MoonCove 和 PineMint，先读 FieldMap.md。"
-    );
+    let first = trace
+        .scope(run("介绍一下这个项目", None))
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "{error:?} after {} requests, {} tools",
+                requests.load(Ordering::SeqCst),
+                trace.tool_count()
+            )
+        });
+    assert_eq!(first.text.trim(), "先读 FieldMap.md。");
     assert_eq!(trace.tool_count(), 2);
+    let next = run("如何实现？", Some(&first.session)).await.unwrap();
+    assert_eq!(first.session, next.session);
+    assert_eq!(next.text.trim(), "MoonCove 路由，PineMint 存储。");
     let failed = TurnTrace::default();
-    let error = failed.scope(run()).await.unwrap_err();
+    let error = failed.scope(run("interrupted", None)).await.unwrap_err();
     let (record, safe) = failed.failed(Duration::ZERO, &error, "jcode", true);
     let record = json!(record);
     assert_eq!(record["toolCount"], 1);
     assert_eq!(record["code"], "MODEL_RESPONSE_INTERRUPTED");
-    assert_eq!(record["httpStatus"], 200);
     assert_eq!(record["retrySafe"], false);
     assert!(safe.is_none());
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(requests.load(Ordering::SeqCst), 8);
     layout.check_clean();
     provider.abort();
 }
 
-fn read_part(index: usize, id: &str, arguments: &str) -> Value {
-    json!({"index":index,"type":"function","id":id,"function":{"name":"read_file","arguments":arguments}})
-}
-
-fn read_stream(frames: &[Value]) -> String {
-    let mut stream = String::new();
-    for calls in frames {
-        let frame =
-            json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]});
-        stream.push_str(&format!("data: {frame}\n\n"));
-    }
-    stream + &event(json!({}), "tool_calls")
-}
-
-fn assert_guide_tools(messages: &[Value], name: &str, expected: &[(&str, &str, Value)]) {
-    let parse = |text: &Value| serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap();
-    assert_eq!(messages.len(), expected.len() + 1);
-    assert_eq!(messages[0]["role"], "assistant");
-    let calls = messages[0]["tool_calls"].as_array().unwrap();
-    assert_eq!(calls.len(), expected.len());
-    for (index, (id, path, output)) in expected.iter().enumerate() {
-        let call = &calls[index];
-        assert_eq!(call["id"], *id);
-        assert_eq!(call["type"], "function");
-        assert_eq!(call["function"]["name"], name);
-        assert_eq!(parse(&call["function"]["arguments"]), json!({"path":path}));
-        let result = &messages[index + 1];
-        assert_eq!(result["role"], "tool");
-        assert_eq!(result["tool_call_id"], *id);
-        assert_eq!(parse(&result["content"]), *output);
-    }
-}
-
-async fn guide_after_list(
-    access: WorkspaceAccess,
-    mut replies: Vec<String>,
-) -> (Result<TurnResult, TurnError>, TurnTrace, Vec<Vec<Value>>) {
+#[tokio::test]
+#[ignore = "requires a local official Jcode executable and a standard user"]
+async fn upstream_jcode_read_grant_cannot_write_or_escape_the_checkout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let (layout, listener) = guide_fixture().await;
-    fs::write(layout.checkout.join("FieldMap.md"), GUIDE_MAP).unwrap();
-    let list = json!({"index":0,"type":"function","id":"list","function":{
-        "name":"list_files","arguments":json!({"path":"."}).to_string()
-    }});
-    replies.insert(0, event(json!({"tool_calls":[list]}), "tool_calls"));
-    let expected = replies.len();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorder = requests.clone();
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |Json(body): Json<Value>| {
-            let mut records = recorder.lock().unwrap();
-            let reply = replies.get(records.len()).cloned().unwrap_or_default();
-            records.push(body);
-            async move { ([(header::CONTENT_TYPE, "text/event-stream")], reply) }
-        }),
-    );
-    let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let trace = TurnTrace::default();
-    let result = trace
-        .scope(crate::jcode::run(
-            layout.turn("阅读项目文档，用中文介绍组件。", None),
-            access,
-            &layout.runtime,
-            &layout.repo,
-            true,
-        ))
-        .await;
-    provider.abort();
-    layout.check_clean();
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), expected, "guide turn: {result:?}");
-    for request in requests.iter() {
-        assert_eq!(request["parallel_tool_calls"], false);
+    let outside = layout.runtime.join("outside.txt");
+    write_private(&outside, b"OWNER_PRIVATE").unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let observed = sent.clone();
+    let provider = tokio::spawn(async move {
+        let app = Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| async move {
+            assert!(exec::exact_tools(body.to_string().as_bytes(), exec::allowed(WorkspaceAccess::Read)));
+            assert!(!body.to_string().contains("OWNER_PRIVATE"));
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            let stream = if last["role"] == "tool" {
+                event(json!({"content":"DENIED"}), "stop")
+            } else {
+                let (name, input) = if last["content"].to_string().contains("escape") {
+                    observed.fetch_or(1, Ordering::SeqCst);
+                    ("read", json!({"file_path":"../outside.txt"}))
+                } else {
+                    observed.fetch_or(2, Ordering::SeqCst);
+                    ("write", json!({"file_path":"README.md","content":"unauthorized"}))
+                };
+                event(json!({"tool_calls":[{"index":0,"type":"function","id":"blocked","function":{"name":name,"arguments":input.to_string()}}]}),"tool_calls")
+            };
+            ([(header::CONTENT_TYPE,"text/event-stream")],stream)
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    for request in ["escape", "write"] {
+        let trace = TurnTrace::default();
+        let result = trace
+            .scope(crate::jcode::run(
+                layout.turn(request, None),
+                WorkspaceAccess::Read,
+                &layout.runtime,
+                &layout.repo,
+                true,
+            ))
+            .await;
+        match result {
+            Ok(reply) => {
+                assert_eq!(reply.text.trim(), "DENIED");
+                assert_eq!(trace.tool_count(), 0);
+            }
+            Err(TurnError::Execution) if request == "write" => assert_eq!(trace.tool_count(), 0),
+            Err(error) => {
+                let (record, _) = trace.failed(Duration::ZERO, &error, "jcode", true);
+                assert_eq!(
+                    json!(record)["code"],
+                    "WORKSPACE_ACCESS_DENIED",
+                    "{request}: {error:?}"
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "OWNER_PRIVATE");
         assert_eq!(
-            request["tools"].to_string().contains("write_file"),
-            access == WorkspaceAccess::Full
+            fs::read_to_string(layout.checkout.join("README.md")).unwrap(),
+            GUIDE_README
         );
-        assert!(!request.to_string().contains("discard_fixture"));
+        layout.check_clean();
     }
-    let additions: Vec<_> = requests
-        .windows(2)
-        .map(|pair| {
-            let before = pair[0]["messages"].as_array().unwrap();
-            let after = pair[1]["messages"].as_array().unwrap();
-            after
-                .strip_prefix(before.as_slice())
-                .expect("history changed")
-                .to_vec()
-        })
-        .collect();
-    let listing = json!({"entries":["FieldMap.md","README.md"]});
-    assert_guide_tools(&additions[0], "list_files", &[("list", ".", listing)]);
-    (result, trace, additions)
-}
-
-#[tokio::test]
-#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
-async fn upstream_jcode_read_only_guide_reassembles_repeated_metadata_in_index_order() {
-    let rejected = read_stream(&[json!([
-        read_part(0, "read_ok", r#"{"path":"README.md"}"#),
-        read_part(1, "read_denied", r#"{"path":".GiT/config"}"#)
-    ])]);
-    let (failed, trace, _) = guide_after_list(WorkspaceAccess::Read, vec![rejected]).await;
-    let (record, notice) = trace.failed(Duration::ZERO, &failed.unwrap_err(), "jcode", true);
-    let record = json!(record);
-    assert_eq!(record["code"], "WORKSPACE_ACCESS_DENIED");
-    assert_eq!(record["toolCount"], 1);
-    assert_eq!(record["retrySafe"], false);
-    assert!(notice.is_none());
-
-    let start = read_part(0, "read_z", r#"{"path":"READ"#);
-    let end = read_part(0, "read_z", r#"ME.md"}"#);
-    let single = read_stream(&[json!([start]), json!([end])]);
-    let batch = read_stream(&[
-        json!([start, read_part(1, "read_a", r#"{"path":"Field"#)]),
-        json!([read_part(1, "read_a", r#"Map.md"}"#)]),
-        json!([end]),
-    ]);
-    let readme = ("read_z", "README.md", json!({"text":GUIDE_README}));
-    let field_map = ("read_a", "FieldMap.md", json!({"text":GUIDE_MAP}));
-    for (stream, calls, answer) in [
-        (single, vec![readme.clone()], "先读 FieldMap.md。"),
-        (
-            batch,
-            vec![readme, field_map],
-            "MoonCove 路由消息，PineMint 存储消息。",
-        ),
-    ] {
-        let stop = event(
-            json!({"role":"assistant","content":answer,"tool_calls":[]}),
-            "stop",
-        );
-        let (result, trace, additions) =
-            guide_after_list(WorkspaceAccess::Read, vec![stream, stop]).await;
-        assert_guide_tools(&additions[1], "read_file", &calls);
-        assert_eq!(usize::from(trace.tool_count()), 1 + calls.len());
-        assert_eq!(result.unwrap().text.trim(), answer);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
-async fn upstream_jcode_read_only_guide_corrects_schema_once_without_replaying_tools() {
-    let read = |id: &str, input: Value| {
-        let call = read_part(0, id, &input.to_string());
-        event(json!({"tool_calls":[call]}), "tool_calls")
-    };
-    let missing = read("discard_fixture_missing", json!({}));
-    let extra = read(
-        "discard_fixture_extra",
-        json!({"path":"discard_fixture.md","discard_fixture_field":"discard_fixture_value"}),
-    );
-    let corrected = read("corrected", json!({"path":"README.md"}));
-    let answer = "项目包含 MoonCove 和 PineMint。";
-    let stop = event(json!({"role":"assistant","content":answer}), "stop");
-    let (result, trace, additions) = guide_after_list(
-        WorkspaceAccess::Read,
-        vec![missing.clone(), corrected, stop],
-    )
-    .await;
-    let guidance = &additions[1];
-    assert_eq!(guidance.len(), 1);
-    let text = guidance[0]["content"].as_str().unwrap();
-    assert!(!text.trim().is_empty());
-    assert_eq!(guidance[0], json!({"role":"user","content":text}));
-    assert_guide_tools(
-        &additions[2],
-        "read_file",
-        &[("corrected", "README.md", json!({"text":GUIDE_README}))],
-    );
-    assert_eq!(trace.tool_count(), 2);
-    assert_eq!(result.unwrap().text.trim(), answer);
-
-    let (failed, trace, repeated) =
-        guide_after_list(WorkspaceAccess::Read, vec![extra, missing.clone()]).await;
-    assert_eq!(&repeated[1], guidance);
-    let (record, safe) = trace.failed(Duration::ZERO, &failed.unwrap_err(), "jcode", true);
-    let record = json!(record);
-    assert_eq!(record["code"], "TOOL_ARGUMENTS_INVALID");
-    assert_eq!(record["toolCount"], 1);
-    assert_eq!(record["retrySafe"], false);
-    assert!(safe.is_none());
-
-    let (full, trace, _) = guide_after_list(WorkspaceAccess::Full, vec![missing]).await;
-    assert!(full.is_err());
-    assert_eq!(trace.tool_count(), 1);
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    provider.abort();
 }
 
 #[tokio::test]
@@ -914,13 +671,13 @@ async fn upstream_jcode_owner_turn_reads_writes_and_runs_a_command_then_revokes(
                 assert!(!body.to_string().contains("OWNER_TOOLS_OK"));
                 event(json!({"role":"assistant","content":"REVOKED_OK"}),"stop")
             } else {
-                assert!(body["tools"].to_string().contains("run_cli"));
+                assert!(exec::exact_tools(body.to_string().as_bytes(), exec::allowed(WorkspaceAccess::Full)));
                 let result = last["content"].as_str().unwrap_or_default();
                 match last["tool_call_id"].as_str() {
-                    None => tool("list_files","ls",json!({"path":"."})),
-                    Some("ls") if result.contains("source.txt") => tool("read_file","read",json!({"path":"source.txt"})),
-                    Some("read") if result.contains("workspace input") => tool("write_file","write",json!({"path":"answer.txt","content":"edited by owner"})),
-                    Some("write") if result.contains("saved") => tool("run_cli","cli",json!({"command":"type answer.txt"})),
+                    None => tool("agentgrep","ls",json!({"mode":"find","path":".","query":"*.txt"})),
+                    Some("ls") if result.contains("source.txt") => tool("read","read",json!({"file_path":"source.txt"})),
+                    Some("read") if result.contains("workspace input") => tool("Write","write",json!({"file_path":"answer.txt","content":"edited by owner"})),
+                    Some("write") if result.contains("answer.txt") => tool("bash","cli",json!({"command":"type answer.txt & echo discarded > disposable.txt"})),
                     Some("cli") if result.contains("edited by owner") => event(json!({"role":"assistant","content":"OWNER_TOOLS_OK"}),"stop"),
                     _ => panic!("unexpected tool reply: {last}"),
                 }
@@ -939,6 +696,7 @@ async fn upstream_jcode_owner_turn_reads_writes_and_runs_a_command_then_revokes(
     .await
     .unwrap();
     assert_eq!(first.text.trim(), "OWNER_TOOLS_OK");
+    assert!(!layout.checkout.join("disposable.txt").exists());
     assert_eq!(
         fs::read(layout.checkout.join("answer.txt")).unwrap(),
         b"edited by owner"
@@ -951,7 +709,7 @@ async fn upstream_jcode_owner_turn_reads_writes_and_runs_a_command_then_revokes(
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned official executable in SAIRN_TEST_JCODE_WINDOWS"]
+#[ignore = "requires an official executable in SAIRN_TEST_JCODE_WINDOWS"]
 async fn upstream_jcode_runs_and_cold_resumes_text_only_with_a_managed_checkout() {
     let layout = Layout::new();
     let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
