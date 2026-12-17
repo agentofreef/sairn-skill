@@ -560,6 +560,30 @@ test('Devices separates connection, inbox readiness, last turn and device provid
   assert.doesNotMatch(unsent, /Do not resend/);
 });
 
+test('tool failures give specific bilingual guidance without suggesting retries or access changes', () => {
+  for (const [code, english, chinese] of [
+    ['TOOL_CALL_IDENTITY_INVALID', /ID or name.*missing.*inconsistent.*chunks.*streamed tool calls/, /ID 或名称.*分片.*缺失或冲突.*流式工具调用/],
+    ['TOOL_CALL_DUPLICATE', /Do not repeat.*reused a tool call ID or repeated an earlier read.*correcting arguments/,
+      /请勿重复执行.*复用了工具调用 ID，或.*纠正参数.*重复了先前的读取操作/],
+    ['TOOL_CALL_LIMIT', /call count or size.*limit.*steps.*data/, /调用次数或大小.*限制.*步骤.*数据量/],
+    ['TOOL_ARGUMENTS_INVALID', /Tool arguments.*required fields.*types/, /工具参数.*必填字段.*类型/],
+    ['TOOL_NAME_INVALID', /Unknown tool name.*tools provided/, /工具名称未知.*提供的工具/],
+    ['TOOL_BATCH_UNSUPPORTED', /Do not repeat.*Only list_files and read_file can be batched.*not file writes or commands/,
+      /请勿重复执行.*批量调用仅支持 list_files 和 read_file.*不支持写入文件或执行命令/],
+    ['TOOL_CALL_INVALID', /Check tool calling support/, /检查工具调用支持情况/],
+  ] as const) {
+    const workspace = { lastTurn: { ...turn, stage: 'tool', code, httpStatus: undefined, toolCount: 0 } } as const;
+    for (const [language, expected] of [['en', english], ['zh-CN', chinese]] as const) {
+      const html = renderDeviceInspector({}, { workspace, locale: language });
+      const hint = html.match(/(?:Next step:|下一步：).*?<\/p>/s)?.[0] ?? '';
+      assert.match(hint, expected, code);
+      assert.match(hint, language === 'en' ? /Do not resend/ : /请勿重复发送/);
+      assert.doesNotMatch(hint, /retry|permissions?|file access|重试|权限/i);
+      assert.ok(html.match(/<details>.*?<\/details>/s)?.[0].includes(`<code>${code}</code>`), code);
+    }
+  }
+});
+
 test('session failures suggest checking the reply and Windows elevation without treating zero observed calls as safe', () => {
   const workspace = { lastTurn: { ...turn, stage: 'session', code: 'SESSION_CONFIRMATION_FAILED', httpStatus: undefined, toolCount: 0 } } as const;
   const english = renderDeviceInspector({}, { workspace });

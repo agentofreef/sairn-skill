@@ -16,6 +16,7 @@ tokio::task_local! {
 struct Observation {
     failure: Option<(FailureCode, Option<u16>)>,
     ambiguous: bool,
+    model_responded: bool,
     tool_count: u16,
     model: Option<&'static str>,
 }
@@ -53,7 +54,18 @@ impl TurnTrace {
         observation.tool_count = observation.tool_count.saturating_add(1);
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, test))]
+    pub(crate) fn can_retry_connection(&self) -> bool {
+        let observed = self.observation();
+        !observed.model_responded && observed.tool_count == 0
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn model_responded(&self) {
+        self.observation().model_responded = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn tool_count(&self) -> u16 {
         self.observation().tool_count
     }
@@ -95,20 +107,19 @@ impl TurnTrace {
             && *reason == TurnError::Execution
             && !observed.ambiguous
             && observed.tool_count == 0
-            && matches!(
-                observed.failure,
-                Some((ModelConnectionFailed, None))
-                    | Some((
-                        ModelRequestRejected
-                            | ModelRateLimited
-                            | ModelResponseInterrupted
-                            | ModelStreamInvalid
-                            | ModelServiceFailed
-                            | ModelTimeout
-                            | ToolCallInvalid,
-                        _
-                    ))
-            );
+            && match failure {
+                (ModelConnectionFailed, None) => !observed.model_responded,
+                (
+                    ModelRequestRejected
+                    | ModelRateLimited
+                    | ModelResponseInterrupted
+                    | ModelStreamInvalid
+                    | ModelServiceFailed
+                    | ModelTimeout,
+                    _,
+                ) => true,
+                (code, _) => code.is_tool_call(),
+            };
         let record = LastTurn::new(
             elapsed,
             observed.tool_count,

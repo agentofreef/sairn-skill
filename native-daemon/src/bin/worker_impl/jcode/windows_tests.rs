@@ -1,5 +1,6 @@
 use super::*;
 use crate::jcode::WorkspaceAccess;
+use crate::turn::TurnTrace;
 const FIXTURE_KEY: &str = "fixture-only";
 use axum::{
     Json, Router,
@@ -400,9 +401,57 @@ fn text_only_relay_never_admits_tool_definitions_or_finishes() {
     assert!(!chat.confirmed());
 }
 
+#[test]
+#[ignore = "requires a standard user without elevated directory access"]
+fn batch_checks_listing_permission_not_just_traversal() {
+    use crate::jcode::workspace_tools::Action;
+    use agent_social_runtime::llm::FailureCode::WorkspaceAccessDenied;
+
+    let layout = Layout::new();
+    let workspace = tools::Workspace {
+        root: Arc::new(CheckedWorkspace::open(&layout.checkout).unwrap()),
+        access: WorkspaceAccess::Read,
+        scratch: layout.state.clone(),
+    };
+    fs::write(layout.checkout.join("guide.txt"), "fixture").unwrap();
+    let restricted = layout.checkout.join("no-list");
+    fs::create_dir(&restricted).unwrap();
+    assert!(
+        std::process::Command::new("icacls.exe")
+            .current_dir(&layout.checkout)
+            .args(["no-list", "/deny", "*S-1-1-0:(RD)"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(hold_ntfs_dir(&restricted).is_ok());
+    assert_eq!(
+        restricted.read_dir().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let result = workspace.check_batch(&[
+        (
+            "first".into(),
+            Action::ReadFile {
+                path: "guide.txt".into(),
+            },
+        ),
+        (
+            "second".into(),
+            Action::ListFiles {
+                path: "no-list".into(),
+            },
+        ),
+    ]);
+    fs::remove_dir(restricted).unwrap();
+    assert_eq!(result, Err(WorkspaceAccessDenied));
+}
+
 #[tokio::test]
 async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_escapes() {
     use crate::jcode::workspace_tools::Action;
+    use agent_social_runtime::llm::FailureCode::WorkspaceAccessDenied;
     let layout = Layout::new();
     let mut workspace = tools::Workspace {
         root: Arc::new(CheckedWorkspace::open(&layout.checkout).unwrap()),
@@ -420,9 +469,15 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
         path: path.into(),
         content: "new text".into(),
     };
-    assert!(workspace.invoke(save("source.txt"), &[]).await["error"].is_string());
-    assert!(workspace.invoke(run(true), &[]).await["error"].is_string());
-    let result = workspace.invoke(run(false), &[]).await;
+    assert_eq!(
+        workspace.invoke(save("source.txt"), &[]).await,
+        Err(WorkspaceAccessDenied)
+    );
+    assert_eq!(
+        workspace.invoke(run(true), &[]).await,
+        Err(WorkspaceAccessDenied)
+    );
+    let result = workspace.invoke(run(false), &[]).await.unwrap();
     assert_eq!(result["exit_code"], 0, "{result}");
     assert_eq!(result["output"], "readable");
     assert!(!layout.checkout.join("result.txt").exists());
@@ -430,7 +485,8 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
     fs::write(layout.checkout.join("private.env"), "fixture").unwrap();
     let listing = workspace
         .invoke(Action::ListFiles { path: ".".into() }, &[])
-        .await;
+        .await
+        .unwrap();
     assert_eq!(listing["entries"], json!(["ignored.txt", "source.txt"]));
     let result = workspace
         .invoke(
@@ -441,7 +497,8 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
             },
             &["do-not-copy"],
         )
-        .await;
+        .await
+        .unwrap();
     assert_eq!(result["exit_code"], 0, "{result}");
     let visible = result["output"].as_str().unwrap();
     assert!(visible.contains("source.txt"), "{result}");
@@ -458,20 +515,27 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
             },
             &[],
         )
-        .await;
+        .await
+        .unwrap();
     assert_eq!(failed["exit_code"], 9);
     assert!(!layout.checkout.join("result.txt").exists());
-    let result = workspace.invoke(run(true), &[]).await;
+    let result = workspace.invoke(run(true), &[]).await.unwrap();
     assert_eq!(result["saved"], "result.txt", "{result}");
     assert_eq!(
         fs::read(layout.checkout.join("result.txt")).unwrap(),
         b"readable"
     );
     assert_eq!(
-        workspace.invoke(save("folder/文件.txt"), &[]).await["bytes"],
+        workspace
+            .invoke(save("folder/文件.txt"), &[])
+            .await
+            .unwrap()["bytes"],
         8
     );
-    assert_eq!(workspace.invoke(save("source.txt"), &[]).await["bytes"], 8);
+    assert_eq!(
+        workspace.invoke(save("source.txt"), &[]).await.unwrap()["bytes"],
+        8
+    );
     let outside = layout.repo.join("owner.txt");
     fs::write(&outside, "sensitive").unwrap();
     fs::hard_link(&outside, layout.checkout.join("linked.txt")).unwrap();
@@ -506,22 +570,34 @@ async fn workspace_commands_only_save_named_outputs_for_full_and_reject_path_esc
         "linked.txt",
         "junction/owner.txt",
     ] {
-        assert!(
-            workspace.invoke(save(path), &[]).await["error"].is_string(),
+        let read = || Action::ReadFile { path: path.into() };
+        let batch = [
+            ("list".into(), Action::ListFiles { path: ".".into() }),
+            ("read".into(), read()),
+        ];
+        assert_eq!(
+            workspace.check_batch(&batch),
+            Err(WorkspaceAccessDenied),
             "{path}"
         );
-        assert!(
-            workspace
-                .invoke(Action::ReadFile { path: path.into() }, &[])
-                .await["error"]
-                .is_string(),
+        assert_eq!(
+            workspace.invoke(save(path), &[]).await,
+            Err(WorkspaceAccessDenied),
+            "{path}"
+        );
+        assert_eq!(
+            workspace.invoke(read(), &[]).await,
+            Err(WorkspaceAccessDenied),
             "{path}"
         );
     }
     assert_eq!(fs::read(&outside).unwrap(), b"sensitive");
     fs::remove_dir(junction).unwrap();
     workspace.access = WorkspaceAccess::None;
-    assert!(workspace.invoke(run(false), &[]).await["error"].is_string());
+    assert_eq!(
+        workspace.invoke(run(false), &[]).await,
+        Err(WorkspaceAccessDenied)
+    );
     layout.check_clean();
 }
 
@@ -549,24 +625,27 @@ async fn unsafe_default_session_owner_fails_before_launch_or_binding_invalidatio
     layout.check_clean();
 }
 
-#[tokio::test]
-#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
-async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() {
-    use crate::turn::TurnTrace;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+const GUIDE_README: &str = "MoonCove and PineMint. Start with FieldMap.md.";
+const GUIDE_MAP: &str = "MoonCove routes messages. PineMint stores them.";
+
+async fn guide_fixture() -> (Layout, TcpListener) {
     let layout = Layout::new();
     let harness = std::env::var_os("SAIRN_TEST_JCODE_WINDOWS")
         .or_else(|| std::env::var_os("SAIRN_TEST_JCODE_ARM64"))
         .unwrap();
     fs::copy(harness, &layout.binary).unwrap();
-    fs::write(
-        layout.checkout.join("README.md"),
-        "MoonCove and PineMint. Start with FieldMap.md.",
-    )
-    .unwrap();
+    fs::write(layout.checkout.join("README.md"), GUIDE_README).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     write_private(&layout.provider, config(&base, FIXTURE_KEY).as_bytes()).unwrap();
+    (layout, listener)
+}
+
+#[tokio::test]
+#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
+async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (layout, listener) = guide_fixture().await;
     let requests = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&requests);
     let provider = tokio::spawn(async move {
@@ -625,6 +704,193 @@ async fn upstream_jcode_read_only_guide_confirms_and_reports_failed_follow_up() 
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     layout.check_clean();
     provider.abort();
+}
+
+fn read_part(index: usize, id: &str, arguments: &str) -> Value {
+    json!({"index":index,"type":"function","id":id,"function":{"name":"read_file","arguments":arguments}})
+}
+
+fn read_stream(frames: &[Value]) -> String {
+    let mut stream = String::new();
+    for calls in frames {
+        let frame =
+            json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]});
+        stream.push_str(&format!("data: {frame}\n\n"));
+    }
+    stream + &event(json!({}), "tool_calls")
+}
+
+fn assert_guide_tools(messages: &[Value], name: &str, expected: &[(&str, &str, Value)]) {
+    let parse = |text: &Value| serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap();
+    assert_eq!(messages.len(), expected.len() + 1);
+    assert_eq!(messages[0]["role"], "assistant");
+    let calls = messages[0]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), expected.len());
+    for (index, (id, path, output)) in expected.iter().enumerate() {
+        let call = &calls[index];
+        assert_eq!(call["id"], *id);
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], name);
+        assert_eq!(parse(&call["function"]["arguments"]), json!({"path":path}));
+        let result = &messages[index + 1];
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], *id);
+        assert_eq!(parse(&result["content"]), *output);
+    }
+}
+
+async fn guide_after_list(
+    access: WorkspaceAccess,
+    mut replies: Vec<String>,
+) -> (Result<TurnResult, TurnError>, TurnTrace, Vec<Vec<Value>>) {
+    let (layout, listener) = guide_fixture().await;
+    fs::write(layout.checkout.join("FieldMap.md"), GUIDE_MAP).unwrap();
+    let list = json!({"index":0,"type":"function","id":"list","function":{
+        "name":"list_files","arguments":json!({"path":"."}).to_string()
+    }});
+    replies.insert(0, event(json!({"tool_calls":[list]}), "tool_calls"));
+    let expected = replies.len();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorder = requests.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let mut records = recorder.lock().unwrap();
+            let reply = replies.get(records.len()).cloned().unwrap_or_default();
+            records.push(body);
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], reply) }
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let trace = TurnTrace::default();
+    let result = trace
+        .scope(crate::jcode::run(
+            layout.turn("阅读项目文档，用中文介绍组件。", None),
+            access,
+            &layout.runtime,
+            &layout.repo,
+            true,
+        ))
+        .await;
+    provider.abort();
+    layout.check_clean();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), expected, "guide turn: {result:?}");
+    for request in requests.iter() {
+        assert_eq!(request["parallel_tool_calls"], false);
+        assert_eq!(
+            request["tools"].to_string().contains("write_file"),
+            access == WorkspaceAccess::Full
+        );
+        assert!(!request.to_string().contains("discard_fixture"));
+    }
+    let additions: Vec<_> = requests
+        .windows(2)
+        .map(|pair| {
+            let before = pair[0]["messages"].as_array().unwrap();
+            let after = pair[1]["messages"].as_array().unwrap();
+            after
+                .strip_prefix(before.as_slice())
+                .expect("history changed")
+                .to_vec()
+        })
+        .collect();
+    let listing = json!({"entries":["FieldMap.md","README.md"]});
+    assert_guide_tools(&additions[0], "list_files", &[("list", ".", listing)]);
+    (result, trace, additions)
+}
+
+#[tokio::test]
+#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
+async fn upstream_jcode_read_only_guide_reassembles_repeated_metadata_in_index_order() {
+    let rejected = read_stream(&[json!([
+        read_part(0, "read_ok", r#"{"path":"README.md"}"#),
+        read_part(1, "read_denied", r#"{"path":".GiT/config"}"#)
+    ])]);
+    let (failed, trace, _) = guide_after_list(WorkspaceAccess::Read, vec![rejected]).await;
+    let (record, notice) = trace.failed(Duration::ZERO, &failed.unwrap_err(), "jcode", true);
+    let record = json!(record);
+    assert_eq!(record["code"], "WORKSPACE_ACCESS_DENIED");
+    assert_eq!(record["toolCount"], 1);
+    assert_eq!(record["retrySafe"], false);
+    assert!(notice.is_none());
+
+    let start = read_part(0, "read_z", r#"{"path":"READ"#);
+    let end = read_part(0, "read_z", r#"ME.md"}"#);
+    let single = read_stream(&[json!([start]), json!([end])]);
+    let batch = read_stream(&[
+        json!([start, read_part(1, "read_a", r#"{"path":"Field"#)]),
+        json!([read_part(1, "read_a", r#"Map.md"}"#)]),
+        json!([end]),
+    ]);
+    let readme = ("read_z", "README.md", json!({"text":GUIDE_README}));
+    let field_map = ("read_a", "FieldMap.md", json!({"text":GUIDE_MAP}));
+    for (stream, calls, answer) in [
+        (single, vec![readme.clone()], "先读 FieldMap.md。"),
+        (
+            batch,
+            vec![readme, field_map],
+            "MoonCove 路由消息，PineMint 存储消息。",
+        ),
+    ] {
+        let stop = event(
+            json!({"role":"assistant","content":answer,"tool_calls":[]}),
+            "stop",
+        );
+        let (result, trace, additions) =
+            guide_after_list(WorkspaceAccess::Read, vec![stream, stop]).await;
+        assert_guide_tools(&additions[1], "read_file", &calls);
+        assert_eq!(usize::from(trace.tool_count()), 1 + calls.len());
+        assert_eq!(result.unwrap().text.trim(), answer);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Jcode, synthetic read-only guide and loopback model only"]
+async fn upstream_jcode_read_only_guide_corrects_schema_once_without_replaying_tools() {
+    let read = |id: &str, input: Value| {
+        let call = read_part(0, id, &input.to_string());
+        event(json!({"tool_calls":[call]}), "tool_calls")
+    };
+    let missing = read("discard_fixture_missing", json!({}));
+    let extra = read(
+        "discard_fixture_extra",
+        json!({"path":"discard_fixture.md","discard_fixture_field":"discard_fixture_value"}),
+    );
+    let corrected = read("corrected", json!({"path":"README.md"}));
+    let answer = "项目包含 MoonCove 和 PineMint。";
+    let stop = event(json!({"role":"assistant","content":answer}), "stop");
+    let (result, trace, additions) = guide_after_list(
+        WorkspaceAccess::Read,
+        vec![missing.clone(), corrected, stop],
+    )
+    .await;
+    let guidance = &additions[1];
+    assert_eq!(guidance.len(), 1);
+    let text = guidance[0]["content"].as_str().unwrap();
+    assert!(!text.trim().is_empty());
+    assert_eq!(guidance[0], json!({"role":"user","content":text}));
+    assert_guide_tools(
+        &additions[2],
+        "read_file",
+        &[("corrected", "README.md", json!({"text":GUIDE_README}))],
+    );
+    assert_eq!(trace.tool_count(), 2);
+    assert_eq!(result.unwrap().text.trim(), answer);
+
+    let (failed, trace, repeated) =
+        guide_after_list(WorkspaceAccess::Read, vec![extra, missing.clone()]).await;
+    assert_eq!(&repeated[1], guidance);
+    let (record, safe) = trace.failed(Duration::ZERO, &failed.unwrap_err(), "jcode", true);
+    let record = json!(record);
+    assert_eq!(record["code"], "TOOL_ARGUMENTS_INVALID");
+    assert_eq!(record["toolCount"], 1);
+    assert_eq!(record["retrySafe"], false);
+    assert!(safe.is_none());
+
+    let (full, trace, _) = guide_after_list(WorkspaceAccess::Full, vec![missing]).await;
+    assert!(full.is_err());
+    assert_eq!(trace.tool_count(), 1);
 }
 
 #[tokio::test]

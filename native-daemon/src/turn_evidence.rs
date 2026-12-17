@@ -33,7 +33,13 @@ fn stage(code: FailureCode) -> Stage {
         | ModelServiceFailed
         | ModelTimeout => Stage::Model,
         ModelResponseInterrupted | ModelStreamInvalid => Stage::Stream,
-        ToolCallInvalid => Stage::Tool,
+        ToolCallInvalid
+        | ToolCallIdentityInvalid
+        | ToolCallDuplicate
+        | ToolCallLimit
+        | ToolArgumentsInvalid
+        | ToolNameInvalid
+        | ToolBatchUnsupported => Stage::Tool,
         WorkspaceAccessDenied => Stage::Workspace,
         JcodeExecutionFailed | LocalStateInvalid => Stage::Execution,
         SessionConfirmationFailed => Stage::Session,
@@ -73,6 +79,10 @@ pub struct LastTurn {
 }
 
 impl LastTurn {
+    pub fn tool_error_after_start(&self) -> bool {
+        self.stage == Stage::Tool && self.tool_count > 0
+    }
+
     pub fn new(
         elapsed: Duration,
         tool_count: u16,
@@ -146,6 +156,12 @@ mod tests {
             (ModelServiceFailed, "model"),
             (ModelTimeout, "model"),
             (ToolCallInvalid, "tool"),
+            (ToolCallIdentityInvalid, "tool"),
+            (ToolCallDuplicate, "tool"),
+            (ToolCallLimit, "tool"),
+            (ToolArgumentsInvalid, "tool"),
+            (ToolNameInvalid, "tool"),
+            (ToolBatchUnsupported, "tool"),
             (WorkspaceAccessDenied, "workspace"),
             (JcodeExecutionFailed, "execution"),
             (SessionConfirmationFailed, "session"),
@@ -156,6 +172,7 @@ mod tests {
             assert!(turn.valid());
             let wire = json!(turn);
             assert_eq!(wire["stage"], stage);
+            assert_eq!(code.is_tool_call(), stage == "tool");
             assert_eq!(wire["outcome"], "failed");
             assert_eq!(wire["code"], json!(code));
             assert_eq!(wire["elapsedMs"], 42);

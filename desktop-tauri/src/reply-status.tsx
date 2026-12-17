@@ -12,6 +12,12 @@ function nextStep(turn: LastTurn) {
     case 'MODEL_RATE_LIMITED': return 'turnNextLimit';
     case 'MODEL_REQUEST_REJECTED': return 'turnNextRejected';
     case 'MODEL_SERVICE_FAILED': return 'turnNextService';
+    case 'TOOL_CALL_IDENTITY_INVALID': return 'turnNextToolIdentity';
+    case 'TOOL_CALL_DUPLICATE': return 'turnNextToolDuplicate';
+    case 'TOOL_CALL_LIMIT': return 'turnNextToolLimit';
+    case 'TOOL_ARGUMENTS_INVALID': return 'turnNextToolArguments';
+    case 'TOOL_NAME_INVALID': return 'turnNextToolName';
+    case 'TOOL_BATCH_UNSUPPORTED': return 'turnNextToolBatch';
     case 'LOCAL_STATE_INVALID': return 'turnNextState';
     default: return `turnNext_${turn.stage}`;
   }

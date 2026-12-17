@@ -113,11 +113,32 @@ pub enum FailureCode {
     ModelServiceFailed,
     ModelTimeout,
     ToolCallInvalid,
+    ToolCallIdentityInvalid,
+    ToolCallDuplicate,
+    ToolCallLimit,
+    ToolArgumentsInvalid,
+    ToolNameInvalid,
+    ToolBatchUnsupported,
     WorkspaceAccessDenied,
     JcodeExecutionFailed,
     SessionConfirmationFailed,
     LocalStateInvalid,
     Unknown,
+}
+
+impl FailureCode {
+    pub fn is_tool_call(self) -> bool {
+        matches!(
+            self,
+            Self::ToolCallInvalid
+                | Self::ToolCallIdentityInvalid
+                | Self::ToolCallDuplicate
+                | Self::ToolCallLimit
+                | Self::ToolArgumentsInvalid
+                | Self::ToolNameInvalid
+                | Self::ToolBatchUnsupported
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

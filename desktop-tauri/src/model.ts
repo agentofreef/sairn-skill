@@ -28,8 +28,10 @@ const turnStages = ['model', 'stream', 'tool', 'workspace', 'execution', 'sessio
 const publicTurnModels = new Set(['gpt-6.2-sol', 'gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5-mini', 'deepseek-chat']);
 const turnCodes = [
   'MODEL_CONNECTION_FAILED', 'MODEL_REQUEST_REJECTED', 'MODEL_RATE_LIMITED', 'MODEL_RESPONSE_INTERRUPTED',
-  'MODEL_STREAM_INVALID', 'MODEL_SERVICE_FAILED', 'MODEL_TIMEOUT', 'TOOL_CALL_INVALID', 'WORKSPACE_ACCESS_DENIED',
-  'JCODE_EXECUTION_FAILED', 'SESSION_CONFIRMATION_FAILED', 'LOCAL_STATE_INVALID', 'UNKNOWN',
+  'MODEL_STREAM_INVALID', 'MODEL_SERVICE_FAILED', 'MODEL_TIMEOUT',
+  'TOOL_CALL_INVALID', 'TOOL_CALL_IDENTITY_INVALID', 'TOOL_CALL_DUPLICATE', 'TOOL_CALL_LIMIT',
+  'TOOL_ARGUMENTS_INVALID', 'TOOL_NAME_INVALID', 'TOOL_BATCH_UNSUPPORTED',
+  'WORKSPACE_ACCESS_DENIED', 'JCODE_EXECUTION_FAILED', 'SESSION_CONFIRMATION_FAILED', 'LOCAL_STATE_INVALID', 'UNKNOWN',
 ] as const;
 export type LastTurn = {
   id: string; at: string; outcome: 'success' | 'failed'; stage: typeof turnStages[number]; code?: typeof turnCodes[number];

@@ -557,6 +557,7 @@ async fn process(
                     reason,
                     preflight,
                     before_tools,
+                    record.tool_error_after_start(),
                     reply_in_chinese(harness, &trigger.text),
                 );
                 local.finish_turn(&mut journal, message, None, record)?;
@@ -650,6 +651,7 @@ fn turn_failure_message(
     reason: &codex::TurnError,
     preflight: bool,
     before_tools: Option<FailureCode>,
+    tool_error_after_start: bool,
     chinese: bool,
 ) -> &'static str {
     use FailureCode::*;
@@ -695,9 +697,13 @@ fn turn_failure_message(
             "模型服务未能正常回复，尚未调用工具。请 Agent 所有者检查模型服务状态。",
             "The model service didn't respond successfully. No tools ran. Please ask the Agent owner to check the service status.",
         ),
-        (_, _, Some(ToolCallInvalid)) => (
+        (_, _, Some(code)) if code.is_tool_call() => (
             "模型返回的工具请求无效，我没有运行任何工具。请 Agent 所有者检查模型的工具支持。",
             "The model returned an invalid tool request. No tools ran. Please ask the Agent owner to check model tool support.",
+        ),
+        (_, TurnError::Execution, None) if tool_error_after_start => (
+            "模型返回的后续工具请求未通过校验。此前的工具可能已执行，我不会自动重试。请 Agent 所有者在「设备」中查看上次执行详情。",
+            "A later tool call failed validation. Earlier tools may have run, so I won't retry automatically. Ask the Agent owner to check the last turn in Devices.",
         ),
         (_, TurnError::InvalidSession, _) if cfg!(windows) => (
             "我无法确认会话是否完成，可能已有部分更改。我不会自动重试。请 Agent 所有者以 Windows 普通用户身份运行 SAIRN，不要使用管理员权限。",
@@ -825,7 +831,7 @@ fn failed_turn_explains_the_next_step_without_exposing_local_details() {
         (TurnError::InvalidPrompt, "移除敏感信息"),
         (TurnError::Execution, "避免重复操作"),
     ] {
-        assert!(turn_failure_message(&reason, true, None, true).contains(explanation));
+        assert!(turn_failure_message(&reason, true, None, false, true).contains(explanation));
     }
 }
 
@@ -834,7 +840,7 @@ fn missing_jcode_explains_installation_even_after_the_journal_started() {
     let reason = codex::TurnError::JcodeStockRequired;
     for preflight in [true, false] {
         for (chinese, suggestion) in [(true, "检查安装"), (false, "check the installation")] {
-            let message = turn_failure_message(&reason, preflight, None, chinese);
+            let message = turn_failure_message(&reason, preflight, None, false, chinese);
             assert!(message.contains("Jcode") && message.contains(suggestion));
         }
     }
@@ -854,13 +860,19 @@ fn unconfirmed_sessions_and_turn_timeouts_never_claim_that_nothing_ran() {
             assert_eq!(json!(record)["code"], "SESSION_CONFIRMATION_FAILED");
             assert_eq!(json!(record)["retrySafe"], false);
             assert!(safe.is_none());
-            let message = turn_failure_message(&reason, preflight, safe, chinese);
+            let message = turn_failure_message(
+                &reason,
+                preflight,
+                safe,
+                record.tool_error_after_start(),
+                chinese,
+            );
             assert!(message.contains(session) && message.contains(uncertain));
             assert_eq!(message.contains(user), cfg!(windows));
             assert!(!message.contains("No tools") && !message.contains("尚未调用"));
             trace.tool_started();
         }
-        let timeout = turn_failure_message(&TurnError::TimedOut, false, None, chinese);
+        let timeout = turn_failure_message(&TurnError::TimedOut, false, None, false, chinese);
         assert!(timeout.contains(uncertain) && !timeout.contains(model));
     }
 }
@@ -879,8 +891,59 @@ fn only_a_confirmed_unsent_relay_failure_suggests_trying_again() {
         let reason = codex::TurnError::Execution;
         let (record, safe) = trace.failed(Duration::ZERO, &reason, "jcode", true);
         for (chinese, retry) in [(true, "再试"), (false, "try again")] {
-            let message = turn_failure_message(&reason, false, safe, chinese);
+            let message = turn_failure_message(
+                &reason,
+                false,
+                safe,
+                record.tool_error_after_start(),
+                chinese,
+            );
             assert_eq!(message.contains(retry), json!(record)["retrySafe"] == true);
+        }
+    }
+}
+
+#[test]
+fn invalid_tool_calls_after_a_tool_start_are_specific_but_never_suggest_replay() {
+    let reason = codex::TurnError::Execution;
+    for code in [
+        FailureCode::ToolCallInvalid,
+        FailureCode::ToolArgumentsInvalid,
+        FailureCode::ToolCallDuplicate,
+    ] {
+        let trace = TurnTrace::default();
+        trace.fail(code, Some(200));
+        let (record, notice) = trace.failed(Duration::ZERO, &reason, "jcode", true);
+        assert_eq!(notice, Some(code));
+        assert!(!record.tool_error_after_start());
+        assert!(
+            turn_failure_message(
+                &reason,
+                false,
+                notice,
+                record.tool_error_after_start(),
+                true
+            )
+            .contains("没有运行任何工具")
+        );
+        trace.tool_started();
+        let (record, notice) = trace.failed(Duration::ZERO, &reason, "jcode", true);
+        assert!(notice.is_none());
+        assert!(record.tool_error_after_start());
+        assert_eq!(json!(record)["retrySafe"], false);
+        for (chinese, detail, cautious) in [
+            (true, "后续工具请求", "不会自动重试"),
+            (false, "later tool call", "won't retry"),
+        ] {
+            let message = turn_failure_message(
+                &reason,
+                false,
+                notice,
+                record.tool_error_after_start(),
+                chinese,
+            );
+            assert!(message.contains(detail) && message.contains(cautious));
+            assert!(!message.contains("TOOL_") && !message.contains("200"));
         }
     }
 }
@@ -901,7 +964,13 @@ fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools
         let message = |windows| {
             let (record, safe) = trace.failed(Duration::ZERO, &reason, "jcode", windows);
             assert_eq!(json!(record)["retrySafe"], false);
-            turn_failure_message(&reason, false, safe, chinese)
+            turn_failure_message(
+                &reason,
+                false,
+                safe,
+                record.tool_error_after_start(),
+                chinese,
+            )
         };
         assert!(message(true).contains(limited));
         assert!(!message(true).contains(request));
@@ -915,11 +984,11 @@ fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools
             TurnError::InvalidSession,
             TurnError::TimedOut,
         ] {
-            assert!(turn_failure_message(&reason, false, None, chinese).contains(uncertain));
+            assert!(turn_failure_message(&reason, false, None, false, chinese).contains(uncertain));
         }
     }
     assert!(
-        turn_failure_message(&TurnError::ModelSettings, true, None, false)
+        turn_failure_message(&TurnError::ModelSettings, true, None, false, false)
             .contains("model settings")
     );
     assert!(
@@ -927,6 +996,7 @@ fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools
             &TurnError::Execution,
             false,
             Some(FailureCode::ModelConnectionFailed),
+            false,
             false
         )
         .contains("connect")
@@ -936,6 +1006,7 @@ fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools
             &TurnError::Execution,
             false,
             Some(FailureCode::ModelStreamInvalid),
+            false,
             true
         )
         .contains("模型")

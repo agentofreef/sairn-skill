@@ -1,12 +1,12 @@
 use super::WorkspaceAccess;
 use agent_social_runtime::llm::{
     FailureCode,
-    tool_stream::{Completion, decode, private_json},
+    tool_stream::{Completion, MAX_CALLS, ToolCall, decode, private_json},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const MAX_CALLS: usize = 12;
+const CORRECTION: &str = "The last read request had invalid parameters and was not run. Use only list_files or read_file with exactly one string parameter named path. Use a fresh call ID and do not repeat prior reads. You may also answer using existing results.";
 
 #[derive(Debug, Deserialize)]
 #[serde(
@@ -34,6 +34,31 @@ pub(super) enum Action {
 }
 
 impl Action {
+    fn parse(call: &ToolCall) -> Result<Self, FailureCode> {
+        if !matches!(
+            call.name.as_str(),
+            "list_files" | "read_file" | "write_file" | "run_cli"
+        ) {
+            return Err(FailureCode::ToolNameInvalid);
+        }
+        if !call.input.is_object() {
+            return Err(FailureCode::ToolArgumentsInvalid);
+        }
+        serde_json::from_value(json!({"name":call.name,"arguments":call.input}))
+            .map_err(|_| FailureCode::ToolArgumentsInvalid)
+    }
+
+    fn read_key(&self) -> Option<(bool, String)> {
+        let path = match self {
+            Self::ListFiles { path } | Self::ReadFile { path } => path,
+            _ => return None,
+        };
+        Some((
+            matches!(self, Self::ListFiles { .. }),
+            path.replace('\\', "/").to_lowercase(),
+        ))
+    }
+
     pub(super) fn authorized(&self, access: WorkspaceAccess) -> bool {
         match self {
             Self::WriteFile { .. }
@@ -85,11 +110,14 @@ pub(super) struct Exchange {
     body: Value,
     access: WorkspaceAccess,
     ids: Vec<String>,
+    reads: Vec<(bool, String)>,
+    rejected_id: Option<String>,
 }
 
 pub(super) enum Step {
     Complete,
-    Invoke(Action),
+    Correct,
+    Invoke(Vec<(String, Action)>),
 }
 
 impl Exchange {
@@ -106,6 +134,8 @@ impl Exchange {
             body,
             access,
             ids: Vec::new(),
+            reads: Vec::new(),
+            rejected_id: None,
         })
     }
 
@@ -115,32 +145,69 @@ impl Exchange {
     }
 
     pub(super) fn step(&mut self, data: &[u8], secrets: &[&str]) -> Result<Step, FailureCode> {
-        let Completion::Call {
-            id,
-            name,
-            input,
-            message,
-        } = decode(data, secrets)?
-        else {
+        let Completion::Calls { calls, message } = decode(data, secrets)? else {
             return Ok(Step::Complete);
         };
-        if self.ids.contains(&id) || self.ids.len() >= MAX_CALLS {
-            return Err(FailureCode::ToolCallInvalid);
+        if self.ids.len() + calls.len() > MAX_CALLS {
+            return Err(FailureCode::ToolCallLimit);
         }
-        let action: Action = serde_json::from_value(json!({"name":name,"arguments":input}))
-            .map_err(|_| FailureCode::ToolCallInvalid)?;
-        if !action.authorized(self.access) {
-            return Err(FailureCode::WorkspaceAccessDenied);
+        if calls
+            .iter()
+            .any(|call| self.ids.contains(&call.id) || self.rejected_id.as_ref() == Some(&call.id))
+        {
+            return Err(FailureCode::ToolCallDuplicate);
+        }
+        let batch = calls.len() > 1;
+        let corrected = self.rejected_id.is_some();
+        let mut actions = Vec::with_capacity(calls.len());
+        let mut reads = Vec::new();
+        for call in calls {
+            let action = match Action::parse(&call) {
+                Err(FailureCode::ToolArgumentsInvalid)
+                    if !batch
+                        && !corrected
+                        && self.access == WorkspaceAccess::Read
+                        && self.reads.len() == self.ids.len()
+                        && matches!(call.name.as_str(), "list_files" | "read_file") =>
+                {
+                    self.body["tools"]
+                        .as_array_mut()
+                        .ok_or(FailureCode::LocalStateInvalid)?
+                        .retain(|tool| tool["function"]["name"] != "run_cli");
+                    self.body["messages"]
+                        .as_array_mut()
+                        .ok_or(FailureCode::LocalStateInvalid)?
+                        .push(json!({"role":"user","content":CORRECTION}));
+                    self.rejected_id = Some(call.id);
+                    return Ok(Step::Correct);
+                }
+                result => result?,
+            };
+            if !action.authorized(self.access) {
+                return Err(FailureCode::WorkspaceAccessDenied);
+            }
+            if let Some(key) = action.read_key() {
+                if corrected && (self.reads.contains(&key) || reads.contains(&key)) {
+                    return Err(FailureCode::ToolCallDuplicate);
+                }
+                reads.push(key);
+            } else if batch {
+                return Err(FailureCode::ToolBatchUnsupported);
+            } else if corrected {
+                return Err(FailureCode::WorkspaceAccessDenied);
+            }
+            actions.push((call.id, action));
         }
         self.body["messages"]
             .as_array_mut()
             .ok_or(FailureCode::LocalStateInvalid)?
             .push(message);
-        self.ids.push(id);
-        Ok(Step::Invoke(action))
+        self.ids.extend(actions.iter().map(|(id, _)| id.clone()));
+        self.reads.extend(reads);
+        Ok(Step::Invoke(actions))
     }
 
-    pub(super) fn result(&mut self, value: Value, secrets: &[&str]) -> Option<()> {
+    pub(super) fn result(&mut self, id: &str, value: Value, secrets: &[&str]) -> Option<()> {
         let text = if private_json(&value, secrets) {
             json!({"error":"Sensitive tool output withheld"}).to_string()
         } else {
@@ -148,7 +215,7 @@ impl Exchange {
         };
         self.body["messages"]
             .as_array_mut()?
-            .push(json!({"role":"tool","tool_call_id":self.ids.last()?,"content":text}));
+            .push(json!({"role":"tool","tool_call_id":id,"content":text}));
         Some(())
     }
 }
@@ -173,6 +240,267 @@ mod tests {
         )
     }
 
+    fn stream(deltas: &[Value]) -> String {
+        let mut raw = String::new();
+        for delta in deltas {
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            raw.push_str(&format!("data: {frame}\n\n"));
+        }
+        raw + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    }
+
+    fn call(index: usize, id: &str, name: &str, args: &str) -> Value {
+        json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args}})
+    }
+
+    #[test]
+    fn guide_accepts_interleaved_read_fragments_after_a_listing() {
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let listing = event("list_files", json!({"path":"."}));
+        exchange.step(listing.as_bytes(), &[]).unwrap();
+        exchange
+            .result("call_1", json!(["README.md", "guide.md"]), &[])
+            .unwrap();
+        let batch = stream(&[
+            json!({"role":"assistant","reasoning_content":"plan","tool_calls":[
+                call(0,"read_1","read_file",r#"{"path":""#),
+                call(1,"read_2","read_file",r#"{"pa"#)
+            ]}),
+            json!({"tool_calls":[{"index":1,"function":{"arguments":r#"th":"guide.md"}"#}}]}),
+            json!({"tool_calls":[call(0,"read_1","read_file",r#"README.md"}"#)]}),
+        ]);
+        let Step::Invoke(actions) = exchange.step(batch.as_bytes(), &[]).unwrap() else {
+            panic!("expected reads")
+        };
+        assert_eq!(exchange.ids, ["call_1", "read_1", "read_2"]);
+        let assistant = exchange.body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(assistant["reasoning_content"], "plan");
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"README.md"}"#
+        );
+        assert_eq!(
+            assistant["tool_calls"][1]["function"]["arguments"],
+            r#"{"path":"guide.md"}"#
+        );
+        for (id, action) in actions {
+            let Action::ReadFile { path } = action else {
+                panic!("not a read")
+            };
+            exchange.result(&id, json!(path), &[]).unwrap();
+        }
+        let messages = &exchange.body["messages"];
+        assert_eq!(
+            messages[5],
+            json!({"role":"tool","tool_call_id":"read_2","content":"\"guide.md\""})
+        );
+        assert_eq!(
+            messages[4],
+            json!({"role":"tool","tool_call_id":"read_1","content":"\"README.md\""})
+        );
+    }
+
+    #[test]
+    fn repeated_metadata_does_not_duplicate_the_invocation() {
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let raw = stream(&[
+            json!({"tool_calls":[call(0,"read_1","read_file",r#"{"path":""#)]}),
+            json!({"tool_calls":[call(0,"read_1","read_file",r#"guide.md"}"#)]}),
+        ]);
+        assert!(matches!(
+            exchange.step(raw.as_bytes(), &[]),
+            Ok(Step::Invoke(_))
+        ));
+        assert_eq!(exchange.ids, ["read_1"]);
+    }
+
+    #[test]
+    fn invalid_read_parameters_get_one_correction_without_dispatch() {
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let wrong = event("read_file", json!({"file":"never-echo-this"}));
+        assert!(matches!(
+            exchange.step(wrong.as_bytes(), &[]),
+            Ok(Step::Correct)
+        ));
+        assert!(exchange.ids.is_empty());
+        assert!(!exchange.body.to_string().contains("never-echo-this"));
+        assert!(!exchange.body["tools"].to_string().contains("run_cli"));
+        assert_eq!(exchange.body["messages"][1]["role"], "user");
+        let reused = event("read_file", json!({"path":"README.md"}));
+        assert_eq!(
+            exchange.step(reused.as_bytes(), &[]).err(),
+            Some(FailureCode::ToolCallDuplicate)
+        );
+        let wrong = wrong.replace("call_1", "fresh");
+        assert_eq!(
+            json!(exchange.step(wrong.as_bytes(), &[]).err()),
+            "TOOL_ARGUMENTS_INVALID"
+        );
+        assert!(exchange.ids.is_empty());
+    }
+
+    #[test]
+    fn correction_cannot_replay_a_read_or_open_a_command_path() {
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let initial = event("read_file", json!({"path":"Docs/README.md"}));
+        exchange.step(initial.as_bytes(), &[]).unwrap();
+        exchange
+            .result("call_1", json!({"text":"kept"}), &[])
+            .unwrap();
+        let invalid = event("read_file", json!({"path":false})).replace("call_1", "bad_request");
+        assert!(matches!(
+            exchange.step(invalid.as_bytes(), &[]),
+            Ok(Step::Correct)
+        ));
+        let history = exchange.body.clone();
+        for (name, input, error) in [
+            (
+                "read_file",
+                json!({"path":"docs\\readme.md"}),
+                FailureCode::ToolCallDuplicate,
+            ),
+            (
+                "run_cli",
+                json!({"command":"echo no"}),
+                FailureCode::WorkspaceAccessDenied,
+            ),
+            (
+                "write_file",
+                json!({"path":"a","content":"no"}),
+                FailureCode::WorkspaceAccessDenied,
+            ),
+        ] {
+            let next = event(name, input).replace("call_1", "fresh");
+            assert_eq!(exchange.step(next.as_bytes(), &[]).err(), Some(error));
+            assert_eq!(exchange.body, history);
+            assert_eq!(exchange.ids, ["call_1"]);
+        }
+        let new_read = event("read_file", json!({"path":"guide.md"})).replace("call_1", "fresh");
+        assert!(matches!(
+            exchange.step(new_read.as_bytes(), &[]),
+            Ok(Step::Invoke(_))
+        ));
+        assert_eq!(exchange.ids, ["call_1", "fresh"]);
+
+        let mut after_command = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let command = event("run_cli", json!({"command":"echo fixture"}));
+        after_command.step(command.as_bytes(), &[]).unwrap();
+        after_command
+            .result("call_1", json!({"exit_code":0}), &[])
+            .unwrap();
+        assert_eq!(
+            after_command.step(invalid.as_bytes(), &[]).err(),
+            Some(FailureCode::ToolArgumentsInvalid)
+        );
+    }
+
+    #[test]
+    fn fragments_cannot_mix_identities_or_hide_a_secret_in_a_second_read() {
+        let start = call(0, "first", "read_file", r#"{"path":""#);
+        let end = call(0, "first", "read_file", r#"a"}"#);
+        for other in [
+            call(0, "changed", "read_file", r#"a"}"#),
+            call(0, "first", "write_file", r#"a"}"#),
+            json!({"function":{"arguments":r#"a"}"#}}),
+        ] {
+            let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+            let raw = stream(&[json!({"tool_calls":[start]}), json!({"tool_calls":[other]})]);
+            assert_eq!(
+                exchange.step(raw.as_bytes(), &[]).err(),
+                Some(FailureCode::ToolCallIdentityInvalid)
+            );
+            assert!(exchange.ids.is_empty());
+        }
+        let raw = stream(&[
+            json!({"tool_calls":[start, call(1,"other","read_file",r#"{"path":"priv"#)]}),
+            json!({"tool_calls":[end, call(1,"other","read_file",r#"ate-key"}"#)]}),
+        ]);
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        assert_eq!(
+            exchange.step(raw.as_bytes(), &["private-key"]).err(),
+            Some(FailureCode::ModelStreamInvalid)
+        );
+        assert!(exchange.rejected_id.is_none() && exchange.ids.is_empty());
+    }
+
+    #[test]
+    fn batch_limits_count_every_call_before_dispatch() {
+        let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
+        let listing = event("list_files", json!({"path":"."}));
+        exchange.step(listing.as_bytes(), &[]).unwrap();
+        let mut calls = (0..MAX_CALLS)
+            .map(|index| {
+                call(
+                    index,
+                    &format!("read_{index}"),
+                    "read_file",
+                    &json!({"path":index.to_string()}).to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for invalid in [
+            json!(calls),
+            json!([call(usize::MAX, "outside", "read_file", "{}")]),
+            json!([
+                call(0, "big", "read_file", &"x".repeat(130 << 10)),
+                call(1, "large", "read_file", &"y".repeat(130 << 10))
+            ]),
+        ] {
+            let raw = stream(&[json!({"tool_calls":invalid})]);
+            assert_eq!(
+                exchange.step(raw.as_bytes(), &[]).err(),
+                Some(FailureCode::ToolCallLimit)
+            );
+            assert_eq!(exchange.ids, ["call_1"]);
+        }
+        calls.pop();
+        let raw = stream(&[json!({"tool_calls":calls})]);
+        exchange.step(raw.as_bytes(), &[]).unwrap();
+        assert_eq!(exchange.ids.len(), MAX_CALLS);
+        assert_eq!(
+            exchange.step(listing.as_bytes(), &[]).err(),
+            Some(FailureCode::ToolCallLimit)
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsafe_batches_before_any_action() {
+        let first = call(0, "read_1", "read_file", r#"{"path":"a"}"#);
+        for (other, expected) in [
+            (
+                call(1, "read_1", "read_file", r#"{"path":"b"}"#),
+                "TOOL_CALL_DUPLICATE",
+            ),
+            (call(1, "other", "unknown", "{}"), "TOOL_NAME_INVALID"),
+            (
+                call(1, "other", "run_cli", r#"{"command":"echo no"}"#),
+                "TOOL_BATCH_UNSUPPORTED",
+            ),
+            (
+                call(1, "other", "write_file", r#"{"path":"b","content":"no"}"#),
+                "TOOL_BATCH_UNSUPPORTED",
+            ),
+            (
+                call(1, "other", "read_file", r#"{"wrong":"b"}"#),
+                "TOOL_ARGUMENTS_INVALID",
+            ),
+            (
+                call(2, "other", "read_file", r#"{"path":"b"}"#),
+                "TOOL_CALL_IDENTITY_INVALID",
+            ),
+        ] {
+            let mut exchange = Exchange::new(REQUEST, WorkspaceAccess::Full).unwrap();
+            let batch = stream(&[json!({"tool_calls":[first, other]})]);
+            assert_eq!(json!(exchange.step(batch.as_bytes(), &[]).err()), expected);
+            assert!(exchange.ids.is_empty());
+            assert_eq!(exchange.body["messages"].as_array().unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn only_armed_owner_modes_offer_tools_and_save_outputs() {
         assert!(Exchange::new(REQUEST, WorkspaceAccess::None).is_none());
@@ -185,15 +513,23 @@ mod tests {
             let raw = event(name, args);
             assert!(read.step(raw.as_bytes(), &[]).is_err());
             let mut full = Exchange::new(REQUEST, WorkspaceAccess::Full).unwrap();
-            match full.step(raw.as_bytes(), &[]).unwrap() {
-                Step::Invoke(Action::WriteFile { path, content }) => {
+            let Step::Invoke(actions) = full.step(raw.as_bytes(), &[]).unwrap() else {
+                panic!("expected a tool")
+            };
+            match actions.as_slice() {
+                [(_, Action::WriteFile { path, content })] => {
                     assert_eq!((path.as_str(), content.as_str()), ("a", "ok"))
                 }
-                Step::Invoke(Action::RunCli {
-                    command,
-                    directory,
-                    output,
-                }) => {
+                [
+                    (
+                        _,
+                        Action::RunCli {
+                            command,
+                            directory,
+                            output,
+                        },
+                    ),
+                ] => {
                     assert!(directory.is_none());
                     assert_eq!(
                         (command.as_str(), output.as_deref()),
@@ -205,14 +541,18 @@ mod tests {
         }
         let mut list = Exchange::new(REQUEST, WorkspaceAccess::Read).unwrap();
         assert!(
-            matches!(list.step(event("list_files", json!({"path":"."})).as_bytes(), &[]), Ok(Step::Invoke(Action::ListFiles {path})) if path == ".")
+            matches!(list.step(event("list_files", json!({"path":"."})).as_bytes(), &[]), Ok(Step::Invoke(actions)) if matches!(actions.as_slice(), [(_, Action::ListFiles {path})] if path == "."))
         );
         let raw = event("read_file", json!({"path":"a"}));
         assert!(
-            matches!(read.step(raw.as_bytes(), &[]), Ok(Step::Invoke(Action::ReadFile {path})) if path == "a")
+            matches!(read.step(raw.as_bytes(), &[]), Ok(Step::Invoke(actions)) if matches!(actions.as_slice(), [(_, Action::ReadFile {path})] if path == "a"))
         );
-        read.result(json!({"text":"private-fixture"}), &["private-fixture"])
-            .unwrap();
+        read.result(
+            "call_1",
+            json!({"text":"private-fixture"}),
+            &["private-fixture"],
+        )
+        .unwrap();
         assert!(read.request(20).is_none());
         let next = String::from_utf8(read.request(8192).unwrap()).unwrap();
         assert!(!next.contains("private-fixture"));
@@ -238,7 +578,7 @@ mod tests {
                     r#"\"path\":\".\""#,
                     r#"\"path\":\"..\",\"pa\\u0074h\":\".\""#,
                 ),
-                ToolCallInvalid,
+                ToolArgumentsInvalid,
             ),
         ] {
             assert_ne!(call, invalid);
@@ -258,11 +598,11 @@ mod tests {
             (call.repeat(2), ModelStreamInvalid),
             (
                 call.replace("\"index\":0,\"type\"", "\"index\":1,\"type\""),
-                ToolCallInvalid,
+                ToolCallIdentityInvalid,
             ),
-            (call.replace("call_1", "bad id"), ToolCallInvalid),
-            (call.replace("list_files", "unknown"), ToolCallInvalid),
-            (event("read_file", json!({"other":"."})), ToolCallInvalid),
+            (call.replace("call_1", "bad id"), ToolCallIdentityInvalid),
+            (call.replace("list_files", "unknown"), ToolNameInvalid),
+            (event("run_cli", json!({"other":"."})), ToolArgumentsInvalid),
             (
                 event("write_file", json!({"path":"a","content":"b"})),
                 WorkspaceAccessDenied,
@@ -278,7 +618,7 @@ mod tests {
         ));
         assert_eq!(
             exchange.step(call.as_bytes(), &[]).err(),
-            Some(ToolCallInvalid)
+            Some(ToolCallDuplicate)
         );
         assert_eq!(exchange.ids.len(), 1);
     }

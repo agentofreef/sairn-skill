@@ -188,6 +188,69 @@ fn sse(message: Value) -> String {
     anthropic::stream(message.to_string().as_bytes(), "test-model").unwrap()
 }
 
+#[test]
+fn workspace_answer_matches_probe_and_preserves_text_and_usage() {
+    let first = json!({"choices":[{"index":0,"delta":{
+        "role":"assistant","content":"sample.","reasoning_content":"checking"
+    },"finish_reason":null}]});
+    let stop = json!({"choices":[{"index":0,"delta":{"content":"txt"},"finish_reason":"stop"}]});
+    let usage = r#"data: {"choices":[], "usage":{"total_tokens":19}}"#;
+    let expected = format!(
+        ": ping\r\n\r\ndata: {first}\r\n\r\ndata: {stop}\r\n\r\n{usage}\r\n\r\ndata: [DONE]\r\n\r\n"
+    );
+    let key = "fixture-private-key";
+    for data in [
+        expected.replace(r#""content":"txt""#, r#""content":"txt","tool_calls":[]"#),
+        expected.replace(r#""delta":{"#, r#""delta":{"tool\u005fcalls": [ ],"#),
+    ] {
+        assert_eq!(
+            tool_stream::probe_answer(data.as_bytes(), key).as_deref(),
+            Some(TOOL_SAMPLE)
+        );
+        assert_eq!(
+            tool_stream::chat(data.as_bytes(), &[key], true),
+            Err(FailureCode::ToolCallInvalid)
+        );
+        let answer = tool_stream::workspace_answer(data.into_bytes()).unwrap();
+        assert_eq!(
+            tool_stream::chat(&answer, &[key], true),
+            Ok((expected.as_str(), false))
+        );
+        assert_eq!(
+            tool_stream::workspace_answer(answer).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn workspace_answer_never_hides_calls_or_invalid_fields() {
+    let text = sse(answer());
+    let calls = sse(call());
+    let with_delta = |delta: &str| text.replace(r#""delta":{}"#, &format!(r#""delta":{delta}"#));
+    for data in [
+        calls.replace(
+            r#""finish_reason":"tool_calls""#,
+            r#""finish_reason":"stop""#,
+        ),
+        calls,
+        with_delta(r#"{"tool_calls":{}}"#),
+        with_delta(r#"{"tool_calls":[{}],"tool\u005fcalls":[]}"#),
+        with_delta(r#"{"tool_calls":[],"function_call":{}}"#),
+        with_delta(r#"{"tool_calls":[],"audio":{}}"#),
+        with_delta(r#"{"tool_calls":[],"tool_call_id":"call_1"}"#),
+        with_delta(r#"{"tool_calls":[],"role":"user"}"#),
+        with_delta(r#"{"tool_calls":[],"content":{}}"#),
+        text.replace(
+            r#""finish_reason":"stop""#,
+            r#""finish_reason":"tool_calls""#,
+        ),
+    ] {
+        assert!(tool_stream::probe_answer(data.as_bytes(), "fixture-private-key").is_none());
+        assert!(tool_stream::workspace_answer(data.into_bytes()).is_err());
+    }
+}
+
 async fn tool_exchange(
     format: Format,
     replies: Vec<String>,
@@ -321,7 +384,12 @@ async fn tool_probe_rejects_duplicate_input_keys_before_sending_the_sample() {
 async fn tool_probe_rejects_unsafe_calls_and_incomplete_or_wrong_final_answers() {
     let valid = sse(call());
     let text = sse(answer());
+    let mut batch = call();
+    batch["content"].as_array_mut().unwrap().push(json!({
+        "type":"tool_use","id":"call_2","name":"list_files","input":{"path":"."}
+    }));
     for invalid in [
+        sse(batch),
         valid.replace("list_files", "run_cli"),
         valid.replace(r#"\".\""#, r#"\"..\""#),
         valid.replace("call_1", "fixture-private-key"),

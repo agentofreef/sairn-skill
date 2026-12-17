@@ -1,5 +1,7 @@
 use crate::codex::TurnError;
 #[cfg(any(windows, test))]
+use crate::turn::TurnTrace;
+#[cfg(any(windows, test))]
 use agent_social_runtime::llm::ChatFailure;
 pub(super) use agent_social_runtime::llm::tool_stream::{private_json, private_text};
 use agent_social_runtime::llm::{
@@ -28,22 +30,57 @@ enum Phase {
 #[cfg(any(windows, test))]
 pub(super) async fn send_chat<Attempt: Future<Output = Result<Vec<u8>, ChatFailure>>>(
     body: Vec<u8>,
-    tools: u16,
+    trace: &TurnTrace,
     mut send: impl FnMut(Vec<u8>) -> Attempt,
 ) -> Result<Vec<u8>, ChatFailure> {
-    if tools != 0 {
-        return send(body).await;
-    }
-    match send(body.clone()).await {
-        Err(ChatFailure {
-            code: FailureCode::ModelConnectionFailed,
-            http_status: None,
-        }) => {
+    let retry = trace.can_retry_connection().then(|| body.clone());
+    let result = match (send(body).await, retry) {
+        (
+            Err(ChatFailure {
+                code: FailureCode::ModelConnectionFailed,
+                http_status: None,
+            }),
+            Some(body),
+        ) => {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             send(body).await
         }
-        result => result,
+        (result, _) => result,
+    };
+    if result.is_ok() {
+        trace.model_responded();
     }
+    result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_correction_connection_failure_is_not_an_unsent_turn_even_without_tools() {
+    use agent_social_runtime::llm::FailureCode::ModelConnectionFailed;
+    use serde_json::json;
+    use std::time::Duration;
+
+    let trace = TurnTrace::default();
+    let first = send_chat(vec![], &trace, |_| async { Ok(vec![1]) }).await;
+    assert_eq!(first, Ok(vec![1]));
+    let mut attempts = 0;
+    let failure = send_chat(vec![2], &trace, |_| {
+        attempts += 1;
+        std::future::ready(Err(ChatFailure {
+            code: ModelConnectionFailed,
+            http_status: None,
+        }))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    trace.fail(failure.code, failure.http_status);
+    let (record, notice) = trace.failed(Duration::ZERO, &TurnError::Execution, "jcode", true);
+    let record = json!(record);
+    assert_eq!(record["toolCount"], 0);
+    assert_eq!(record["retrySafe"], false);
+    assert_eq!(record["code"], "MODEL_CONNECTION_FAILED");
+    assert!(notice.is_none());
 }
 
 #[cfg(test)]
@@ -63,7 +100,11 @@ async fn retries_only_one_proven_unsent_attempt_before_tools() {
     ] {
         let failure = ChatFailure { code, http_status };
         let mut count = 0;
-        let result = send_chat(vec![1, 2], tools, |body| {
+        let trace = TurnTrace::default();
+        for _ in 0..tools {
+            trace.tool_started();
+        }
+        let result = send_chat(vec![1, 2], &trace, |body| {
             count += 1;
             assert_eq!(body, [1, 2]);
             std::future::ready(Err(failure))
@@ -80,7 +121,10 @@ async fn retries_only_one_proven_unsent_attempt_before_tools() {
         Ok(vec![7]),
     ]
     .into_iter();
-    let result = send_chat(vec![9], 0, |_| std::future::ready(attempts.next().unwrap())).await;
+    let result = send_chat(vec![9], &TurnTrace::default(), |_| {
+        std::future::ready(attempts.next().unwrap())
+    })
+    .await;
     assert_eq!(result, Ok(vec![7]));
 }
 

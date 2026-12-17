@@ -1,6 +1,11 @@
-use super::FailureCode::{self, ModelResponseInterrupted, ModelStreamInvalid, ToolCallInvalid};
+use super::FailureCode::{
+    self, ModelResponseInterrupted, ModelStreamInvalid, ToolArgumentsInvalid, ToolCallDuplicate,
+    ToolCallIdentityInvalid, ToolCallInvalid, ToolCallLimit,
+};
 use serde_json::{Value, json};
+use std::ops::Range;
 
+pub const MAX_CALLS: usize = 12;
 const MAX_ARGUMENTS: usize = 256 << 10;
 
 pub fn private_text(text: &str, secrets: &[&str]) -> bool {
@@ -47,7 +52,7 @@ fn validate_stream<'raw>(
     raw: &'raw [u8],
     secrets: &[&str],
     text_only: bool,
-    mut capture: impl FnMut(&Value) -> Result<(), FailureCode>,
+    mut visit: impl FnMut(Range<usize>, &mut Value) -> Result<(), FailureCode>,
 ) -> Result<(&'raw str, bool), FailureCode> {
     let raw = std::str::from_utf8(raw).map_err(|_| ModelStreamInvalid)?;
     if !raw.ends_with('\n') {
@@ -59,10 +64,14 @@ fn validate_stream<'raw>(
     let mut finish = None;
     let mut done = false;
     let mut output = String::new();
-    for line in raw
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with(':'))
-    {
+    let mut offset = 0;
+    for record in raw.split_terminator('\n') {
+        let line = record.strip_suffix('\r').unwrap_or(record);
+        let end = offset + line.len();
+        offset += record.len() + 1;
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
         if done {
             return Err(ModelStreamInvalid);
         }
@@ -74,7 +83,8 @@ fn validate_stream<'raw>(
             done = true;
             continue;
         }
-        let frame = super::strict_json::parse(line.as_bytes()).map_err(|_| ModelStreamInvalid)?;
+        let mut frame =
+            super::strict_json::parse(line.as_bytes()).map_err(|_| ModelStreamInvalid)?;
         if private_json(&frame, secrets) || frame.get("error").is_some() {
             return Err(ModelStreamInvalid);
         }
@@ -87,14 +97,15 @@ fn validate_stream<'raw>(
             [choice] if choice["index"].as_u64() == Some(0) && finish.is_none() => choice,
             _ => return Err(ModelStreamInvalid),
         };
-        let delta = &choice["delta"];
-        if !choice["message"].is_null() || !delta.is_object() {
+        if !choice["message"].is_null() || !choice["delta"].is_object() {
             return Err(ModelStreamInvalid);
         }
+        visit(end - line.len()..end, &mut frame)?;
+        let choice = &frame["choices"][0];
+        let delta = &choice["delta"];
         if text_only && !no_call_fields(delta) {
             return Err(ToolCallInvalid);
         }
-        capture(delta)?;
         for key in ["content", "reasoning_content"] {
             if let Some(value) = delta[key].as_str() {
                 output.push_str(value);
@@ -131,106 +142,178 @@ pub fn chat<'raw>(
     secrets: &[&str],
     text_only: bool,
 ) -> Result<(&'raw str, bool), FailureCode> {
-    validate_stream(raw, secrets, text_only, |_| Ok(()))
+    validate_stream(raw, secrets, text_only, |_, _| Ok(()))
+}
+
+fn assistant_delta(frame: &mut Value) -> Result<&mut Value, FailureCode> {
+    let delta = &mut frame["choices"][0]["delta"];
+    if !delta["function_call"].is_null()
+        || !delta["audio"].is_null()
+        || !delta["tool_call_id"].is_null()
+        || (!delta["role"].is_null() && delta["role"] != "assistant")
+        || ["content", "reasoning_content"]
+            .iter()
+            .any(|field| !delta[field].is_null() && !delta[field].is_string())
+    {
+        return Err(ModelStreamInvalid);
+    }
+    Ok(delta)
+}
+
+pub fn workspace_answer(data: Vec<u8>) -> Result<Vec<u8>, FailureCode> {
+    let mut answer = Vec::new();
+    let mut copied = 0;
+    validate_stream(&data, &[], true, |payload, frame| {
+        let delta = assistant_delta(frame)?;
+        if delta["tool_calls"].as_array().is_some_and(Vec::is_empty) {
+            delta
+                .as_object_mut()
+                .ok_or(ModelStreamInvalid)?
+                .remove("tool_calls");
+            answer.extend_from_slice(&data[copied..payload.start]);
+            serde_json::to_writer(&mut answer, frame).map_err(|_| ModelStreamInvalid)?;
+            copied = payload.end;
+        }
+        Ok(())
+    })?;
+    if copied == 0 {
+        return Ok(data);
+    }
+    answer.extend_from_slice(&data[copied..]);
+    Ok(answer)
 }
 
 pub enum Completion {
     Answer(String),
-    Call {
-        id: String,
-        name: String,
-        input: Value,
+    Calls {
+        calls: Vec<ToolCall>,
         message: Value,
     },
+}
+
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Default)]
+struct Fragments {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn merge_identity(field: &mut String, value: &Value) -> Result<(), FailureCode> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let text = value.as_str().ok_or(ToolCallIdentityInvalid)?;
+    if field.is_empty() {
+        field.push_str(text);
+    } else if !text.is_empty() && field != text {
+        return Err(ToolCallIdentityInvalid);
+    }
+    Ok(())
+}
+
+impl Fragments {
+    fn append(&mut self, call: &Value, remaining: &mut usize) -> Result<(), FailureCode> {
+        let function = &call["function"];
+        if (!call["type"].is_null() && call["type"] != "function")
+            || !(function.is_object() || function.is_null() && call["id"].is_string())
+        {
+            return Err(ToolCallInvalid);
+        }
+        merge_identity(&mut self.id, &call["id"])?;
+        merge_identity(&mut self.name, &function["name"])?;
+        if !function["arguments"].is_null() {
+            let fragment = function["arguments"].as_str().ok_or(ToolArgumentsInvalid)?;
+            *remaining = remaining.checked_sub(fragment.len()).ok_or(ToolCallLimit)?;
+            self.arguments.push_str(fragment);
+        }
+        Ok(())
+    }
 }
 
 pub fn decode(data: &[u8], secrets: &[&str]) -> Result<Completion, FailureCode> {
     let mut content = String::new();
     let mut reasoning = String::new();
-    let mut identity = None;
-    let mut arguments = String::new();
-    let (_, called) = validate_stream(data, secrets, false, |delta| {
-        if !delta["function_call"].is_null()
-            || !delta["audio"].is_null()
-            || !delta["tool_call_id"].is_null()
-            || (!delta["role"].is_null() && delta["role"] != "assistant")
-            || ["content", "reasoning_content"]
-                .iter()
-                .any(|field| !delta[field].is_null() && !delta[field].is_string())
-        {
-            return Err(ModelStreamInvalid);
-        }
+    let mut fragments = Vec::new();
+    let mut remaining = MAX_ARGUMENTS;
+    let (_, called) = validate_stream(data, secrets, false, |_, frame| {
+        let delta = assistant_delta(frame)?;
         content.push_str(delta["content"].as_str().unwrap_or_default());
         reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
         if delta["tool_calls"].is_null() {
             return Ok(());
         }
-        let [call] = delta["tool_calls"]
-            .as_array()
-            .ok_or(ToolCallInvalid)?
-            .as_slice()
-        else {
-            return Err(ToolCallInvalid);
-        };
-        let function = &call["function"];
-        if call["index"] != 0
-            || (!call["type"].is_null() && call["type"] != "function")
-            || !function.is_object()
-        {
-            return Err(ToolCallInvalid);
-        }
-        if identity.is_none() {
-            let id = call["id"]
-                .as_str()
-                .filter(|id| valid_id(id))
-                .ok_or(ToolCallInvalid)?;
-            let name = function["name"].as_str().ok_or(ToolCallInvalid)?;
-            identity = Some((id.to_owned(), name.to_owned()));
-        } else if !call["id"].is_null() || !function["name"].is_null() {
-            return Err(ToolCallInvalid);
-        }
-        if !function["arguments"].is_null() {
-            arguments.push_str(function["arguments"].as_str().ok_or(ToolCallInvalid)?);
-        }
-        if arguments.len() > MAX_ARGUMENTS {
-            return Err(ToolCallInvalid);
+        let mut seen = [false; MAX_CALLS];
+        for call in delta["tool_calls"].as_array().ok_or(ToolCallInvalid)? {
+            let index = call["index"].as_u64().ok_or(ToolCallIdentityInvalid)?;
+            if index >= MAX_CALLS as u64 {
+                return Err(ToolCallLimit);
+            }
+            let index = index as usize;
+            if seen[index] {
+                return Err(ToolCallIdentityInvalid);
+            }
+            seen[index] = true;
+            if fragments.len() <= index {
+                fragments.resize_with(index + 1, Fragments::default);
+            }
+            fragments[index].append(call, &mut remaining)?;
         }
         Ok(())
     })?;
-    if called != identity.is_some() {
+    if called == fragments.is_empty() {
         return Err(ToolCallInvalid);
     }
     if private_text(&content, secrets) || private_text(&reasoning, secrets) {
         return Err(ModelStreamInvalid);
     }
-    let Some((id, name)) = identity else {
+    if !called {
         return Ok(Completion::Answer(content));
-    };
-    let input = super::strict_json::parse(arguments.as_bytes()).map_err(|_| ToolCallInvalid)?;
-    if private_json(&input, secrets) {
-        return Err(ToolCallInvalid);
     }
-    let mut message = json!({"role":"assistant","content":content,"tool_calls":[{
-        "id":id,"type":"function","function":{"name":name,"arguments":arguments}
-    }]});
+    let mut calls: Vec<ToolCall> = Vec::with_capacity(fragments.len());
+    let mut wire = Vec::with_capacity(fragments.len());
+    for Fragments {
+        id,
+        name,
+        arguments,
+    } in fragments
+    {
+        if !valid_id(&id) || name.is_empty() {
+            return Err(ToolCallIdentityInvalid);
+        }
+        if calls.iter().any(|previous| previous.id == id) {
+            return Err(ToolCallDuplicate);
+        }
+        let input =
+            super::strict_json::parse(arguments.as_bytes()).map_err(|_| ToolArgumentsInvalid)?;
+        if private_text(&arguments, secrets) || private_json(&input, secrets) {
+            return Err(ModelStreamInvalid);
+        }
+        wire.push(
+            json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
+        );
+        calls.push(ToolCall { id, name, input });
+    }
+    let mut message = json!({"role":"assistant","content":content,"tool_calls":wire});
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
-    Ok(Completion::Call {
-        id,
-        name,
-        input,
-        message,
-    })
+    Ok(Completion::Calls { calls, message })
 }
 
 pub(super) fn probe_call(data: &[u8], key: &str) -> Option<String> {
-    match decode(data, &[key]).ok()? {
-        Completion::Call {
-            id, name, input, ..
-        } if name == "list_files" && input == json!({"path":"."}) => Some(id),
-        _ => None,
-    }
+    let Completion::Calls { calls, .. } = decode(data, &[key]).ok()? else {
+        return None;
+    };
+    let [call] = calls.as_slice() else {
+        return None;
+    };
+    (call.name == "list_files" && call.input == json!({"path":"."})).then(|| call.id.clone())
 }
 
 pub(super) fn probe_answer(data: &[u8], key: &str) -> Option<String> {

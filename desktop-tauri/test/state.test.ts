@@ -237,6 +237,14 @@ test('the local inspector decodes only bounded turn evidence, independently of w
   assert.equal(untrusted?.lastTurn?.code, 'UNKNOWN');
   assert.equal(untrusted?.lastTurn?.model, undefined);
   assert.equal(untrusted?.lastTurn?.httpStatus, undefined);
+  const tool = { ...lastTurn, stage: 'tool', httpStatus: 200 };
+  for (const code of ['TOOL_CALL_INVALID', 'TOOL_CALL_IDENTITY_INVALID', 'TOOL_CALL_DUPLICATE', 'TOOL_CALL_LIMIT',
+    'TOOL_ARGUMENTS_INVALID', 'TOOL_NAME_INVALID', 'TOOL_BATCH_UNSUPPORTED']) {
+    const failure = { ...tool, code };
+    assert.deepEqual(project({ ...failure, callId: 'private id', name: 'private tool', arguments: 'private input' })?.lastTurn, failure);
+    assert.equal(project({ ...failure, httpStatus: undefined, retrySafe: true })?.lastTurn, undefined);
+  }
+  assert.equal(project({ ...tool, code: 'TOOL_NAME_INVALID: private tool' })?.lastTurn?.code, 'UNKNOWN');
   for (const fields of [{ id: 'private output' }, { at: '2026-02-30T12:00:00Z' }, { at: '2026-12-06' }, { outcome: 'pending' },
     { outcome: 'success' }, { stage: 'complete' }, { stage: 'private output' }, { toolCount: -1 }, { elapsedMs: 1.2 }, { retrySafe: 'true' }]) {
     assert.deepEqual(project({ ...lastTurn, ...fields }), { ...workspace, inboxReady: false });

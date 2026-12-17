@@ -8,7 +8,7 @@ use crate::{
     },
     turn::TurnTrace,
 };
-use agent_social_runtime::llm::{FailureCode, Status};
+use agent_social_runtime::llm::{FailureCode, Status, tool_stream::workspace_answer};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -203,7 +203,7 @@ async fn dispatch(
 
 impl Route {
     async fn upstream(&self, body: Vec<u8>) -> Result<Vec<u8>, StatusCode> {
-        send_chat(body, self.trace.tool_count(), |body| {
+        send_chat(body, &self.trace, |body| {
             self.provider
                 .complete_chat_detailed(&self.client, body, MAX_RESPONSE)
         })
@@ -257,13 +257,24 @@ async fn complete(route: &Route, request: Request) -> Result<String, StatusCode>
                 .step(&data, &secrets)
                 .map_err(|code| route.invalid_response(code))?
             {
-                Step::Complete => break data,
-                Step::Invoke(action) => {
-                    route.trace.tool_started();
-                    let result = workspace.invoke(action, &secrets).await;
-                    exchange
-                        .result(result, &secrets)
-                        .ok_or(StatusCode::BAD_GATEWAY)?;
+                Step::Complete => {
+                    break workspace_answer(data).map_err(|code| route.invalid_response(code))?;
+                }
+                Step::Correct => continue,
+                Step::Invoke(actions) => {
+                    workspace
+                        .check_batch(&actions)
+                        .map_err(|code| route.invalid_response(code))?;
+                    for (id, action) in actions {
+                        route.trace.tool_started();
+                        let result = workspace
+                            .invoke(action, &secrets)
+                            .await
+                            .map_err(|code| route.invalid_response(code))?;
+                        exchange
+                            .result(&id, result, &secrets)
+                            .ok_or(StatusCode::BAD_GATEWAY)?;
+                    }
                 }
             }
         }

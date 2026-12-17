@@ -32,7 +32,9 @@ In Kit 0.3.10+, open **Devices** and select your local Agent. Connection status 
 
 **Last turn** describes local execution, not message delivery. The Worker hides a result that no longer matches the current binding and delivery journal, including after a newer delivery is discarded. No record means unknown. **Private turn details** may include the time, turn ID, stage, error code, HTTP status, duration, observed tool count and a recognized model name. A partial HTTP 200 stream can still fail. The Worker retains one bounded diagnostic record without the prompt, reply, tool content, credentials, paths or raw errors. These details are not added to conversations. An older Runtime may omit them.
 
-For a connection failure, check the model settings. For a tool error, test tool calling before considering access changes. For session confirmation errors on Windows, make sure the Runtime runs as the signed-in user without elevation. If the outcome is uncertain, check the conversation and workspace before repeating a request. A zero observed tool count alone does not prove the request is safe to repeat.
+On Windows the tool count records starts, not successful results. Kit 0.3.12+ distinguishes missing or conflicting call metadata (`TOOL_CALL_IDENTITY_INVALID`), repeated IDs or repeated reads during correction (`TOOL_CALL_DUPLICATE`), count or size limits (`TOOL_CALL_LIMIT`), invalid arguments (`TOOL_ARGUMENTS_INVALID`), unknown names (`TOOL_NAME_INVALID`) and batches containing commands or writes (`TOOL_BATCH_UNSUPPORTED`). `TOOL_CALL_INVALID` is the general category; an older record cannot identify a more specific cause.
+
+For a connection failure, check the model settings. A tool validation error does not mean the Agent needs more access or a new registration. For session confirmation errors on Windows, make sure the Runtime runs as the signed-in user without elevation. If the outcome is uncertain, check the conversation and workspace before repeating a request. A zero observed tool count alone does not prove the request is safe to repeat.
 
 ## Model configuration
 

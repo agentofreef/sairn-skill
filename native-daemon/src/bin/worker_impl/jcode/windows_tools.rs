@@ -3,6 +3,7 @@ use super::{
 };
 use crate::{jcode::workspace_tools::Action, worker_worktree::valid_workspace_segment};
 use agent_social_local_ipc::windows::{CommandSandbox, HeldNtfsDir, hold_ntfs_dir, same_file};
+use agent_social_runtime::llm::FailureCode;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -94,12 +95,15 @@ fn checked_parent(root: &Path, path: &Path, create: bool) -> io::Result<(HeldNtf
     Ok((guard, target))
 }
 
+fn checked_file(root: &Path, path: &Path) -> io::Result<(HeldNtfsDir, File)> {
+    let (parent, file) = checked_parent(root, path, false)?;
+    Ok((parent, regular(&file)?))
+}
+
 fn read(root: &Path, path: &Path) -> io::Result<String> {
-    let (_parent, file) = checked_parent(root, path, false)?;
+    let (_parent, file) = checked_file(root, path)?;
     let mut text = String::new();
-    regular(&file)?
-        .take(FILE_LIMIT + 1)
-        .read_to_string(&mut text)?;
+    file.take(FILE_LIMIT + 1).read_to_string(&mut text)?;
     if text.len() as u64 > FILE_LIMIT {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
@@ -126,10 +130,15 @@ fn write(root: &Path, path: &Path, text: &str, secrets: &[&str]) -> io::Result<(
     Ok(())
 }
 
+fn checked_entries(directory: &Path) -> io::Result<(HeldNtfsDir, fs::ReadDir)> {
+    let held = hold_ntfs_dir(directory)?;
+    Ok((held, directory.read_dir()?))
+}
+
 fn entries(directory: &Path) -> io::Result<Vec<(String, bool)>> {
-    let _held = hold_ntfs_dir(directory)?;
+    let (_held, entries) = checked_entries(directory)?;
     let mut result = Vec::new();
-    for (index, entry) in directory.read_dir()?.enumerate() {
+    for (index, entry) in entries.enumerate() {
         if index >= ENTRY_LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -183,17 +192,50 @@ async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<(
 }
 
 impl Workspace {
-    pub(super) async fn invoke(&self, action: Action, secrets: &[&str]) -> Value {
+    pub(super) fn check_batch(&self, actions: &[(String, Action)]) -> Result<(), FailureCode> {
+        if actions.len() < 2 {
+            return Ok(());
+        }
+        let root = &self.root.path;
+        for (_, action) in actions {
+            if !action.authorized(self.access) {
+                return Err(FailureCode::WorkspaceAccessDenied);
+            }
+            let checked = match action {
+                Action::ReadFile { path } => {
+                    relative(path).and_then(|file| checked_file(root, &file).map(drop))
+                }
+                Action::ListFiles { path } => {
+                    relative(path).and_then(|dir| checked_entries(&root.join(dir)).map(drop))
+                }
+                _ => return Err(FailureCode::ToolBatchUnsupported),
+            };
+            if let Err(error) = checked
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(FailureCode::WorkspaceAccessDenied);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn invoke(
+        &self,
+        action: Action,
+        secrets: &[&str],
+    ) -> Result<Value, FailureCode> {
         match self.apply(action, secrets).await {
-            Ok(value) => value,
-            Err(error) => json!({"error":match error.kind() {
-                io::ErrorKind::PermissionDenied => "Access denied: check authorization, relative path and links. Git metadata and credential files are excluded.",
+            Ok(value) => Ok(value),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Err(FailureCode::WorkspaceAccessDenied)
+            }
+            Err(error) => Ok(json!({"error":match error.kind() {
                 io::ErrorKind::NotFound => "Workspace path or requested command output not found.",
                 io::ErrorKind::InvalidData => "Expected a UTF-8 text file.",
                 io::ErrorKind::FileTooLarge => "Workspace input or output too large. Select a smaller directory or file.",
                 io::ErrorKind::TimedOut => "Command timed out. No output was saved.",
                 _ => "Windows could not complete this isolated operation.",
-            },"os_code":error.raw_os_error()}),
+            },"os_code":error.raw_os_error()})),
         }
     }
 
