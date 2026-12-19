@@ -1,3 +1,4 @@
+use super::project::Binding;
 use agent_social_local_ipc as ipc;
 #[cfg(windows)]
 use agent_social_local_ipc::windows::{
@@ -73,6 +74,43 @@ pub(crate) fn configs(state: &Path) -> Result<Vec<Value>, RegistryError> {
         .map(|records| records.into_iter().map(|(raw, _)| raw).collect())
 }
 
+pub(crate) fn private_files(record: &Value) -> impl Iterator<Item = &Path> {
+    [
+        "credentialFile",
+        "jcodeEnvFile",
+        "codexEnvFile",
+        "claudeEnvFile",
+        "jcode",
+        "codex",
+        "claude",
+    ]
+    .into_iter()
+    .filter_map(|field| record[field].as_str())
+    .map(Path::new)
+}
+
+pub(crate) fn project_excludes_agents(
+    state: &Path,
+    root: &Path,
+    configs: &[Value],
+) -> Result<bool, RegistryError> {
+    let legacy = State::open(state)?
+        .legacy()
+        .map_err(|_| RegistryError::Config)?;
+    Ok(excludes_private_files(root, &legacy, configs.iter()))
+}
+
+fn excludes_private_files<'a>(
+    root: &Path,
+    legacy: &LegacyConfig,
+    records: impl Iterator<Item = &'a Value>,
+) -> bool {
+    !project_conflict(root, Path::new(&legacy.credential_file))
+        && !records
+            .flat_map(private_files)
+            .any(|path| project_conflict(root, path))
+}
+
 pub(crate) fn new_binding(
     state: &Path,
     alias: &str,
@@ -107,6 +145,13 @@ pub(crate) fn workspace_profile(record: &Value) -> Result<WorkspaceProfile, Regi
     })
 }
 
+pub(crate) fn unlinked_workspace(directory: &Path, alias: &str) -> PathBuf {
+    directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_owned())
+        .join(format!("worktree-{alias}"))
+}
+
 pub(crate) fn valid_settings(value: &Value) -> bool {
     value.is_object()
         && serde_json::from_value::<Settings>(value.clone()).is_ok_and(|settings| settings.valid())
@@ -128,7 +173,8 @@ pub(crate) fn runnable(
     id: &str,
 ) -> Result<Option<(Value, String)>, RegistryError> {
     let state = State::open(state)?;
-    let Some((raw, config)) = state.configs()?.into_iter().find(|(_, config)| {
+    let mut configs = state.configs()?;
+    let Some(position) = configs.iter().position(|(_, config)| {
         !config.paused
             && config.connection_id == id
             && worker_base(&config.api_origin).as_deref() == Some(base)
@@ -136,9 +182,15 @@ pub(crate) fn runnable(
         return Ok(None);
     };
     let legacy = state.legacy().map_err(|_| RegistryError::Config)?;
-    if !state.can_run(&config, &legacy) {
+    let config = &configs[position].1;
+    if !state.can_run(config, &legacy)
+        || config.live_project.as_ref().is_some_and(|project| {
+            !excludes_private_files(&project.root, &legacy, configs.iter().map(|(raw, _)| raw))
+        })
+    {
         return Ok(None);
     }
+    let (raw, config) = configs.swap_remove(position);
     let (send, receive) = mpsc::sync_channel(1);
     let deadline = Instant::now() + CREDENTIAL_WAIT;
     thread::Builder::new()
@@ -197,11 +249,11 @@ pub(crate) fn roster_for(
         paths.push((PathBuf::from(&config.credential_file), true));
         entries.push(entry);
     }
-    if let Ok(legacy) = legacy
+    if let Ok(legacy) = &legacy
         && !legacy.connection_id.is_empty()
     {
         entries.push(json!({"base": worker_base(&legacy.api_origin), "id": legacy.connection_id}));
-        paths.push((PathBuf::from(legacy.credential_file), false));
+        paths.push((PathBuf::from(&legacy.credential_file), false));
     }
     let now = Utc::now();
     let runtime = state.runtime(&configs, now);
@@ -210,7 +262,7 @@ pub(crate) fn roster_for(
             if config.device_id.is_empty()
                 || entry["base"] != base
                 || config.sender_id != owner
-                || config.baseline.is_empty()
+                || (config.baseline.is_empty() && !config.project_only)
                 || !matches!(config.harness.as_str(), "jcode" | "codex")
                 || config.access() == "read-write"
             {
@@ -221,6 +273,9 @@ pub(crate) fn roster_for(
                 "path":state.workspace(config), "mode":config.workspace_mode(),
                 "access":config.access(), "harness":config.harness,
             });
+            if config.project_only {
+                entry["workspace"]["projectOnly"] = json!(true);
+            }
             if entry["runnable"] == true {
                 let binding = super::local::fingerprint(raw);
                 let name = format!("managed-{}.last-turn.json", config.id);
@@ -254,13 +309,31 @@ pub(crate) fn roster_for(
     }
     drop(guard);
     for ((_, config), entry) in configs.iter().zip(&mut entries) {
+        if let Some(project) = &config.live_project
+            && !legacy.as_ref().is_ok_and(|legacy| {
+                excludes_private_files(&project.root, legacy, configs.iter().map(|(raw, _)| raw))
+            })
+        {
+            entry["runnable"] = json!(false);
+            if let Some(workspace) = entry.get_mut("workspace") {
+                workspace["available"] = json!(false);
+                workspace["inboxReady"] = json!(false);
+            }
+            continue;
+        }
         if let Some(workspace) = entry.get_mut("workspace") {
-            workspace["available"] = json!(super::worker_worktree::checkout_available(
-                Path::new(&config.repo),
-                &config.baseline,
-                &state.workspace(config),
-                &config.branch,
-            ));
+            let available = if let Some(project) = &config.live_project {
+                project.verify(&state.path).is_ok()
+            } else {
+                !config.project_only
+                    && super::worker_worktree::checkout_available(
+                        Path::new(&config.repo),
+                        &config.baseline,
+                        &state.workspace(config),
+                        &config.branch,
+                    )
+            };
+            workspace["available"] = json!(available);
         }
     }
     collect_tokens(
@@ -456,7 +529,11 @@ impl State {
     }
 
     fn workspace(&self, config: &ManagedConfig) -> PathBuf {
-        if config.baseline.is_empty() {
+        if let Some(project) = &config.live_project {
+            project.root.clone()
+        } else if config.project_only {
+            unlinked_workspace(&self.path, &config.id)
+        } else if config.baseline.is_empty() {
             PathBuf::from(&config.repo)
         } else {
             self.path.join(format!("worktree-{}", config.id))
@@ -470,7 +547,11 @@ impl State {
             config.supported_by_worker()
                 && view.id == config.id
                 && view.repo == config.repo
-                && same_workspace(&self.workspace(config), Path::new(&view.workspace))
+                && if config.project_only || config.live_project.is_some() {
+                    self.workspace(config).as_os_str() == OsStr::new(&view.workspace)
+                } else {
+                    same_workspace(&self.workspace(config), Path::new(&view.workspace))
+                }
                 && view.baseline == config.baseline
                 && safe_text(&view.status, 512)
         }))
@@ -492,7 +573,6 @@ impl State {
     }
 
     fn view(&self, config: &ManagedConfig, now: DateTime<Utc>) -> Value {
-        let workspace = self.workspace(config);
         let (mut status, mut online, mut ready, mut last_seen) =
             ("configured".to_owned(), false, false, None);
         match self.stored_view(config) {
@@ -522,26 +602,35 @@ impl State {
             .into();
             (online, ready) = (false, false);
         }
-        #[cfg(unix)]
-        let repo_name = config
-            .repo
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("/");
-        #[cfg(windows)]
-        let repo_name = Path::new(&config.repo)
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or("/");
         let mut result = json!({
-            "id": config.id, "name": config.settings().name, "repo": config.repo,
-            "repoName": repo_name,
-            "workspace": workspace, "baseline": config.baseline, "status": status, "online": online,
+            "id": config.id, "name": config.settings().name,
+            "baseline": config.baseline, "status": status, "online": online,
             "harness": if config.harness.is_empty() { "claude" } else { &config.harness },
             "workspaceAccess": config.access(),
         });
+        if config.live_project.is_none() {
+            let workspace = self.workspace(config);
+            let repo = if config.project_only {
+                workspace.to_str().unwrap_or_default()
+            } else {
+                &config.repo
+            };
+            #[cfg(unix)]
+            let repo_name = repo
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("/");
+            #[cfg(windows)]
+            let repo_name = Path::new(repo)
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("/");
+            result["repo"] = json!(repo);
+            result["repoName"] = json!(repo_name);
+            result["workspace"] = json!(workspace);
+        }
         if ready {
             result["inboxReady"] = json!(true);
         }
@@ -644,6 +733,23 @@ fn clean_path(path: &Path) -> PathBuf {
 
 fn absolute_path(path: &str) -> bool {
     Path::new(path).is_absolute() && safe_text(path, 4096)
+}
+
+pub(crate) fn project_conflict(root: &Path, path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if within_workspace(root, path) {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(resolved) => return within_workspace(root, &resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        }
+    }
+    true
 }
 
 fn safe_text(value: &str, limit: usize) -> bool {
@@ -865,6 +971,9 @@ struct ManagedConfig {
     context_file: String,
     workspace_read: bool,
     workspace_full: bool,
+    project_only: bool,
+    #[serde(deserialize_with = "agent_social_runtime::non_null")]
+    live_project: Option<Binding>,
     harness: String,
     codex: String,
     codex_env_file: String,
@@ -908,12 +1017,18 @@ fn decode_configs(records: Vec<Value>) -> Result<Vec<(Value, ManagedConfig)>, Re
 impl ManagedConfig {
     fn workspace_mode(&self) -> &'static str {
         match self.workspace_source() {
-            "standalone" => "standalone",
-            _ => "project",
+            "folder" => "project",
+            mode => mode,
         }
     }
 
     fn workspace_source(&self) -> &'static str {
+        if self.live_project.is_some() {
+            return "live";
+        }
+        if self.project_only {
+            return "unlinked";
+        }
         let base = worker_base(&self.api_origin).unwrap_or_default();
         let managed = |key: String| {
             Path::new(&self.repo).ends_with(Path::new("agent-repositories").join(key))
@@ -945,9 +1060,9 @@ impl ManagedConfig {
             && self.harness == "jcode"
             && matches!(
                 self.access(),
-                "read-only" | "workspace-read" | "workspace-full"
+                "read-only" | "workspace-read" | "workspace-full" | "project-read"
             )
-            && !self.baseline.is_empty()
+            && (!self.baseline.is_empty() || self.project_only)
             && self.settings().context_messages == 0
             && worker_base(&self.api_origin)
                 .as_deref()
@@ -1002,6 +1117,7 @@ impl ManagedConfig {
             && (self.write_grant == 0
                 || (self.workspace_access == "read-write" && self.write_grant <= self.revision))
             && !(self.workspace_read && self.workspace_access == "read-write")
+            && self.valid_project()
             && (!self.workspace_full
                 || (self.workspace_read && self.harness == "jcode" && !self.baseline.is_empty()))
             && (if self.baseline.is_empty() {
@@ -1011,10 +1127,27 @@ impl ManagedConfig {
             })
     }
 
+    fn valid_project(&self) -> bool {
+        if !self.project_only && self.live_project.is_none() {
+            return true;
+        }
+        self.harness == "jcode"
+            && !self.device_id.is_empty()
+            && !self.workspace_read
+            && !self.workspace_full
+            && self.workspace_access != "read-write"
+            && self.project_only == self.baseline.is_empty()
+            && self.live_project.as_ref().is_none_or(|project| {
+                project.valid() && (!self.project_only || project.root == Path::new(&self.repo))
+            })
+    }
+
     fn conflicts(&self, other: &Self) -> bool {
         self.id == other.id
             || self.connection_id == other.connection_id
-            || ((self.baseline.is_empty() || other.baseline.is_empty())
+            || (!self.project_only
+                && !other.project_only
+                && (self.baseline.is_empty() || other.baseline.is_empty())
                 && (within_workspace(Path::new(&self.repo), Path::new(&other.repo))
                     || within_workspace(Path::new(&other.repo), Path::new(&self.repo))))
     }
@@ -1035,7 +1168,9 @@ impl ManagedConfig {
     }
 
     fn access(&self) -> &str {
-        if self.workspace_full {
+        if self.live_project.is_some() {
+            "project-read"
+        } else if self.workspace_full {
             "workspace-full"
         } else if self.workspace_read {
             "workspace-read"

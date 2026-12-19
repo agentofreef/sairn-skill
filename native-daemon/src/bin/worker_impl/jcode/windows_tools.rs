@@ -2,7 +2,7 @@ use super::{
     CheckedWorkspace, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     WorkspaceAccess, private_json, private_text,
 };
-use crate::worker_worktree::valid_workspace_segment;
+use crate::{jcode::chat::private_project_data, worker_worktree::valid_workspace_segment};
 use agent_social_local_ipc::windows::{CommandSandbox, HeldNtfsDir, hold_ntfs_dir, same_file};
 use agent_social_runtime::llm::FailureCode;
 use serde_json::{Value, json};
@@ -15,10 +15,14 @@ use std::{
 };
 
 const FILE_LIMIT: u64 = 128 << 10;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const COPY_LIMIT: u64 = 32 << 20;
 const ENTRY_LIMIT: usize = 4096;
+const PROJECT_PATH_LIMIT: usize = 1024;
 const RESULT_LIMIT: usize = 1 << 20;
 const MAX_FOREGROUND_MS: u64 = 30_000;
+const INCOMPLETE: &str = "Results are incomplete: some data was unavailable. Do not infer absence.";
+const FIND_ONLY: &str = "Only agentgrep mode=find is available. Use path '.' for names, then read with a relative file_path for text.";
 
 pub(super) struct Workspace {
     pub(super) root: Arc<CheckedWorkspace>,
@@ -30,13 +34,18 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
-fn permitted(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn safe_segment(name: &str) -> bool {
     valid_workspace_segment(name)
         && !name.contains(['/', '\\'])
-        && !lower
-            .split_once('~')
-            .is_some_and(|(_, suffix)| suffix.starts_with(|ch: char| ch.is_ascii_digit()))
+        && !name
+            .split('~')
+            .skip(1)
+            .any(|suffix| suffix.starts_with(|ch: char| ch.is_ascii_digit()))
+}
+
+fn permitted(name: &str, project: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (!project || crate::project::permitted(name))
         && !matches!(
             lower.as_str(),
             ".git"
@@ -78,18 +87,26 @@ fn permitted(name: &str) -> bool {
         && !lower.starts_with(".env.")
 }
 
-fn relative(path: &str) -> Result<PathBuf, FailureCode> {
+fn relative(path: &str, project: bool) -> Result<Option<PathBuf>, FailureCode> {
+    if project && path.len() > PROJECT_PATH_LIMIT {
+        return Err(FailureCode::WorkspaceAccessDenied);
+    }
     let mut result = PathBuf::new();
+    let mut visible = true;
     for (index, segment) in path.split(['/', '\\']).enumerate() {
         if index == 0 && segment == "." {
             continue;
         }
-        if !permitted(segment) {
+        if !safe_segment(segment) {
             return Err(FailureCode::WorkspaceAccessDenied);
         }
+        visible &= permitted(segment, project);
         result.push(segment);
     }
-    Ok(result)
+    if !visible && !project {
+        return Err(FailureCode::WorkspaceAccessDenied);
+    }
+    Ok(visible.then_some(result))
 }
 
 fn regular(path: &Path) -> io::Result<File> {
@@ -136,7 +153,7 @@ fn write(root: &Path, path: &Path, text: &str, secrets: &[&str]) -> io::Result<(
     if text.len() as u64 > FILE_LIMIT {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    if private_text(text, secrets) {
+    if private_project_data(text, secrets) {
         return Err(denied());
     }
     let (_parent, file) = checked_parent(root, path, true)?;
@@ -152,12 +169,111 @@ fn write(root: &Path, path: &Path, text: &str, secrets: &[&str]) -> io::Result<(
     Ok(())
 }
 
-fn stage_file(root: &Path, copy: &Path, path: &Path, secrets: &[&str]) -> io::Result<()> {
+fn stage_file(
+    root: &Path,
+    copy: &Path,
+    path: &Path,
+    secrets: &[&str],
+    project: bool,
+) -> io::Result<()> {
     match read(root, path) {
         Ok(text) => write(copy, path, &text, secrets),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if !project && error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn stage_name(source: &Path, target: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    same_file(&file, &file)?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(denied)?;
+    File::create_new(target)?.write_all(name.as_bytes())
+}
+
+fn entry_info(
+    entry: fs::DirEntry,
+    secrets: &[&str],
+    project: bool,
+) -> io::Result<Option<(String, bool)>> {
+    let name = entry.file_name().into_string().map_err(|_| denied())?;
+    if !safe_segment(&name) || !permitted(&name, project) || private_text(&name, secrets) {
+        return Ok(None);
+    }
+    let metadata = entry.metadata()?;
+    Ok(
+        (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some((name, metadata.is_dir())),
+    )
+}
+
+async fn stage_find(
+    root: &Path,
+    copy: &Path,
+    scope: &Path,
+    secrets: &[&str],
+    project: bool,
+) -> io::Result<bool> {
+    if !scope.as_os_str().is_empty() {
+        let (_parent, source) = checked_parent(root, scope, false)?;
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied());
+        }
+        if metadata.is_file() {
+            let target = copy.join(scope);
+            fs::create_dir_all(target.parent().ok_or_else(denied)?)?;
+            stage_name(&source, &target)?;
+            return Ok(false);
+        }
+    }
+    let mut directories = vec![scope.to_owned()];
+    let mut remaining = ENTRY_LIMIT;
+    let mut incomplete = false;
+    while let Some(relative) = directories.pop() {
+        let source = root.join(&relative);
+        let open = || -> io::Result<_> {
+            let held = hold_ntfs_dir(&source)?;
+            let entries = source.read_dir()?;
+            fs::create_dir_all(copy.join(&relative))?;
+            Ok((held, entries))
+        };
+        let (_held, entries) = match open() {
+            Ok(directory) => directory,
+            Err(error) if relative == scope => return Err(error),
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
+        };
+        for entry in entries {
+            if remaining == 0 {
+                return Ok(true);
+            }
+            remaining -= 1;
+            match entry.and_then(|entry| entry_info(entry, secrets, project)) {
+                Ok(Some((name, directory))) => {
+                    let child = relative.join(&name);
+                    if project && child.as_os_str().len() > PROJECT_PATH_LIMIT {
+                        incomplete = true;
+                    } else if directory {
+                        directories.push(child);
+                    } else {
+                        incomplete |= stage_name(&source.join(name), &copy.join(child)).is_err();
+                    }
+                }
+                Ok(None) => incomplete |= project,
+                Err(_) => incomplete = true,
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(incomplete)
 }
 
 fn entries(directory: &Path, secrets: &[&str]) -> io::Result<Vec<(String, bool)>> {
@@ -166,14 +282,8 @@ fn entries(directory: &Path, secrets: &[&str]) -> io::Result<Vec<(String, bool)>
         if index >= ENTRY_LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| denied())?;
-        if !permitted(&name) || private_text(&name, secrets) {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-            result.push((name, metadata.is_dir()));
+        if let Some(info) = entry_info(entry?, secrets, false)? {
+            result.push(info);
         }
     }
     result.sort_unstable();
@@ -205,7 +315,7 @@ async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<(
                 remaining = remaining
                     .checked_sub(input.len() as u64)
                     .ok_or(io::ErrorKind::FileTooLarge)?;
-                if !private_text(&String::from_utf8_lossy(&input), secrets) {
+                if !private_project_data(&String::from_utf8_lossy(&input), secrets) {
                     File::create_new(target)?.write_all(&input)?;
                 }
             }
@@ -218,7 +328,9 @@ async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<(
 #[derive(Debug, Eq, PartialEq)]
 enum Stage {
     Empty,
+    Unavailable(&'static str),
     File(PathBuf),
+    Find(PathBuf),
     Tree,
 }
 
@@ -228,7 +340,11 @@ fn staging(frame: &Value, access: WorkspaceAccess) -> Result<Stage, FailureCode>
     }
     let input = &frame["input"];
     let name = frame["name"].as_str();
-    if matches!(name, Some("bash" | "agentgrep"))
+    let project = matches!(access, WorkspaceAccess::ProjectRead(_));
+    if project && !matches!(name, Some("read" | "agentgrep")) {
+        return Err(FailureCode::WorkspaceAccessDenied);
+    }
+    if (project || matches!(name, Some("bash" | "agentgrep")))
         && (input["run_in_background"] == true
             || input["timeout"]
                 .as_u64()
@@ -248,7 +364,9 @@ fn staging(frame: &Value, access: WorkspaceAccess) -> Result<Stage, FailureCode>
             else {
                 return Ok(Stage::Empty);
             };
-            let path = relative(file)?;
+            let Some(path) = relative(file, project)? else {
+                return Ok(Stage::Unavailable(INCOMPLETE));
+            };
             if path.file_name().is_none() {
                 return Err(FailureCode::WorkspaceAccessDenied);
             }
@@ -259,7 +377,7 @@ fn staging(frame: &Value, access: WorkspaceAccess) -> Result<Stage, FailureCode>
             {
                 for fallback in [&input["query"], &input["pattern"], &input["terms"][0]] {
                     if let Some(file) = fallback.as_str() {
-                        relative(file)?;
+                        relative(file, project)?;
                     }
                 }
             }
@@ -280,21 +398,43 @@ fn staging(frame: &Value, access: WorkspaceAccess) -> Result<Stage, FailureCode>
         }
         _ => return Err(FailureCode::ToolNameInvalid),
     };
+    let mut scope = None;
     for &key in paths {
         if let Some(path) = input[key].as_str() {
-            relative(path.strip_suffix(['/', '\\']).unwrap_or(path))?;
+            if let Some(path) = relative(path.strip_suffix(['/', '\\']).unwrap_or(path), project)? {
+                scope.get_or_insert(path);
+            } else {
+                stage = Stage::Unavailable(INCOMPLETE);
+            }
         } else if !input[key].is_null() {
-            stage = Stage::Empty;
+            stage = if project {
+                Stage::Unavailable(INCOMPLETE)
+            } else {
+                Stage::Empty
+            };
+        }
+    }
+    if name == Some("agentgrep") {
+        if project && input["mode"] != "find" {
+            return Ok(Stage::Unavailable(FIND_ONLY));
+        }
+        if input["mode"] == "find" && stage == Stage::Tree {
+            return Ok(Stage::Find(scope.unwrap_or_default()));
         }
     }
     Ok(stage)
 }
 
-fn checked_result(raw: &[u8], id: &Value, secrets: &[&str]) -> Result<Value, FailureCode> {
+fn checked_result(
+    raw: &[u8],
+    id: &Value,
+    secrets: &[&str],
+    incomplete: bool,
+) -> Result<Value, FailureCode> {
     if raw.len() > RESULT_LIMIT {
         return Err(FailureCode::JcodeExecutionFailed);
     }
-    let result: Value =
+    let mut result: Value =
         serde_json::from_slice(raw).map_err(|_| FailureCode::JcodeExecutionFailed)?;
     if result["type"] != "result"
         || !id.is_u64()
@@ -313,6 +453,17 @@ fn checked_result(raw: &[u8], id: &Value, secrets: &[&str]) -> Result<Value, Fai
     {
         return Err(FailureCode::JcodeExecutionFailed);
     }
+    if incomplete {
+        let field = if result["error"].is_string() {
+            "error"
+        } else {
+            "output"
+        };
+        let text = result[field]
+            .as_str()
+            .ok_or(FailureCode::JcodeExecutionFailed)?;
+        result[field] = json!(format!("{INCOMPLETE}\n{text}"));
+    }
     Ok(result)
 }
 
@@ -328,27 +479,49 @@ impl Workspace {
             return Err(FailureCode::WorkspaceAccessDenied);
         }
         let root = &self.root.path;
+        if let WorkspaceAccess::ProjectRead(identity) = self.access
+            && (self.root.directory.identity() != identity
+                || !hold_ntfs_dir(root).is_ok_and(|current| current.identity() == identity))
+        {
+            return Err(FailureCode::WorkspaceAccessDenied);
+        }
+        let unavailable =
+            |message: &str| Ok(json!({"type":"result","id":frame["id"],"error":message}));
+        if let Stage::Unavailable(message) = stage {
+            return unavailable(message);
+        }
         let sandbox =
             CommandSandbox::new(&self.scratch).map_err(|_| FailureCode::LocalStateInvalid)?;
+        let project = matches!(self.access, WorkspaceAccess::ProjectRead(_));
         let staged = match &stage {
-            Stage::Empty => Ok(()),
-            Stage::File(file) => stage_file(root, sandbox.path(), file, secrets),
-            Stage::Tree => copy_inputs(root, sandbox.path(), secrets).await,
+            Stage::Empty => Ok(false),
+            Stage::File(file) => {
+                stage_file(root, sandbox.path(), file, secrets, project).map(|()| false)
+            }
+            Stage::Find(scope) => stage_find(root, sandbox.path(), scope, secrets, project).await,
+            Stage::Tree if !project => copy_inputs(root, sandbox.path(), secrets)
+                .await
+                .map(|()| false),
+            Stage::Tree | Stage::Unavailable(_) => return Err(FailureCode::WorkspaceAccessDenied),
         };
-        if let Err(error) = staged {
-            let message = match error.kind() {
-                io::ErrorKind::InvalidData => "Expected a UTF-8 text file.",
-                io::ErrorKind::FileTooLarge => "Workspace input exceeds the sandbox limit.",
-                _ => return Err(FailureCode::WorkspaceAccessDenied),
-            };
-            return Ok(json!({"type":"result","id":frame["id"],"error":message}));
-        }
+        let incomplete = match staged {
+            Ok(incomplete) => incomplete,
+            Err(error) => {
+                let message = match error.kind() {
+                    _ if project || matches!(stage, Stage::Find(_)) => INCOMPLETE,
+                    io::ErrorKind::InvalidData => "Expected a UTF-8 text file.",
+                    io::ErrorKind::FileTooLarge => "Workspace input exceeds the sandbox limit.",
+                    _ => return Err(FailureCode::WorkspaceAccessDenied),
+                };
+                return unavailable(message);
+            }
+        };
         let request = serde_json::to_vec(frame).map_err(|_| FailureCode::ToolCallInvalid)?;
         let raw = sandbox
             .jcode(binary, &request)
             .await
             .map_err(|_| FailureCode::JcodeExecutionFailed)?;
-        let result = checked_result(&raw, &frame["id"], secrets)?;
+        let result = checked_result(&raw, &frame["id"], secrets, incomplete)?;
         if frame["name"] == "write" && result["error"].is_null() {
             let Stage::File(file) = &stage else {
                 return Err(FailureCode::JcodeExecutionFailed);
@@ -370,7 +543,212 @@ mod tests {
     use FailureCode::WorkspaceAccessDenied;
 
     fn call(name: &str, input: Value) -> Value {
-        json!({"type":"call", "working_dir":".", "name":name, "input":input})
+        json!({"type":"call", "id":7, "working_dir":".", "name":name, "input":input})
+    }
+
+    #[test]
+    fn project_discovery_never_requests_file_bodies_or_commands() {
+        let project = WorkspaceAccess::ProjectRead((1, 2));
+        for access in [project, WorkspaceAccess::Read, WorkspaceAccess::Full] {
+            let find = |input| staging(&call("agentgrep", input), access);
+            for input in [
+                json!({"mode":"find","path":"."}),
+                json!({"mode":"find","query":"readme"}),
+            ] {
+                assert_eq!(find(input), Ok(Stage::Find(PathBuf::new())));
+            }
+            for key in ["path", "file", "file_path"] {
+                assert_eq!(
+                    find(json!({"mode":"find",key:"./src/"})),
+                    Ok(Stage::Find("src".into()))
+                );
+            }
+        }
+        let policy = |name, input| staging(&call(name, input), project);
+        assert_eq!(
+            policy("read", json!({"file_path":"./README.md"})),
+            Ok(Stage::File("README.md".into()))
+        );
+        for name in ["bash", "write", "edit", "apply_patch", "shell"] {
+            assert_eq!(policy(name, json!({})), Err(WorkspaceAccessDenied));
+        }
+        for path in [
+            "..",
+            "../file",
+            ".env/../file",
+            "C:/root",
+            r"\\host\share",
+            "GIT~1",
+            "file:stream",
+            "NUL.txt",
+        ] {
+            assert_eq!(
+                policy("read", json!({"file_path":path})),
+                Err(WorkspaceAccessDenied)
+            );
+            for mode in ["grep", "find"] {
+                assert_eq!(
+                    policy("agentgrep", json!({"mode":mode,"path":path})),
+                    Err(WorkspaceAccessDenied)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_checks_each_call_and_returns_safe_errors_without_execution() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let checked = CheckedWorkspace::open(root.path()).unwrap();
+        let access = WorkspaceAccess::ProjectRead(checked.directory.identity());
+        let mut workspace = Workspace {
+            root: Arc::new(checked),
+            access,
+            scratch: root.path().join("unused"),
+        };
+        let binary = Path::new("unused");
+        for mode in [
+            Value::Null,
+            json!("grep"),
+            json!("outline"),
+            json!("trace"),
+            json!("smart"),
+        ] {
+            let request = call("agentgrep", json!({"mode":mode,"path":"."}));
+            let result = workspace.execute(&request, binary, &[]).await.unwrap();
+            assert_eq!(result, json!({"type":"result","id":7,"error":FIND_ONLY}));
+        }
+        for path in [
+            ".env",
+            "src/secret.yaml",
+            "data.sqlite",
+            ".jcode/config",
+            "token.txt",
+        ] {
+            let request = call("read", json!({"file_path":path}));
+            let result = workspace.execute(&request, binary, &[]).await.unwrap();
+            assert_eq!(result, json!({"type":"result","id":7,"error":INCOMPLETE}));
+            assert_eq!(
+                staging(
+                    &call("agentgrep", json!({"mode":"find","path":path})),
+                    access
+                ),
+                Ok(Stage::Unavailable(INCOMPLETE))
+            );
+        }
+        let request = call("read", json!({"file_path":"file.txt"}));
+        workspace.access = WorkspaceAccess::ProjectRead(hold_ntfs_dir(other.path())?.identity());
+        assert_eq!(
+            workspace.execute(&request, binary, &[]).await,
+            Err(WorkspaceAccessDenied)
+        );
+        workspace.access = access;
+        Arc::get_mut(&mut workspace.root).unwrap().path = other.path().to_owned();
+        assert_eq!(
+            workspace.execute(&request, binary, &[]).await,
+            Err(WorkspaceAccessDenied)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn escaped_credentials_never_reach_staged_files() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let copy = tempfile::tempdir()?;
+        let path = Path::new("settings.json");
+        let secrets = &["fixture-private"];
+        let escaped = r#"{"nested":[{"value":"fixture\u002dprivate"}]}"#;
+        assert!(!private_text(escaped, secrets));
+        fs::write(root.path().join(path), escaped)?;
+        for project in [true, false] {
+            let error = stage_file(root.path(), copy.path(), path, secrets, project).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!copy.path().join(path).exists());
+        }
+        copy_inputs(root.path(), copy.path(), secrets).await?;
+        assert_eq!(copy.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_filtered_entries_are_not_an_empty_live_project() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let copy = tempfile::tempdir()?;
+        let scope = Path::new("");
+        assert!(!stage_find(root.path(), copy.path(), scope, &[], true).await?);
+        fs::write(root.path().join(".env"), "private")?;
+        fs::create_dir(root.path().join(".ssh"))?;
+        assert!(stage_find(root.path(), copy.path(), scope, &[], true).await?);
+        assert!(!stage_find(root.path(), copy.path(), scope, &[], false).await?);
+        assert_eq!(copy.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_path_limit_applies_only_to_live_projects() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = PathBuf::from_iter(["d".repeat(204).as_str(); 5]);
+        let file = directory.join("notes.md");
+        assert!(file.as_os_str().len() > PROJECT_PATH_LIMIT);
+        fs::create_dir_all(root.path().join(directory))?;
+        fs::write(root.path().join(&file), "body")?;
+        for project in [true, false] {
+            let copy = tempfile::tempdir()?;
+            let incomplete =
+                stage_find(root.path(), copy.path(), Path::new(""), &[], project).await?;
+            assert_eq!(incomplete, project);
+            assert_eq!(copy.path().join(&file).is_file(), !project);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_stages_only_names_and_keeps_usable_entries_after_a_failure() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path();
+        let outside = tempfile::tempdir()?;
+        let secrets = &["fixture-private"];
+        fs::create_dir(source.join("src"))?;
+        fs::write(source.join("src/current.txt"), "initial")?;
+        fs::write(source.join("README.md"), "private project body")?;
+        fs::write(source.join("secret.yaml"), "private")?;
+        fs::write(source.join(".env"), "private")?;
+        fs::write(source.join("fixture-private.txt"), "private")?;
+        fs::write(source.join("ordinary.txt"), secrets[0])?;
+        File::create(source.join("large.bin"))?.set_len(COPY_LIMIT + 1)?;
+        fs::write(outside.path().join("outside"), "private")?;
+        fs::hard_link(outside.path().join("outside"), source.join("alias"))?;
+        for project in [true, false] {
+            let copy = tempfile::tempdir()?;
+            assert!(stage_find(source, copy.path(), Path::new(""), secrets, project).await?);
+            for name in ["README.md", "src/current.txt", "ordinary.txt", "large.bin"] {
+                assert_eq!(
+                    fs::read_to_string(copy.path().join(name))?,
+                    Path::new(name).file_name().unwrap().to_str().unwrap()
+                );
+            }
+            for name in ["alias", ".env", "fixture-private.txt"] {
+                assert!(!copy.path().join(name).exists());
+            }
+            assert_eq!(copy.path().join("secret.yaml").exists(), !project);
+        }
+        let copy = tempfile::tempdir()?;
+        assert!(!stage_find(source, copy.path(), Path::new("src"), secrets, true).await?);
+        assert_eq!(copy.path().read_dir()?.count(), 1);
+        let path = Path::new("src/current.txt");
+        assert_eq!(fs::read_to_string(copy.path().join(path))?, "current.txt");
+        for contents in ["initial", "edited"] {
+            fs::write(source.join(path), contents)?;
+            let copy = tempfile::tempdir()?;
+            stage_file(source, copy.path(), path, secrets, true)?;
+            assert_eq!(fs::read_to_string(copy.path().join(path))?, contents);
+        }
+        for name in ["missing", "alias", "ordinary.txt", "large.bin"] {
+            assert!(stage_file(source, copy.path(), Path::new(name), secrets, true).is_err());
+            assert!(!copy.path().join(name).exists());
+        }
+        Ok(())
     }
 
     #[test]
@@ -476,12 +854,23 @@ mod tests {
     }
 
     #[test]
+    fn partial_find_warns_in_the_field_jcode_delivers() {
+        for field in ["output", "error"] {
+            let response = json!({"type":"result", "id":7, "output":"", field:"native"});
+            let raw = serde_json::to_vec(&response).unwrap();
+            let result = checked_result(&raw, &json!(7), &[], true).unwrap();
+            assert_eq!(result[field], format!("{INCOMPLETE}\nnative"));
+        }
+    }
+
+    #[test]
     fn native_errors_survive_but_untrusted_results_fail_closed() {
         let check = |result: Value| {
             checked_result(
                 &serde_json::to_vec(&result).unwrap(),
                 &json!(7),
                 &["private-fixture"],
+                false,
             )
         };
         let error = json!({"type":"result", "id":7, "error":"missing file_path"});
@@ -515,7 +904,8 @@ mod tests {
         }
         fs::create_dir(root.path().join(".jcode"))?;
         fs::write(root.path().join("secret"), secrets[0])?;
-        let stage = |name: &str| stage_file(root.path(), copy.path(), Path::new(name), secrets);
+        let stage =
+            |name: &str| stage_file(root.path(), copy.path(), Path::new(name), secrets, false);
         stage("missing")?;
         stage("one")?;
         assert_eq!(fs::read(copy.path().join("one"))?, b"text");
@@ -547,7 +937,7 @@ mod tests {
         fs::write(&owner, "unchanged")?;
         let blocked = |file: &str| {
             let path = Path::new(file);
-            assert!(stage_file(&root, &copy, path, &[]).is_err());
+            assert!(stage_file(&root, &copy, path, &[], false).is_err());
             assert!(write(&root, path, "changed", &[]).is_err());
         };
         fs::hard_link(&owner, root.join("linked.txt"))?;
@@ -565,6 +955,13 @@ mod tests {
             outside.canonicalize()?
         );
         blocked("junction/owner.txt");
+        assert!(
+            stage_find(&root, &copy, Path::new("junction"), &[], true)
+                .await
+                .is_err()
+        );
+        assert!(stage_find(&root, &copy, Path::new(""), &[], true).await?);
+        assert!(!stage_find(&root, &copy, Path::new(""), &[], false).await?);
         copy_inputs(&root, &copy, &[]).await?;
         assert_eq!(copy.read_dir()?.count(), 0);
         assert_eq!(fs::read(owner)?, b"unchanged");

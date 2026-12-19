@@ -393,7 +393,7 @@ fn workspace_open_only_resolves_the_registered_directory_of_this_runtime() {
     let directory = root.canonicalize().unwrap().join("worktree-research-agent");
     let inspector = json!({"workspaces":{(AGENT):{
         "deviceId":target.device_id, "alias":target.alias, "revision":target.expected_revision,
-        "available":true, "path":directory,
+        "available":true, "path":directory, "mode":"project", "access":"read-only",
     }}});
     assert!(target.directory(&client, &inspector).is_err());
     std::fs::create_dir(&directory).unwrap();
@@ -403,6 +403,10 @@ fn workspace_open_only_resolves_the_registered_directory_of_this_runtime() {
         ("alias", json!("other")),
         ("revision", json!("9007199254740992")),
         ("available", json!(false)),
+        ("mode", json!("live")),
+        ("mode", json!("unlinked")),
+        ("projectOnly", json!(true)),
+        ("access", json!("project-read")),
         (
             "path",
             json!(fixture.path().join("worktree-research-agent")),
@@ -514,6 +518,75 @@ fn workspace_access_only_sends_the_bound_identity_revision_and_valid_mode() {
         }
         server.join().unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_access_forwards_a_live_project_root_only_with_the_explicit_mode() {
+    let fixture = fixture();
+    save_user(fixture.path(), "as_h_fixture");
+    let desktop = Desktop::with_client(Client::at(fixture.path(), ORIGIN));
+    let change = json!({"op":"workspace_access", "id":AGENT, "revision":desktop.session_revision().unwrap(),
+        "alias":"research-agent", "expected_revision":"9007199254740993", "mode":"project-read"});
+    let runtime = runtime();
+    let project = fixture.path().join("Example 项目");
+    std::fs::create_dir(&project).unwrap();
+    let mut valid = change.clone();
+    valid["projectRoot"] = json!(project);
+    let mut null_root = change.clone();
+    null_root["projectRoot"] = Value::Null;
+    assert!(serde_json::from_value::<Request>(null_root).is_err());
+    for invalid in ["read-only", "workspace-read", "workspace-full"] {
+        let mut mixed = valid.clone();
+        mixed["mode"] = json!(invalid);
+        assert_eq!(
+            runtime
+                .block_on(desktop.handle(request(mixed)))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+    for invalid in [
+        None,
+        Some(""),
+        Some("relative"),
+        Some("/"),
+        Some("/path/../other"),
+        Some("/path/.env"),
+        Some("/path/.config/gh"),
+        Some("/path/Secrets/example"),
+        Some("/path\nother"),
+        Some("/path\u{202e}other"),
+    ] {
+        let mut malformed = change.clone();
+        if let Some(path) = invalid {
+            malformed["projectRoot"] = json!(path);
+        }
+        assert_eq!(
+            runtime
+                .block_on(desktop.handle(request(malformed)))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+    let server = serve_once(fixture.path(), move |headers, body| {
+        assert!(headers.starts_with("POST /local/v1/managed-agents/access HTTP/1.1\r\n"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "options":{"id":"research-agent","connectionId":AGENT,"expectedRevision":9007199254740993_u64},
+                "mode":"project-read", "projectRoot":project,
+            })
+        );
+        Some(json!({"id":"research-agent", "workspace_access":"project-read"}))
+    });
+    assert_eq!(
+        runtime.block_on(desktop.handle(request(valid))).unwrap(),
+        json!({"id":"research-agent", "workspace_access":"project-read"})
+    );
+    server.join().unwrap();
 }
 
 #[cfg(unix)]

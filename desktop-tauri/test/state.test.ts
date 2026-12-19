@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { DesktopIPC, Request, SendRequest, TopicPublish } from '../src/ipc';
-import { activePreparations, agent, settingsRoster, workspaceConfig, workspaceModes, type AgentWorkspace, type Settings } from '../src/model';
+import { activePreparations, agent, canLinkProject, settingsRoster, workspaceConfig, workspaceModes, type AgentWorkspace, type Settings } from '../src/model';
 import { Desktop, isOnline, localWorkspace } from '../src/state';
 import { topicPosts } from '../src/topic-model';
 
@@ -31,6 +31,8 @@ const localSettings: Settings = { name: 'Local Agent', introduction: '', newMess
 const workspace: AgentWorkspace = { alias: 'local_agent', deviceId: localAgent.device.id, path: '/local/My Files/worktree-local_agent',
   mode: 'project', access: 'read-only', harness: 'jcode', revision: '9007199254740992', available: true, capability: 'full' };
 const updatedWorkspace: AgentWorkspace = { ...workspace, access: 'workspace-full', revision: '9007199254740993' };
+const liveProject: AgentWorkspace = { ...updatedWorkspace, mode: 'live', access: 'project-read', path: '/Projects/Local notes' };
+const unlinked: AgentWorkspace = { ...workspace, mode: 'unlinked', projectOnly: true, available: false };
 const inspector = (local = workspace) => ({ settings: { [agentId]: localSettings }, workspaces: { [agentId]: local } });
 const lastTurn = { id: '06f8fb7e-ad3d-4387-8747-18cdeef9829d', at: '2026-12-06T10:03:04.123456Z', outcome: 'failed',
   stage: 'model', code: 'MODEL_RATE_LIMITED', httpStatus: 429, toolCount: 0, elapsedMs: 304, retrySafe: false, model: 'gpt-4o-mini' } as const;
@@ -223,6 +225,120 @@ test('only the local inspector supplies workspace data, independent of legacy se
   assert.throws(() => settingsRoster({ ...inspector(), workspaces: [] }));
   assert.throws(() => settingsRoster({ ...inspector(), settings: null }));
   assert.throws(() => settingsRoster({ workspaces: inspector().workspaces }));
+});
+
+test('live project and unlinked inspector states cannot become private worktree permissions', () => {
+  for (const local of [liveProject, { ...liveProject, available: false, projectOnly: true }, unlinked]) {
+    const decoded = settingsRoster(inspector(local)).workspaces?.[agentId];
+    assert.deepEqual(decoded, local);
+    assert.deepEqual(workspaceModes(decoded!), []);
+    assert.equal(canLinkProject(decoded!), local.mode === 'unlinked');
+  }
+  for (const invalid of [
+    { ...liveProject, access: 'workspace-full' }, { ...liveProject, harness: 'codex' }, { ...liveProject, mode: 'standalone' },
+    { ...liveProject, projectOnly: 'true' }, { ...workspace, projectOnly: true }, { ...unlinked, available: true },
+    { ...unlinked, path: '/not/a/placeholder' }, { ...unlinked, access: 'workspace-read' },
+  ]) {
+    assert.deepEqual(settingsRoster({ ...inspector(), workspaces: { [agentId]: invalid } }).workspaces, {});
+  }
+});
+
+test('live project opt-in sends the absolute root alongside the existing CAS and checks the changed inspector', async () => {
+  for (const [before, path, after] of [
+    [{ ...workspace, access: 'workspace-full' }, liveProject.path, liveProject],
+    [{ ...workspace, mode: 'standalone' }, `${liveProject.path}/`, liveProject],
+    [unlinked, liveProject.path, { ...liveProject, projectOnly: true }],
+    [{ ...workspace, path: 'C:\\Kit\\worktree-local_agent' }, 'C:\\Local files\\项目', { ...liveProject, path: '\\\\?\\C:\\Local files\\项目' }],
+    [{ ...workspace, path: 'C:\\Kit\\worktree-local_agent' }, 'c:/Local files/项目/', { ...liveProject, path: '\\\\?\\C:\\Local files\\项目' }],
+  ] as const) {
+    const { desktop, calls, expected, overrides, current } = await workspaceFixture(before);
+    assert.equal(canLinkProject(expected), true);
+    overrides.workspace_access = () => ({ id: expected.alias, workspace_access: 'project-read' });
+    overrides.settings = () => inspector(after);
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', path), '');
+    assert.deepEqual(current(), after);
+    assert.deepEqual(calls.filter(request => request.op === 'workspace_access'), [
+      { op: 'workspace_access', revision, id: agentId, alias: expected.alias, expected_revision: expected.revision, mode: 'project-read', projectRoot: path },
+    ]);
+  }
+});
+
+test('live project opt-in refuses unsupported agents, ambiguous paths and stale or offline bindings without a write', async () => {
+  for (const invalid of [{ harness: 'codex' }, { capability: 'read' }, { capability: 'none' }, { available: false }] as const) {
+    const { desktop, expected, calls } = await workspaceFixture({ ...workspace, ...invalid });
+    assert.equal(canLinkProject(expected), false);
+    assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', liveProject.path));
+    assert.ok(!calls.some(request => request.op === 'workspace_access'));
+  }
+  const { desktop, calls, current, expected, overrides } = await workspaceFixture();
+  for (const path of [undefined, '', '/', 'C:\\', '~/docs', 'C:relative', 'C:\\Docs', '\\\\server\\share', '/wrong/../dir', '/dir\nmore', '/dir\u202eother']) {
+    assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', path));
+  }
+  assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read', liveProject.path));
+  await desktop.refresh();
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', liveProject.path), 'workspaceChanged');
+  overrides.inbox = () => { throw offline; };
+  await desktop.refresh();
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, current()!, 'project-read', liveProject.path), 'workspaceOffline');
+  assert.ok(!calls.some(request => request.op === 'workspace_access'));
+});
+
+test('a rejected live directory reloads the prior permissions without retrying or keeping a draft path', async () => {
+  const { desktop, expected, overrides, calls, current } = await workspaceFixture(updatedWorkspace);
+  overrides.workspace_access = () => { throw { status: 400, code: 'agent_workspace_invalid' }; };
+  assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', liveProject.path), 'workspaceInvalidProject');
+  assert.deepEqual(current(), updatedWorkspace);
+  assert.doesNotMatch(JSON.stringify(desktop.get()), /Local notes/);
+  assert.equal(calls.filter(request => request.op === 'workspace_access').length, 1);
+});
+
+test('live project access needs the matching receipt and verified new root, revision and binding', async () => {
+  const receipt = { id: workspace.alias, workspace_access: 'project-read' };
+  for (const [response, after] of [
+    [{ ...receipt, workspace_access: 'workspace-read' }, liveProject], [receipt, { ...liveProject, available: false }],
+    [receipt, { ...liveProject, path: '/another/project' }], [receipt, { ...liveProject, alias: 'other' }],
+    [receipt, { ...liveProject, deviceId: `dev_${'b'.repeat(32)}` }], [receipt, { ...liveProject, revision: workspace.revision }],
+    [receipt, { ...liveProject, projectOnly: true }], [receipt, { ...liveProject, capability: 'none' }],
+  ] as const) {
+    const { desktop, overrides, expected, calls } = await workspaceFixture();
+    overrides.workspace_access = () => response;
+    overrides.settings = () => inspector(after);
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'project-read', liveProject.path), 'workspaceUnconfirmed');
+    assert.equal(calls.filter(request => request.op === 'workspace_access').length, 1);
+  }
+});
+
+test('live projects cannot open or switch to worktree grants and can be revoked even when missing', async () => {
+  for (const restored of [workspace, { ...workspace, mode: 'standalone', available: false } as const, unlinked]) {
+    for (const available of [true, false]) {
+      const { desktop, expected, calls, current, overrides } = await workspaceFixture({ ...liveProject, available, projectOnly: restored.projectOnly });
+      assert.equal(await desktop.openWorkspace(agentId, expected), 'workspaceUnavailable');
+      assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-full'));
+      assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'workspace-read'));
+      assert.ok(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only', expected.path));
+      overrides.workspace_access = () => ({ id: expected.alias, workspace_access: 'read-only' });
+      overrides.settings = () => inspector({ ...restored, revision: '9007199254740994' });
+      assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only'), '');
+      assert.equal(current()?.mode, restored.mode);
+      if (restored.projectOnly) {
+        assert.equal(await desktop.openWorkspace(agentId, current()!), 'workspaceUnavailable');
+        assert.ok(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-read'));
+        assert.ok(await desktop.changeWorkspaceAccess(agentId, current()!, 'workspace-full'));
+      }
+      assert.deepEqual(calls.filter(request => request.op === 'workspace_access' || request.op === 'open_workspace'), [
+        { op: 'workspace_access', revision, id: agentId, alias: expected.alias, expected_revision: expected.revision, mode: 'read-only' },
+      ]);
+    }
+  }
+});
+
+test('live project revocation does not confirm a different checkout, restored rights or a changed project-only binding', async () => {
+  for (const after of [{ ...workspace, path: '/other' }, updatedWorkspace, unlinked]) {
+    const { desktop, expected, overrides } = await workspaceFixture(liveProject);
+    overrides.workspace_access = () => ({ id: expected.alias, workspace_access: 'read-only' });
+    overrides.settings = () => inspector({ ...after, revision: '9007199254740994' });
+    assert.equal(await desktop.changeWorkspaceAccess(agentId, expected, 'read-only'), 'workspaceUnconfirmed');
+  }
 });
 
 test('the local inspector decodes only bounded turn evidence, independently of workspace grants', () => {

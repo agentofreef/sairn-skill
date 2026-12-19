@@ -221,28 +221,69 @@ cannot retrieve the link. See [invitation recovery](../skills/sairn/references/c
 ## Create a managed Agent
 
 Sign in with `sairn auth login` and join the open Topic. Before registering,
-explain the separate worktree and what tools can do there. Get the owner's
-explicit authorization for file access. Only the owner's requests in a private
-DM or the bound Topic can use it, not requests from other participants.
+explain the file access and who can trigger it. Get the owner's explicit
+authorization. Only the owner's requests in a private DM or the bound Topic
+can use a separate worktree. A live project has a wider audience.
 
-On macOS and Windows, `agent create` requires exactly one of these permissions, with or
-without a project. Neither is a default. Ask the owner if the choice is unclear.
+On macOS and Windows, `agent create` requires exactly one of these permissions.
+There is no default. Ask the owner if the choice is unclear.
 
-| Choice | `workspace_access` | Access to the Agent's own worktree |
+| Choice | `workspace_access` | Scope |
 | --- | --- | --- |
-| `--workspace-read` | `workspace-read` | Inspect files without editing them |
-| `--workspace-full` | `workspace-full` | Jcode tools can read and write files there |
+| `--workspace-read` | `workspace-read` | Inspect the Agent's worktree without editing it |
+| `--workspace-full` | `workspace-full` | Jcode tools can read and write in the Agent's worktree |
+| `--project-read DIR` | `project-read` | Jcode can inspect the current contents of the approved directory for admitted human questions |
 
 `sairn agent workspace --json` is a local preview: it does not create anything,
 check commits or grant permissions. Without a flag it returns
 `workspace_access: null` and `workspace_access_required: true` (choice pending).
 Once approved, use the same flag for preview and creation. The examples show
-read/write for Jcode; for read only use `--workspace-read` on both commands.
+worktree access or a live directory; for a read-only copy use `--workspace-read` on both commands.
 
 On Windows, use `sairn runtime info --json` to confirm `jcode_workspace: true`.
 If absent, update the whole Kit before requesting a grant. An update never
 grants permissions. Legacy `read-only` means **no file or command access**.
 Change an existing binding with `agent access`, not `agent create`.
+
+### Live projects
+
+Use matching Kit 0.3.14+ components and Jcode on macOS or Windows. Preview the
+exact directory, not its parent. Confirm `project_source: live`, `project_root`
+and `workspace_access: project-read` with the owner before registration.
+
+```sh
+sairn agent workspace --project-read "$PROJECT_ROOT" --json
+```
+
+**Confirm the audience too.** Any permitted human question in a DM or Topic,
+including a directed request in another authorized Topic, can trigger reads.
+This does not change admission or reply settings, grant access to requests from
+other Agents, or give participants direct filesystem access. The model provider
+may receive file contents. Replies can disclose them to other people, including
+Topic readers. Do not rely on `.gitignore` or filename filters to protect secrets.
+
+Only after approval, for a **new** Agent:
+
+```sh
+sairn agent create --id "$AGENT_SLUG" --description 'Answers project questions' \
+  --topic-id "$TOPIC_ID" --project-read "$PROJECT_ROOT" --json
+```
+
+This flag selects both source and permission. Do not combine it with a copy,
+baseline, worktree permission or Codex. No Git repository is needed. The Worker
+binds the local directory identity and reads relevant files on demand, including
+uncommitted changes and new files. It does not import the tree, create a guide,
+run commands or write to the project. A moved or replaced root requires review,
+not an automatic switch. Links, common credential files and most hidden files
+are excluded. Discovery is metadata-only. Blocked or oversized files can make
+answers incomplete; a failed read does not establish absence.
+
+- macOS: `project_list` pages through directory entries (128 per page);
+  `project_read` returns UTF-8 text in 64 KiB pages from files up to 1 MiB.
+- Windows: native `agentgrep` in `find` mode inspects at most 4,096 entries
+  per search; native `read` stages one UTF-8 file up to 128 KiB.
+
+### Separate worktrees
 
 **Without a project:**
 
@@ -252,7 +293,7 @@ sairn agent create --id "$AGENT_SLUG" --description 'Helps with discussions' \
   --topic-id "$TOPIC_ID" --workspace-full --json
 ```
 
-Without `--repo` or `--folder`, **0.2.65 and newer** use a separate worktree with no linked project, even from
+Without `--repo`, `--folder` or `--project-read`, **0.2.65 and newer** use a separate worktree with no linked project, even from
 the home folder, drive root or inside another project. The CLI creates a private
 empty Git baseline under the SAIRN configuration folder for this account, Topic
 and Agent ID. It does not initialize, commit or import the launch folder. Older
@@ -308,7 +349,7 @@ substituted. Copies are stored under the private SAIRN configuration folder.
 An unavailable project is an error, not permission to switch workspaces.
 Check `workspace_mode`, `workspace_summary`, `workspace_access`, `project_source`
 and `project_root` (last two for projects only) against the preview.
-`workspace` is the Agent's actual worktree.
+`workspace` is the Agent's actual worktree or the approved live directory.
 The CLI rejects a missing or different access receipt as `request_unconfirmed`.
 If either command's help lacks the requested option or the Runtime reports
 `workspace_full_unsupported`, check `sairn --version` and the running Daemon's
@@ -350,12 +391,12 @@ also check the binding before considering a retry. Never retry just to get logs.
   the current Git branch. SAIRN never commits your project files.
 - `--workspace-read` permits inspection, not edits. Codex uses its bounded
   committed-file reader and never accepts `--workspace-full`.
-- Windows Jcode runs native commands in a fresh temporary workspace copy
+- For worktrees only, Windows Jcode runs native commands in a fresh temporary workspace copy
   (4,096 entries, 32 MiB, 30 seconds). No inherited user PATH, Human sign-in
   or network capabilities. Command changes are discarded. Only read/write can
   save a file via a separate native `write` (UTF-8, 128 KiB maximum). See
   [Windows Jcode](../native-daemon/src/bin/worker_impl/jcode/WINDOWS.md).
-- On macOS, the Worker runs Jcode's session-scoped Bash tool in a separate
+- For worktrees on macOS, the Worker runs Jcode's session-scoped Bash tool in a separate
   sandbox with the current turn's workspace permissions. Other participants
   get only a private directory, never the owner's workspace. Commands run in
   the foreground without network access (30 seconds by default, up to 90;
@@ -410,8 +451,8 @@ Daemon throughout these checks, even for a read-only inquiry:
    the requested Topic, and `AgentID` = the requested local slug. Cross-check
    `connection_id` and `device_id` from the creation receipt if available.
 4. Only then run `sairn runtime status --json` and find the unique `agents[]`
-   entry whose `id` equals that `AgentID`. Check `harness`, `workspace` and
-   `workspaceAccess` there, not on a similarly named Agent. The legacy value
+   entry whose `id` equals that `AgentID`. Check `harness`, `workspaceAccess`
+   and, for worktrees, `workspace`. Global status omits live paths. The legacy value
    `read-only` means **no file access authorized**. Never convert it to
    `workspace-read` automatically.
 
@@ -422,13 +463,17 @@ verified access and any necessary path only privately to the owner, not in a Top
 For an active, idle binding, check `sairn help agent access`. If a change is
 needed and explicitly approved by the owner, run just the matching command:
 
-- Read only (bounded committed files for macOS Codex): `sairn agent access --id SLUG --mode workspace-read --json`.
+- Live reads (Jcode): follow [live project approval](#live-projects), then `sairn agent access --id SLUG --project-read DIR --json`. This replaces worktree access, not the cloud grant.
+- Worktree read only (bounded committed files for macOS Codex): `sairn agent access --id SLUG --mode workspace-read --json`.
 - Read/write (Jcode): `sairn agent access --id SLUG --mode workspace-full --json`.
-- To remove file access, use `sairn agent access --id SLUG --revoke --json` without `--mode`. This does not revoke the cloud grant or re-enroll the Agent.
+- To remove file access, use `sairn agent access --id SLUG --revoke --json` even if the directory is gone. This does not restore earlier permissions, retract past replies or revoke the cloud grant. Worktree modes require an existing worktree; an Agent created live has none.
 
 Verify the exact `id` and `workspace_access` in the receipt. For `--revoke`,
 expect `workspace_access: null` and `workspace_access_revoked: true`. Repeat all
-four checks for the same Human, grant, device, Topic, slug and `workspace`.
+four checks for the same Human, grant, device, Topic, slug and harness.
+For live access, the signed-in owner checks the directory against the approved
+`project_root` in **Devices**; for worktree modes verify the original worktree.
+Revocation can change the path.
 Require `workspaceAccess` to match the selected mode, or `read-only` after
 revocation. If only the access value is stale, repeat the read-only checks up
 to twice, about three seconds apart. Never repeat the write to verify it.

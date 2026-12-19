@@ -43,6 +43,7 @@ const MAX_RESULT: usize = 1 << 20;
 pub(super) fn allowed(access: WorkspaceAccess) -> &'static [&'static str] {
     match access {
         WorkspaceAccess::None => &[],
+        WorkspaceAccess::ProjectRead(_) => &["agentgrep", "read"],
         WorkspaceAccess::Read => &["agentgrep", "read", "bash"],
         WorkspaceAccess::Full => &["agentgrep", "read", "bash", "write"],
     }

@@ -5,9 +5,10 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { ArrowPathIcon, CheckIcon, ClipboardDocumentIcon, FolderOpenIcon } from '@heroicons/react/24/outline';
 import type { Translate } from './locale';
-import { authorization, workspaceConfig, workspaceModes, type Agent, type AgentWorkspace, type WorkspaceAccess, type WorkspacePermission } from './model';
+import { authorization, canLinkProject, validProjectRoot, workspaceConfig, workspaceModes, type Agent, type AgentWorkspace, type WorkspaceAccess, type WorkspacePermission } from './model';
 import { isOnline, localWorkspace, type Desktop, type View } from './state';
 import { Action, copyText, Notice } from './ui';
 
@@ -15,6 +16,8 @@ type Props = {
   desktop: Desktop; view: View; agent: Agent; name: string; translate: Translate;
   editing: boolean; blocked: boolean; pending: boolean; onPending: (busy: boolean) => void;
 };
+
+const modeLabels = { project: 'workspaceProject', standalone: 'workspaceStandalone', live: 'workspaceLive', unlinked: 'workspaceUnlinked' };
 
 function unavailableReason(view: View, agent: Agent) {
   if (!view.account || authorization(agent) !== 'active' || view.unconfirmedRemovals.has(agent.id)) return 'workspaceVerify';
@@ -52,17 +55,22 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
     return () => window.clearTimeout(reset);
   }, [feedback]);
   const choices = workspace ? workspaceModes(workspace) : [];
-  const canManage = workspace && (choices.length > 0 || workspace.access !== 'read-only');
+  const live = workspace?.mode === 'live';
+  const unlinked = workspace?.mode === 'unlinked';
+  const linkProject = workspace && canLinkProject(workspace);
+  const canManage = workspace && (linkProject || choices.length > 0 || workspace.access !== 'read-only');
   const reason = !workspace ? unavailableReason(view, agent) : !isOnline(view) ? 'workspaceOffline'
     : editing && canManage ? 'workspaceFinishSettings' : '';
-  const restriction = !workspace ? '' : !workspace.available ? 'workspaceUnavailable'
+  const accessKey = workspace && JSON.stringify([agent.id, workspaceConfig(workspace), reason]);
+  const restriction = !workspace || unlinked ? '' : live ? (workspace.available ? '' : 'workspaceLiveUnavailable')
+    : !workspace.available ? 'workspaceUnavailable'
     : !choices.length ? 'workspaceNoTools' : workspace.harness === 'codex' ? 'workspaceCodex'
     : !choices.includes('workspace-full') ? 'workspaceReadTools' : '';
   const result = feedback && (!feedback.revision || feedback.revision === workspace?.revision) ? feedback.key : '';
   const notice = result === 'copied' || result === restriction || result === reason ? ''
     : result === 'workspaceAccessUnavailable' && restriction === 'workspaceUnavailable' ? 'workspaceAccessNotIncreased' : result;
   const pathNotice = ['copyFailed', 'workspaceOpenFailed', 'workspaceUnavailable'].includes(notice);
-  const refresh = restriction === 'workspaceUnavailable' || ['workspaceLoadFailed', 'workspaceOffline', 'workspaceVerifyOnline'].includes(reason) ||
+  const refresh = ['workspaceUnavailable', 'workspaceLiveUnavailable'].includes(restriction) || ['workspaceLoadFailed', 'workspaceOffline', 'workspaceVerifyOnline'].includes(reason) ||
     (reason === 'workspaceVerify' && !agent.revoked && authorization(agent) !== 'expired') ||
     ['workspaceUnconfirmed', 'workspaceRejected', 'workspaceChanged', 'workspaceAccessUnavailable', 'workspaceUnavailable', 'workspaceOpenFailed'].includes(notice);
 
@@ -78,12 +86,12 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
     }
   };
 
-  const change = async (mode: WorkspaceAccess) => {
+  const change = async (mode: WorkspaceAccess, projectRoot?: string) => {
     if (!workspace || blocked || opening || reason) return;
     onPending(true);
     setFeedback(undefined);
     try {
-      const issue = await desktop.changeWorkspaceAccess(agent.id, workspace, mode);
+      const issue = await desktop.changeWorkspaceAccess(agent.id, workspace, mode, projectRoot);
       const fresh = desktop.selectedWorkspace(agent.id);
       setFeedback(!issue && fresh?.access === mode ? { key: mode === 'read-only' ? 'workspaceRevoked' : 'workspaceSaved', revision: fresh.revision }
         : { key: issue || 'workspaceUnconfirmed' });
@@ -97,12 +105,12 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
       <h3 className="inspector-label">{translate('localWorkspace')}</h3>
       {workspace && <Text size="sm" color="secondary" role="status">
         {opening ? translate('openingWorkspace') : result === 'copied' ? translate('copied')
-          : `${translate(workspace.mode === 'project' ? 'workspaceProject' : 'workspaceStandalone')} · ${workspace.harness === 'jcode' ? 'Jcode' : 'Codex'}`}
+          : `${translate(modeLabels[workspace.mode])} · ${workspace.harness === 'jcode' ? 'Jcode' : 'Codex'}`}
       </Text>}
     </HStack>
     {workspace && <>
-      <HStack className="workspace-path" gap={1} align="center">
-        {workspace.available ? <button type="button" className="workspace-open" title={translate('openWorkspace')}
+      {!unlinked && <HStack className="workspace-path" gap={1} align="center">
+        {workspace.available && !live ? <button type="button" className="workspace-open" title={translate('openWorkspace')}
           aria-label={`${translate('openWorkspace')}: ${workspace.path}`} aria-busy={opening} disabled={blocked || opening} onClick={open}>
           <FolderOpenIcon aria-hidden="true" />
           <FolderPath path={workspace.path} />
@@ -114,16 +122,21 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
               if (desktop.selectedWorkspace(agent.id) === workspace) setFeedback({ key: copied ? 'copied' : 'copyFailed', revision: workspace.revision });
             });
           }} />
-      </HStack>
+      </HStack>}
       <Notice>{pathNotice && translate(notice)}</Notice>
-      <AccessControls key={JSON.stringify([workspaceConfig(workspace), reason])} workspace={workspace} choices={choices}
+      <AccessControls key={accessKey} workspace={workspace} choices={choices}
         name={name} translate={translate} configured={Boolean(restriction) || reason === 'workspaceOffline'}
         offline={reason === 'workspaceOffline'} disabled={blocked || opening || editing} change={change} />
       <Notice>{pending ? translate('deviceActionPending') : !pathNotice && notice && translate(notice)}</Notice>
       {restriction ? <p className="inspector-field-hint">{translate(restriction)}</p>
+        : live ? <p className="inspector-field-hint">{translate('workspaceLiveRead')}</p>
+        : unlinked ? <p className="inspector-field-hint">{translate('workspaceUnlinkedHint')}</p>
         : workspace.access !== 'read-only' && <p className="inspector-field-hint">{translate(`workspaceHint_${workspace.access}`)}</p>}
       {choices.length > 0 && !workspace.path.startsWith('/') && <p className="inspector-field-hint">{translate('workspaceWindowsCommands')}</p>}
-      {canManage && <p className="inspector-field-hint">{translate('workspaceScope')}</p>}
+      {canManage && !unlinked && <p className="inspector-field-hint">{translate(live ? 'workspaceLiveScope' : 'workspaceScope')}</p>}
+      {linkProject && reason !== 'workspaceOffline' && <LiveProjectGrant key={`live:${accessKey}`}
+        name={name} translate={translate} workspacePath={workspace.path} disabled={blocked || opening || editing}
+        grant={path => change('project-read', path)} />}
     </>}
     {reason && <Text as="p" size="sm" color="secondary">{translate(reason)}</Text>}
     {!workspace && notice && <Notice>{translate(notice)}</Notice>}
@@ -132,6 +145,52 @@ export function WorkspacePanel({ desktop, view, agent, name, translate, editing,
         isDisabled={blocked || view.syncing} onClick={() => { setFeedback(undefined); void desktop.refresh(true); }} />
     </HStack>}
   </VStack>;
+}
+
+function LiveProjectGrant({ name, translate, workspacePath, disabled, grant }: {
+  name: string; translate: Translate; workspacePath: string; disabled: boolean; grant: (path: string) => void;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const [review, setReview] = useState<string>();
+  if (draft === undefined) return <HStack>
+    <Button type="button" size="sm" label={translate('workspaceLinkProject')} isDisabled={disabled} onClick={() => setDraft('')} />
+  </HStack>;
+  const valid = validProjectRoot(draft, workspacePath);
+  return <VStack gap={2}>
+    <TextInput label={translate('workspaceProjectRoot')} value={draft} onChange={setDraft} hasAutoFocus
+      autoComplete="off" hasSpellCheck={false} hasAutoCorrect={false} autoCapitalize="off" isDisabled={disabled}
+      onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
+      description={translate('workspaceProjectExample').replace('{path}', workspacePath.startsWith('/') ? '/Users/me/Projects/Notes' : 'C:\\Projects\\Notes')}
+      status={draft && !valid ? { type: 'error', message: translate('workspaceInvalidProject') } : undefined} />
+    <HStack gap={2} wrap="wrap">
+      <Button type="button" size="sm" label={translate('cancel')} onClick={() => setDraft(undefined)} />
+      <Button type="button" size="sm" label={translate('workspaceReviewProject')} isDisabled={disabled || !valid}
+        onClick={() => { if (valid && !disabled) setReview(draft); }} />
+    </HStack>
+    {review && !disabled && <LiveProjectConfirmation name={name} translate={translate} path={review}
+      cancel={() => setReview(undefined)} confirm={() => { setReview(undefined); setDraft(undefined); grant(review); }} />}
+  </VStack>;
+}
+
+export function LiveProjectConfirmation({ name, path, translate, cancel, confirm }: {
+  name: string; path: string; translate: Translate; cancel: () => void; confirm: () => void;
+}) {
+  const description = useId();
+  return <Dialog width="32rem" isOpen aria-describedby={description} onOpenChange={open => { if (!open) cancel(); }}>
+    <DialogHeader title={translate('workspaceProjectTitle').replace('{agent}', name)} />
+    <VStack className="inspector-workpath" gap={3} paddingInline={4}>
+      <VStack id={description} gap={2}>
+        <FolderPath path={path} />
+        <Text as="p" size="sm">{translate('workspaceLiveRead')}</Text>
+        <Text as="p" size="sm"><strong>{translate('workspaceLiveScope')}</strong></Text>
+        <Text as="p" size="sm" color="secondary">{translate('workspaceProjectReplace')}</Text>
+      </VStack>
+      <HStack justify="end" wrap="wrap" gap={2}>
+        <Button type="button" label={translate('cancel')} onClick={cancel} />
+        <Button type="button" label={translate('workspaceConfirmProject')} variant="primary" onClick={confirm} />
+      </HStack>
+    </VStack>
+  </Dialog>;
 }
 
 function AccessControls({ workspace, choices, name, translate, disabled, configured, offline, change }: {
@@ -168,7 +227,7 @@ function AccessControls({ workspace, choices, name, translate, disabled, configu
       {target && <VStack className="inspector-workpath" gap={3} paddingInline={4}>
         <FolderPath path={workspace.path} />
         <VStack id={description} gap={2}>
-          {revoking ? <Text as="p" size="sm">{translate('workspaceRevokeHint')}</Text> : <>
+          {revoking ? <Text as="p" size="sm">{translate(workspace.mode === 'live' ? 'workspaceRevokeLiveHint' : 'workspaceRevokeHint')}</Text> : <>
             <Text as="p" size="sm">{translate(workspace.harness === 'codex' ? 'workspaceCodex' : `workspaceHint_${target}`)}</Text>
             <Text as="p" size="sm" color="secondary">{translate('workspaceScope')}</Text>
           </>}

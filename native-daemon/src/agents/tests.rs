@@ -192,6 +192,16 @@ async fn registration_distinguishes_unreadable_incomplete_and_oversized_api_repl
 
 #[tokio::test]
 async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
+    check_native_create(false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn live_project_create_keeps_the_identity_private_and_returns_the_bound_root() {
+    check_native_create(true).await;
+}
+
+async fn check_native_create(project_read: bool) {
     const TOKEN: &str = "as_a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const AVAILABLE: usize = 0;
     const ONLINE: usize = 1;
@@ -225,7 +235,11 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     let project = private_fixture_directory();
     let repo = project.path().canonicalize().unwrap();
     let state = runtime.path().canonicalize().unwrap();
-    let checkout = state.join("worktree-calendar");
+    let (workspace, baseline, access) = if project_read {
+        (repo.clone(), "", "project-read")
+    } else {
+        (state.join("worktree-calendar"), "main", "workspace-read")
+    };
     let worker = state.join("create-fixture");
     let mut agents = Agents::new(state.clone());
     fs::write(&worker, concat!(
@@ -248,19 +262,20 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
     )).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     agents.worker.executable = Some(worker);
+    let mut plan = json!({"id":"calendar","repo":repo,"stateDir":state,"baseline":baseline});
+    if project_read {
+        plan["projectIdentity"] = json!([7, 11]);
+    }
+    let mut reuse = plan.clone();
+    reuse["connectionId"] = json!(TARGET);
+    reuse["deviceId"] = json!(DEVICE);
     for (file, contents) in [
-        (
-            "new-plan",
-            json!({"id":"calendar","repo":repo,"stateDir":state,"baseline":"main"}),
-        ),
-        (
-            "reuse-plan",
-            json!({"id":"calendar","repo":repo,"stateDir":state,"baseline":"main","connectionId":TARGET,"deviceId":DEVICE}),
-        ),
+        ("new-plan", plan),
+        ("reuse-plan", reuse),
         (
             "add-result",
-            json!({"id":"calendar","repo":repo,"baseline":"main","workspace":checkout,
-            "harness":"jcode","workspaceAccess":"workspace-read","status":"configured","online":false}),
+            json!({"id":"calendar","repo":repo,"baseline":baseline,"workspace":workspace,
+            "harness":"jcode","workspaceAccess":access,"status":"configured","online":false}),
         ),
     ] {
         write_private_fixture(&state.join(file), contents.to_string());
@@ -370,6 +385,7 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
                     assert_eq!(data["description"], "Answer questions");
                     assert_eq!(data["topic_id"], TOPIC);
                     assert_eq!(data["scopes"], grant["scopes"]);
+                    assert_eq!(data.as_object().unwrap().len(), 4);
                     if created.fetch_add(1, Ordering::SeqCst) != 0 {
                         grant["revoked_at"] = json!(REVOKED_AT);
                         match replay.load(Ordering::SeqCst) {
@@ -430,9 +446,13 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
             .join(format!("device-{}.id", ipc::digest(&base))),
         DEVICE,
     );
-    let request = json!({"initializeRepo":true,"options":{"id":"calendar","name":"Calendar",
+    let mut request = json!({"initializeRepo":!project_read,"options":{"id":"calendar","name":"Calendar",
         "description":"Answer questions","topicId":TOPIC,"repo":repo,"harness":"jcode",
-        "jcode":"/fixture/jcode","jcodeEnvFile":"/fixture/jcode.env","workspaceRead":true}});
+        "jcode":"/fixture/jcode","jcodeEnvFile":"/fixture/jcode.env","workspaceRead":!project_read}});
+    if project_read {
+        request["options"]["projectRead"] = json!(true);
+        request["options"]["baseline"] = json!("");
+    }
     let invoke =
         |request| agents.manage_with_cli_config(&app, &api, &profile, request, Some(config.path()));
     let mut forged = request.clone();
@@ -597,6 +617,7 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         serde_json::from_slice(&fs::read(state.join("prepare-input")).unwrap()).unwrap();
     assert_eq!(prepare["initializeRepo"], false);
     assert!(prepare.get("publishBefore").is_none());
+    assert!(prepare.get("projectIdentity").is_none());
     let add: Value =
         serde_json::from_slice(&fs::read(state.join("expired-add-input")).unwrap()).unwrap();
     let deadline = add["publishBefore"]
@@ -618,8 +639,8 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         assert_eq!(
             receipt,
             json!({"id":"calendar","connection_id":TARGET,"device_id":DEVICE,
-            "topic_id":TOPIC,"baseline":"main","workspace":checkout,"harness":"jcode",
-            "workspace_access":"workspace-read","registered":true,"subscribed":true,"agent_dm":true})
+            "topic_id":TOPIC,"baseline":baseline,"workspace":workspace,"harness":"jcode",
+            "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":true})
         );
     }
     assert_eq!(created.load(Ordering::SeqCst), 1);
@@ -636,6 +657,14 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
             .any(|part| part == profile.token.as_bytes())
     );
     let payload: Value = serde_json::from_slice(&forwarded).unwrap();
+    if project_read {
+        assert_eq!(payload["projectIdentity"], json!([7, 11]));
+        assert_eq!(payload["options"]["projectRead"], true);
+        assert_eq!(payload["options"]["workspaceRead"], false);
+        assert!(payload["options"].get("workspaceFull").is_none());
+    } else {
+        assert!(payload.get("projectIdentity").is_none());
+    }
     let credential = Path::new(payload["options"]["credentialFile"].as_str().unwrap());
     assert_eq!(
         ipc::read_private(credential, 1024).unwrap(),
@@ -691,6 +720,9 @@ async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
         .await
         .unwrap_err();
     assert_eq!(failure.code, "agent_grant_revoked");
+    let prepare: Value =
+        serde_json::from_slice(&fs::read(state.join("prepare-input")).unwrap()).unwrap();
+    assert_eq!(prepare["options"]["credentialFile"], json!(credential));
     assert_eq!(
         ipc::read_private(credential, 1024).unwrap(),
         format!("{TOKEN}\n").as_bytes()
@@ -1585,6 +1617,47 @@ async fn inspector_confines_workspace_details_to_an_active_matching_local_bindin
     assert_eq!(inspect().await.unwrap()["workspaces"], json!({}));
     projection.invalidate(&profile, None).unwrap();
     assert_eq!(inspect().await.unwrap_err().code, "unauthorized");
+}
+
+#[test]
+fn live_project_inspector_distinguishes_direct_and_overlay_bindings() {
+    let grant: Grant = serde_json::from_value(json!({"id":TARGET,"topic_id":TOPIC,
+        "device":{"id":DEVICE},"expires_at":"2099-01-01T00:00:00Z"}))
+    .unwrap();
+    let inspect = |workspace: &Value| {
+        let entry: worker::WorkerEntry = serde_json::from_value(json!({
+            "base":"https://example.com","id":TARGET,"alias":"helper",
+            "binding":{"AgentID":"helper","ConnectionID":TARGET,"DeviceID":DEVICE,"TopicID":TOPIC},
+            "workspace":workspace
+        }))
+        .unwrap();
+        entry.inspector_workspace(OWNER, &grant)
+    };
+    let mut workspace = json!({"owner":OWNER,"path":"/private/project","available":true,
+        "mode":"live","access":"project-read","harness":"jcode","revision":7});
+    let overlay = inspect(&workspace).unwrap();
+    assert!(overlay.get("projectOnly").is_none());
+    assert_eq!(overlay["path"], "/private/project");
+    workspace["projectOnly"] = json!(true);
+    assert_eq!(inspect(&workspace).unwrap()["projectOnly"], true);
+    for (field, value) in [
+        ("harness", json!("codex")),
+        ("path", json!("relative")),
+        ("mode", json!("project")),
+        ("access", json!("workspace-full")),
+    ] {
+        let mut invalid = workspace.clone();
+        invalid[field] = value;
+        assert!(inspect(&invalid).is_none(), "{field}");
+    }
+    workspace["mode"] = json!("unlinked");
+    workspace["access"] = json!("read-only");
+    workspace["available"] = json!(false);
+    assert!(inspect(&workspace).is_none());
+    workspace["path"] = json!("/private/worktree-helper");
+    assert_eq!(inspect(&workspace).unwrap()["projectOnly"], true);
+    workspace["available"] = json!(true);
+    assert!(inspect(&workspace).is_none());
 }
 
 #[test]

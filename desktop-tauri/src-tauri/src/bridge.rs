@@ -187,6 +187,9 @@ impl WorkspaceOpen {
         let root = client.runtime_directory().ok_or_else(unavailable)?;
         let directory = root.join(format!("worktree-{}", self.alias));
         if workspace["available"] != true
+            || !matches!(workspace["mode"].as_str(), Some("project" | "standalone"))
+            || workspace["access"] == "project-read"
+            || workspace["projectOnly"] == true
             || workspace["path"].as_str().map(Path::new) != Some(directory.as_path())
             || !directory.symlink_metadata().is_ok_and(|info| info.is_dir())
         {
@@ -223,21 +226,33 @@ struct WorkspaceChange {
     alias: String,
     expected_revision: String,
     mode: String,
+    #[serde(default, rename = "projectRoot", deserialize_with = "project_root")]
+    project_root: Option<String>,
+}
+
+fn project_root<'de, Reader: serde::Deserializer<'de>>(
+    reader: Reader,
+) -> std::result::Result<Option<String>, Reader::Error> {
+    String::deserialize(reader).map(Some)
 }
 
 impl WorkspaceChange {
     fn payload(&self) -> Result {
         let revision = workspace_revision(&self.id, &self.alias, &self.expected_revision)?;
-        if !matches!(
-            self.mode.as_str(),
-            "read-only" | "workspace-read" | "workspace-full"
-        ) {
-            return Err(invalid());
-        }
-        Ok(json!({
+        let mut payload = json!({
             "options": {"id":self.alias, "connectionId":self.id, "expectedRevision":revision},
             "mode":self.mode,
-        }))
+        });
+        match (self.mode.as_str(), self.project_root.as_deref()) {
+            ("project-read", Some(root))
+                if agent_social_local_ipc::valid_project_root(Path::new(root)) =>
+            {
+                payload["projectRoot"] = json!(root);
+            }
+            ("read-only" | "workspace-read" | "workspace-full", None) => {}
+            _ => return Err(invalid()),
+        }
+        Ok(payload)
     }
 }
 

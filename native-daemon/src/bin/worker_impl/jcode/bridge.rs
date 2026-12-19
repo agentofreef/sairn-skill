@@ -2,7 +2,9 @@ use super::{Chat, session_id};
 use crate::codex::{
     TurnError, TurnResult,
     darwin::{private_json, private_text},
+    project_tools::{self, ProjectTools},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -31,7 +33,43 @@ const MAX_TEXT: usize = 64 << 10;
 
 #[path = "bash.rs"]
 mod bash;
+#[cfg(test)]
+use super::prompt_refs;
 pub(crate) use bash::Shell;
+#[cfg(not(test))]
+#[path = "prompt_refs.rs"]
+mod prompt_refs;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Prompts(prompt_refs::PromptRefs);
+
+impl Prompts {
+    pub(crate) fn add(&mut self, text: &str) -> String {
+        prompt_refs::reference(self.0.add(text))
+    }
+
+    pub(crate) fn resolve(&self, raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut body: Value = serde_json::from_slice(raw).ok()?;
+        let messages = body.get_mut("messages")?.as_array_mut()?;
+        let first = messages.iter().position(|message| {
+            !matches!(message["role"].as_str(), Some("system" | "developer"))
+        })?;
+        let context = &messages[first];
+        if context["role"] == "user"
+            && context.as_object()?.len() == 2
+            && let Some(text) = context["content"].as_str()
+            && text.starts_with("<system-reminder>\n# Session Context\nDate: ")
+            && text.lines().nth(5) == Some("OS: macos")
+            && text.ends_with("\n</system-reminder>")
+            && !text.contains("sairn-prompt-ref-")
+        {
+            messages.remove(first);
+            return self.0.resolve(&serde_json::to_vec(&body).ok()?, limit);
+        }
+        self.0.resolve(raw, limit)
+    }
+}
 
 pub(crate) struct Socket {
     root: tempfile::TempDir,
@@ -150,8 +188,40 @@ fn exited(pid: u32) -> Result<bool, TurnError> {
     }
 }
 
+pub(crate) enum Tools<'a> {
+    Native(Shell<'a>),
+    Project(ProjectTools<'a>),
+    TextOnly,
+}
+
+impl Tools<'_> {
+    fn configuration(&self) -> Value {
+        match self {
+            Self::Native(_) => json!({"custom":[bash::definition()]}),
+            Self::Project(_) => json!({"enabled":[], "custom":project_tools::definitions()}),
+            Self::TextOnly => json!({"enabled":[]}),
+        }
+    }
+
+    fn confirmed(&self, list: &[Value]) -> bool {
+        match self {
+            Self::Native(_) => ["bash", "read", "write"]
+                .iter()
+                .all(|name| list.iter().any(|tool| tool["name"] == *name)),
+            Self::Project(_) => {
+                list.len() == project_tools::NAMES.len()
+                    && project_tools::NAMES
+                        .iter()
+                        .all(|name| list.iter().any(|tool| tool["name"] == *name))
+            }
+            Self::TextOnly => list.is_empty(),
+        }
+    }
+}
+
 pub(crate) struct Exchange<'a> {
-    pub(crate) shell: Shell<'a>,
+    pub(crate) cwd: &'a str,
+    pub(crate) tools: Tools<'a>,
     pub(crate) previous: Option<&'a str>,
     pub(crate) prompt: &'a str,
     pub(crate) chat: &'a Chat,
@@ -301,7 +371,7 @@ pub(crate) async fn launch(
         json!({"type":"message","content":config.prompt}),
     )
     .await?;
-    let text = wire.turn(&attachment, request_id, &config.shell).await?;
+    let text = wire.turn(&attachment, request_id, &config.tools).await?;
     if !config.chat.confirmed() {
         return Err(TurnError::Execution);
     }
@@ -408,7 +478,7 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
             subscribe["target_session_id"] = json!(previous);
             subscribe["client_has_local_history"] = json!(false);
         } else {
-            subscribe["working_dir"] = json!(config.shell.cwd);
+            subscribe["working_dir"] = json!(config.cwd);
         }
         const SUBSCRIBE: u64 = 1;
         self.send(SUBSCRIBE, subscribe).await?;
@@ -476,13 +546,13 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
         self.reply(3, "ack", expected).await?;
         let pong = self.reply(3, "pong", expected).await?;
         if pong["native_ssh_protocol"] != 1
-            || pong["user_connected_session_dirs"][&session] != config.shell.cwd
+            || pong["user_connected_session_dirs"][&session] != config.cwd
         {
             return Err(TurnError::InvalidSession);
         }
         self.send(
             4,
-            json!({"type":"configure_tools","tools":{"custom":[bash::definition()]}}),
+            json!({"type":"configure_tools","tools":config.tools.configuration()}),
         )
         .await?;
         self.reply(4, "ack", expected).await?;
@@ -496,11 +566,10 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
                 other => break other?,
             }
         };
-        if !tools["tools"].as_array().is_some_and(|list| {
-            ["bash", "read", "write"]
-                .iter()
-                .all(|name| list.iter().any(|tool| tool["name"] == *name))
-        }) {
+        if !tools["tools"]
+            .as_array()
+            .is_some_and(|list| config.tools.confirmed(list))
+        {
             return Err(TurnError::ToolUnavailable);
         }
         Ok((
@@ -517,7 +586,7 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
         &mut self,
         attachment: &Attachment,
         request_id: u64,
-        shell: &Shell<'_>,
+        tools: &Tools<'_>,
     ) -> Result<String, TurnError> {
         let session = Some(attachment.session.as_str());
         self.reply(request_id, "ack", session).await?;
@@ -552,11 +621,22 @@ impl<'a, Reader: AsyncRead + Unpin, Writer: AsyncWrite + Unpin> Wire<'a, Reader,
                     .as_str()
                     .filter(|id| session_id(id))
                     .ok_or(TurnError::Execution)?;
-                if ended || frame["name"] != "bash" || !calls.insert(id.to_owned()) {
+                if ended || !calls.insert(id.to_owned()) {
                     return Err(TurnError::Execution);
                 }
                 let result_id = request_id + calls.len() as u64;
-                let response = shell.result(id, &frame["input"], self.secrets).await?;
+                let name = frame["name"].as_str().ok_or(TurnError::Execution)?;
+                let response = match tools {
+                    Tools::Native(shell) if name == "bash" => {
+                        shell.result(id, &frame["input"], self.secrets).await?
+                    }
+                    Tools::Project(project) => {
+                        project
+                            .result(id, name, &frame["input"], calls.len(), self.secrets)
+                            .await?
+                    }
+                    _ => return Err(TurnError::Execution),
+                };
                 self.send(result_id, response).await?;
                 pending.insert(result_id);
                 continue;
@@ -758,9 +838,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_overlay_requires_the_exact_effective_tools_on_resume() {
+        let chat = Chat::project();
+        let config = Exchange {
+            cwd: CWD,
+            tools: Tools::Project(ProjectTools {
+                root: std::path::Path::new("/private/never-sent"),
+                identity: (3, 7),
+            }),
+            previous: Some(SESSION),
+            prompt: PROMPT,
+            chat: &chat,
+            serve_pid: &AtomicU32::new(0),
+            secrets: &[],
+        };
+        for tools in [
+            json!([]),
+            json!([{"name":"project_list"},{"name":"project_list"}]),
+            json!([{"name":"project_list"},{"name":"project_read"},{"name":"read"}]),
+            json!([{"name":"project_read"},{"name":"bash"}]),
+        ] {
+            let mut replies = prepare_frames();
+            replies.last_mut().unwrap()["tools"] = tools;
+            let data = frames(replies);
+            let mut wire = Wire::new(data.as_slice(), tokio::io::sink(), &[]);
+            assert_eq!(
+                wire.prepare(&config).await.err(),
+                Some(TurnError::ToolUnavailable)
+            );
+        }
+        let mut replies = prepare_frames();
+        replies.last_mut().unwrap()["tools"] = project_tools::definitions();
+        let data = frames(replies);
+        let mut wire = Wire::new(data.as_slice(), Vec::new(), &[]);
+        wire.prepare(&config).await.unwrap();
+        let output = String::from_utf8(wire.output).unwrap();
+        assert!(!output.contains("never-sent"));
+        let overlay: Value = serde_json::from_str(output.lines().nth(3).unwrap()).unwrap();
+        assert_eq!(overlay["tools"]["enabled"], json!([]));
+        assert_eq!(overlay["tools"]["custom"], project_tools::definitions());
+    }
+
+    #[tokio::test]
     async fn native_resume_checks_binding_idle_state_and_tools_before_the_prompt() {
         let config = Exchange {
-            shell: SHELL,
+            cwd: CWD,
+            tools: Tools::Native(SHELL),
             previous: Some(SESSION),
             prompt: PROMPT,
             chat: &Chat::default(),
@@ -881,7 +1004,10 @@ mod tests {
         let mut wire = Wire::new(good.as_slice(), tokio::io::sink(), &secrets);
         let trace = crate::turn::TurnTrace::default();
         assert_eq!(
-            trace.scope(wire.turn(&attached, 6, &SHELL)).await.unwrap(),
+            trace
+                .scope(wire.turn(&attached, 6, &Tools::Native(SHELL)))
+                .await
+                .unwrap(),
             "ordinary answer"
         );
         assert_eq!(trace.tool_count(), 1);
@@ -972,7 +1098,10 @@ mod tests {
         ] {
             let data = frames([ack(6), started.clone()].into_iter().chain(tail));
             let mut wire = Wire::new(data.as_slice(), tokio::io::sink(), &secrets);
-            assert_eq!(wire.turn(&attached, 6, &SHELL).await, Err(expected));
+            assert_eq!(
+                wire.turn(&attached, 6, &Tools::Native(SHELL)).await,
+                Err(expected)
+            );
         }
     }
 
@@ -996,7 +1125,11 @@ mod tests {
             scratch.path(),
             &socket,
             address.port(),
-            crate::jcode::WorkspaceAccess::None,
+            &Tools::Native(Shell {
+                binary,
+                cwd,
+                access: crate::jcode::WorkspaceAccess::None,
+            }),
             &secrets,
         )
         .unwrap();

@@ -139,6 +139,71 @@ fn checkout_is_a_held_runtime_child_but_not_the_jcode_state_or_config() {
     assert!(boundary.turn_state(&nested).is_err());
 }
 
+#[test]
+fn project_requires_the_bound_root_without_a_checkout() {
+    let layout = Layout::new();
+    let boundary = Boundary::open(&layout.runtime, &layout.repo, None).unwrap();
+    let identity = boundary.repo.directory.identity();
+    let access = WorkspaceAccess::ProjectRead(identity);
+    let root = Some(layout.repo.as_path());
+    let project = boundary.turn_workspace(access, root).unwrap().unwrap();
+    assert_eq!(project.scope(), boundary.repo.scope());
+    assert_eq!(exec::allowed(access), &["agentgrep", "read"]);
+    assert!(boundary.turn_workspace(access, None).is_err());
+    assert!(
+        boundary
+            .turn_workspace(access, Some(&layout.checkout))
+            .is_err()
+    );
+    assert!(
+        boundary
+            .turn_workspace(WorkspaceAccess::Read, root)
+            .is_err()
+    );
+    let checkout = Boundary::open(&layout.runtime, &layout.repo, Some(&layout.checkout)).unwrap();
+    assert!(checkout.turn_workspace(access, root).is_err());
+    let moved = layout.repo.with_file_name("previous");
+    assert!(fs::rename(&layout.repo, &moved).is_err());
+    drop((project, boundary, checkout));
+    fs::rename(&layout.repo, moved).unwrap();
+    fs::create_dir(&layout.repo).unwrap();
+    let replaced = Boundary::open(&layout.runtime, &layout.repo, None).unwrap();
+    assert!(matches!(
+        replaced.turn_workspace(access, root),
+        Err(TurnError::Isolation)
+    ));
+}
+
+#[test]
+fn text_only_survives_a_missing_project_and_never_grants_runtime_access() {
+    let layout = Layout::new();
+    fs::remove_dir(&layout.repo).unwrap();
+    assert!(Boundary::open(&layout.runtime, &layout.repo, None).is_err());
+    let boundary = Boundary::text_only(&layout.runtime).unwrap();
+    assert!(
+        boundary
+            .turn_workspace(WorkspaceAccess::None, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(boundary.turn_state(&layout.state).is_ok());
+    assert!(
+        boundary
+            .excludes(&hold_ntfs_dir(&layout.state).unwrap())
+            .unwrap()
+    );
+    for access in [
+        WorkspaceAccess::Read,
+        WorkspaceAccess::Full,
+        WorkspaceAccess::ProjectRead(boundary.runtime.identity()),
+    ] {
+        assert!(matches!(
+            boundary.turn_workspace(access, Some(&layout.runtime)),
+            Err(TurnError::Isolation)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn accepts_any_jcode_build_but_refuses_unsafe_prompts_and_missing_checkout() {
     let layout = Layout::new();
@@ -501,6 +566,86 @@ async fn guide_fixture() -> (Layout, TcpListener) {
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     write_private(&layout.provider, config(&base, FIXTURE_KEY).as_bytes()).unwrap();
     (layout, listener)
+}
+
+#[tokio::test]
+#[ignore = "requires the candidate Worker and installed Jcode as a standard user"]
+async fn upstream_jcode_live_project_recovers_and_reads_current_text() {
+    let (layout, listener) = guide_fixture().await;
+    fs::remove_dir_all(&layout.checkout).unwrap();
+    let project = layout.repo.clone();
+    let identity = hold_ntfs_dir(&project).unwrap().identity();
+    let access = WorkspaceAccess::ProjectRead(identity);
+    fs::write(project.join("Guide.md"), "OLD_PROJECT_BODY").unwrap();
+    fs::write(project.join("secret.yaml"), "FILTERED_BODY").unwrap();
+    fs::write(project.join("locked.md"), "LOCKED_BODY").unwrap();
+    let _lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(project.join("locked.md"))
+        .unwrap();
+    let outside = layout._root.path().join("outside.md");
+    fs::write(&outside, "OUTSIDE_BODY").unwrap();
+    fs::hard_link(outside, project.join("alias.md")).unwrap();
+    let provider = tokio::spawn(async move {
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let project = project.clone();
+            async move {
+                let raw = body.to_string();
+                assert!(exec::exact_tools(raw.as_bytes(), &["agentgrep", "read"]));
+                for private in ["OLD_PROJECT_BODY", "FILTERED_BODY", "LOCKED_BODY", "OUTSIDE_BODY"] {
+                    assert!(!raw.contains(private));
+                }
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let result = last["content"].as_str().unwrap_or_default();
+                let tool = |name, id, input: Value| event(json!({"tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":input.to_string()}}]}), "tool_calls");
+                let payload = match last["tool_call_id"].as_str() {
+                    None => tool("agentgrep", "unsupported", json!({"mode":"grep","query":"guide","path":"."})),
+                    Some("unsupported") if result.contains("mode=find") => tool("agentgrep", "list", json!({"mode":"find","path":"."})),
+                    Some("list") if result.contains("Guide.md") && result.contains("incomplete") => {
+                        assert!(!result.contains("secret.yaml") && !result.contains("alias.md"));
+                        tool("read", "locked", json!({"file_path":"locked.md"}))
+                    }
+                    Some("locked") if result.contains("incomplete") => tool("read", "filtered", json!({"file_path":"secret.yaml"})),
+                    Some("filtered") if result.contains("incomplete") => tool("agentgrep", "markdown", json!({"mode":"find","path":".","query":"*.md"})),
+                    Some("markdown") => {
+                        assert!(result.contains("Guide.md") && result.contains("incomplete"), "{result}");
+                        assert!(!result.contains("alias.md"));
+                        fs::write(project.join("Guide.md"), "FRESH_PROJECT_BODY").unwrap();
+                        tool("read", "guide", json!({"file_path":"Guide.md"}))
+                    }
+                    Some("guide") if result.contains("FRESH_PROJECT_BODY") => event(json!({"role":"assistant","content":"CURRENT_WITH_GAPS"}), "stop"),
+                    _ => panic!("unexpected project tool reply: {last}"),
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], payload)
+            }
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut turn = layout.turn("inspect the live project", None);
+    turn.workspace = Some(&layout.repo);
+    let trace = TurnTrace::default();
+    let reply = trace
+        .scope(crate::jcode::run(
+            turn,
+            access,
+            &layout.runtime,
+            &layout.repo,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reply.text.trim(), "CURRENT_WITH_GAPS");
+    assert_eq!(trace.tool_count(), 6);
+    assert!(!layout.checkout.exists());
+    assert!(!layout.repo.join("Agent.md").exists());
+    assert!(!layout.repo.join(".git").exists());
+    assert_eq!(
+        fs::read(layout.repo.join("Guide.md")).unwrap(),
+        b"FRESH_PROJECT_BODY"
+    );
+    layout.check_clean();
+    provider.abort();
 }
 
 #[tokio::test]

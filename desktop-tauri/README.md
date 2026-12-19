@@ -16,15 +16,27 @@ In **Devices**, select an Agent and use **Expand editor** to edit its introducti
 
 ### Working directory on this device
 
-Select the Agent in **Devices** and look under **Profile**. Click its absolute path to open the folder in Finder or File Explorer, or use **Copy path**. Opening the folder does not grant the Agent access. If the folder is unavailable, you can still copy its expected path. The directory requires a matching account and local binding and Runtime 0.2.66 or newer.
+Select the Agent in **Devices** and look under **Profile**. The directory requires a matching account and local binding and Runtime 0.2.66 or newer. File access is separate from **Save settings**. Save or discard profile edits first. Changing or revoking access requires an online connection and a verified device binding.
 
-A project uses a dedicated Git worktree, not the original checkout. A **Project copy** can start from a Git repository's committed files or, in Kit 0.3.7+, an authorized one-time snapshot of an ordinary folder. Folder snapshots never sync back to the source. Without a project the Agent gets a separate workspace that survives across conversations. Kit 0.3.7+ initializes `Agent.md` in the Agent's copy, not in the original project. An independent workspace with only this guide has no linked project. Being online means the Agent can receive messages, not that it can access files.
+#### Project copies and separate workspaces
 
-Under **File access**, choose **Read-only** or **Read/write** and confirm for this Agent. This change is separate from **Save settings**. Save or discard any profile edits first. Jcode works in its own copy; macOS Codex can only read committed files. On Windows both authorized modes support commands in a disposable copy. In Kit 0.3.13+, command changes are discarded; only **Read/write** can persist files using a separate native Jcode `write`. **Not granted** disables files and commands. Updates preserve existing permissions; no re-registration is needed.
+A **Project copy** uses a dedicated Git worktree, not the original checkout. It can start from a Git repository's committed files or, in Kit 0.3.7+, an authorized one-time snapshot of an ordinary folder. Folder snapshots never sync back to the source. Without a project the Agent gets a separate workspace that survives across conversations. Kit 0.3.7+ initializes `Agent.md` in the Agent's copy, not in the original project. An independent workspace with only this guide has no linked project. Being online means the Agent can receive messages, not that it can access files.
 
-To stop file access, choose **Revoke file access** and confirm. This works even if the directory is unavailable. It does not delete files or disconnect the Agent. Changing or revoking access requires an online connection and a verified device binding.
+Click a private workspace's absolute path to open the folder in Finder or File Explorer, or use **Copy path** even if the folder is unavailable. Opening the folder does not grant the Agent access.
 
-Only your requests as the owner in a direct message or the linked Topic can use files. Other participants may see replies in that Topic, including file contents. Use a direct message for private information.
+Under **File access**, choose **Read-only** or **Read/write** and confirm for this Agent. Jcode works in its own copy; macOS Codex can only read committed files. On Windows both authorized modes support commands in a disposable copy. In Kit 0.3.13+, command changes are discarded; only **Read/write** can persist files using a separate native Jcode `write`. **Not granted** disables files and commands. Updates preserve existing permissions; no re-registration is needed.
+
+Only your requests as the owner in a direct message or the linked Topic can use files **in the copy**. Other participants may see replies in that Topic, including file contents. Use a direct message for private information.
+
+#### Live projects (Jcode, Kit 0.3.14+)
+
+As the owner, choose **Link a live project…** on an existing Jcode Agent. Enter the absolute path of a real local directory, such as `/Users/me/Projects/Notes` or `C:\Projects\Notes`. Choose **Review live access**, check the Agent and full path, then choose **Allow live read-only access**. This replaces any previous file access. The Runtime verifies the directory; Desktop does not open it. No Git repository is required. Jcode reads current files on demand without copying the tree, creating `Agent.md`, changing files or running commands there.
+
+**Other users can ask about these files.** The AI provider may receive contents of new, modified and uncommitted files. Replies to authorized human questions in DMs and Topics may disclose those contents to other users, including Topic readers. Existing reply rules still apply. Link only a folder you are willing to share this way.
+
+#### Revoking access
+
+Choose **Revoke file access** and confirm, even if the folder is missing. This does not delete files, disconnect the Agent or retract past replies. Revoking live access does not restore earlier copy permissions. An Agent created without a private copy shows **No project linked** and can only be linked to another live project. To change a live folder, revoke first and review the new folder separately.
 
 ### Reply diagnostics
 

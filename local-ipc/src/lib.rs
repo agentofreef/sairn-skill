@@ -102,6 +102,93 @@ pub fn state_dir() -> Option<PathBuf> {
         .or_else(|| Some(config_home()?.join("runtime")))
 }
 
+pub fn private_project_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".git"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".azure"
+            | ".kube"
+            | ".docker"
+            | ".config"
+            | ".jcode"
+            | ".codex"
+            | ".claude"
+            | ".agents"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | ".envrc"
+            | "auth.json"
+            | "_netrc"
+            | "codex.json"
+            | "mcp.json"
+            | "managed-agents.json"
+    ) || lower.starts_with(".env.")
+        || [
+            "credentials",
+            "secret",
+            "secrets",
+            "token",
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+        ]
+        .iter()
+        .any(|prefix| {
+            lower
+                .trim_start_matches('.')
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '_']))
+        })
+        || lower.rsplit_once('.').is_some_and(|(_, extension)| {
+            matches!(
+                extension,
+                "env"
+                    | "pem"
+                    | "key"
+                    | "p8"
+                    | "p12"
+                    | "pfx"
+                    | "ppk"
+                    | "jks"
+                    | "kdbx"
+                    | "token"
+                    | "sqlite"
+                    | "sqlite3"
+                    | "db"
+            )
+        })
+}
+
+pub fn valid_project_root(path: &Path) -> bool {
+    let Some(root) = path.to_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return false;
+    }
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !root.starts_with("//")
+        && root.trim() == root
+        && !root
+            .split(std::path::is_separator)
+            .any(|part| matches!(part, "." | "..") || private_project_name(part))
+        && !root.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 pub fn configured_api() -> Option<String> {
     match std::env::var_os("AGENT_SOCIAL_API_URL") {
         Some(raw) => configured_api_base(raw.to_str()?),

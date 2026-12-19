@@ -23,7 +23,7 @@ export type Settings = {
   replyPolicy: 'automatic' | 'disabled'; lazyLoading: boolean; contextMessages: number;
 };
 export type WorkspacePermission = 'workspace-read' | 'workspace-full';
-export type WorkspaceAccess = 'read-only' | WorkspacePermission;
+export type WorkspaceAccess = 'read-only' | 'project-read' | WorkspacePermission;
 const turnStages = ['model', 'stream', 'tool', 'workspace', 'execution', 'session', 'unknown', 'complete'] as const;
 const publicTurnModels = new Set(['gpt-6.2-sol', 'gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5-mini', 'deepseek-chat']);
 const turnCodes = [
@@ -38,9 +38,9 @@ export type LastTurn = {
   httpStatus?: number; toolCount: number; elapsedMs: number; retrySafe: boolean; model?: string;
 };
 export type AgentWorkspace = {
-  alias: string; deviceId: string; path: string; mode: 'project' | 'standalone'; access: WorkspaceAccess;
+  alias: string; deviceId: string; path: string; mode: 'project' | 'standalone' | 'live' | 'unlinked'; access: WorkspaceAccess;
   harness: 'jcode' | 'codex'; revision: string; available: boolean; capability: 'full' | 'read' | 'none';
-  inboxReady?: boolean; lastTurn?: LastTurn;
+  projectOnly?: boolean; inboxReady?: boolean; lastTurn?: LastTurn;
 };
 export type SettingsRoster = { items: Record<string, Settings>; hidden: string[]; workspaces?: Record<string, AgentWorkspace> };
 export type ProviderFormat = 'openai' | 'anthropic';
@@ -284,16 +284,45 @@ function lastTurn(value: unknown): LastTurn | undefined {
   return turn;
 }
 
+const unsafePathText = /[\p{Cc}\u2028-\u202e\u2066-\u2069]/u;
+const windowsDrive = /^(?:\\\\\?\\)?[A-Za-z]:[\\/]/;
+
+export function projectDirectory(path: string) {
+  if (unsafePathText.test(path)) return;
+  const windows = windowsDrive.test(path);
+  if (!windows && !path.startsWith('/')) return;
+  const local = windows ? path.replace(/^\\\\\?\\/, '').replaceAll('\\', '/') : path;
+  const parts = local.replace(/\/$/, '').split('/');
+  if (parts.length < 2 || parts.slice(1).some(part => !part || part === '.' || part === '..')) return;
+  if (windows) parts[0] = parts[0].toUpperCase();
+  return parts.join('/');
+}
+
+export function validProjectRoot(path: string, workspacePath: string) {
+  return path.startsWith('/') === workspacePath.startsWith('/') && path.trim() === path && Boolean(projectDirectory(path));
+}
+
+export function privateWorkspacePath(path: string, alias: string) {
+  const local = projectDirectory(path);
+  return Boolean(local?.endsWith(`/worktree-${alias}`));
+}
+
 function agentWorkspace(value: unknown): AgentWorkspace | undefined {
-  const { alias, deviceId, path, mode, access, harness, revision, available, capability, inboxReady, lastTurn: evidence } = record(value);
+  const { alias, deviceId, path, mode, access, harness, revision, available, capability, projectOnly, inboxReady, lastTurn: evidence } = record(value);
   const device = id(deviceId, 'dev');
   if (!device || typeof alias !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/.test(alias) ||
-      typeof path !== 'string' || !/^(?:\/|[A-Za-z]:[\\/]|\\\\).+/.test(path) || /[\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(path) ||
+      typeof path !== 'string' || !/^(?:\/|[A-Za-z]:[\\/]|\\\\).+/.test(path) || unsafePathText.test(path) ||
       typeof revision !== 'string' || !/^(?:0|[1-9]\d{0,19})$/.test(revision) || BigInt(revision) > 18446744073709551615n ||
-      (mode !== 'project' && mode !== 'standalone') || (harness !== 'jcode' && harness !== 'codex') ||
-      (access !== 'read-only' && access !== 'workspace-read' && access !== 'workspace-full') ||
+      (harness !== 'jcode' && harness !== 'codex') || (projectOnly !== undefined && typeof projectOnly !== 'boolean') ||
       (capability !== 'full' && capability !== 'read' && capability !== 'none') || typeof available !== 'boolean') return;
+  if (mode === 'live') {
+    if (harness !== 'jcode' || access !== 'project-read' || !projectDirectory(path)) return;
+  } else if (mode === 'unlinked') {
+    if (harness !== 'jcode' || access !== 'read-only' || !projectOnly || available || !privateWorkspacePath(path, alias)) return;
+  } else if ((mode !== 'project' && mode !== 'standalone') || projectOnly ||
+      (access !== 'read-only' && access !== 'workspace-read' && access !== 'workspace-full')) return;
   const workspace: AgentWorkspace = { alias, deviceId: device, path, mode, access, harness, revision, available, capability };
+  if (projectOnly !== undefined) workspace.projectOnly = projectOnly;
   const turn = lastTurn(evidence);
   if (turn) workspace.lastTurn = turn;
   if (typeof inboxReady === 'boolean') workspace.inboxReady = inboxReady;
@@ -305,10 +334,15 @@ export function workspaceConfig({ lastTurn, inboxReady, ...config }: AgentWorksp
 }
 
 export function workspaceModes(workspace: AgentWorkspace): WorkspacePermission[] {
-  if (!workspace.available || workspace.capability === 'none') return [];
-  if (!workspace.path.startsWith('/') && (workspace.harness !== 'jcode' || !/^(?:\\\\\?\\)?[A-Za-z]:[\\/]/.test(workspace.path))) return [];
+  if (!workspace.available || workspace.capability === 'none' || workspace.mode === 'live' || workspace.mode === 'unlinked' || workspace.projectOnly) return [];
+  if (!workspace.path.startsWith('/') && (workspace.harness !== 'jcode' || !windowsDrive.test(workspace.path))) return [];
   return workspace.capability === 'full' && workspace.harness === 'jcode'
     ? ['workspace-read', 'workspace-full'] : ['workspace-read'];
+}
+
+export function canLinkProject(workspace: AgentWorkspace) {
+  return workspace.harness === 'jcode' && workspace.capability === 'full' &&
+    (workspace.mode === 'unlinked' || workspaceModes(workspace).includes('workspace-full'));
 }
 
 export function settingsRoster(row: unknown): SettingsRoster {

@@ -1,6 +1,8 @@
 use super::{
-    inbox::{Generation, Lane},
+    inbox::{Generation, Lane, SourceMessage},
+    jcode::WorkspaceAccess,
     journal::Journal,
+    project::Binding,
     registry,
     state::State,
     worker_worktree,
@@ -48,6 +50,7 @@ pub(crate) struct Local {
     pub(crate) profile: registry::WorkspaceProfile,
     pub(crate) token: String,
     pub(crate) workspace: PathBuf,
+    pub(crate) live_project: Option<Binding>,
     pub(crate) identity: String,
     base: String,
     connection: String,
@@ -93,7 +96,11 @@ impl Local {
             return Err(invalid());
         }
         let profile = registry::workspace_profile(&config).map_err(io::Error::other)?;
-        let workspace = canonical.join(format!("worktree-{alias}"));
+        let live_project: Option<Binding> = serde_json::from_value(config["liveProject"].clone())?;
+        let workspace = live_project.as_ref().map_or_else(
+            || canonical.join(format!("worktree-{alias}")),
+            |binding| binding.root.clone(),
+        );
         let identity = journal_identity(base, &config);
         Ok(Self {
             directory: canonical,
@@ -102,6 +109,7 @@ impl Local {
             profile,
             token,
             workspace,
+            live_project,
             identity,
             base: base.to_owned(),
             connection: connection.to_owned(),
@@ -126,10 +134,11 @@ impl Local {
         &self,
         journal: &mut Journal,
         text: &str,
-        session: Option<String>,
+        model: Option<(String, WorkspaceAccess)>,
         last_turn: LastTurn,
     ) -> io::Result<()> {
-        journal.ready(text, session)?;
+        let requires_project = matches!(model, Some((_, WorkspaceAccess::ProjectRead(_))));
+        journal.ready(text, model.map(|(session, _)| session), requires_project)?;
         journal.save(&self.state)?;
         if self.still_current().is_ok()
             && let Some(binding) = journal
@@ -147,7 +156,7 @@ impl Local {
     pub(crate) fn backfill_guide(&self) -> io::Result<()> {
         let field = |name: &str| self.config[name].as_str().ok_or_else(invalid);
         let baseline = self.config["baseline"].as_str().unwrap_or_default();
-        if baseline.is_empty() {
+        if baseline.is_empty() || self.skips_checkout() {
             return Ok(());
         }
         let _turn = self.turn_lock()?;
@@ -273,6 +282,29 @@ impl Local {
             && self.owner_request(lane, trusted_sender)
     }
 
+    pub(crate) fn skips_checkout(&self) -> bool {
+        self.live_project.is_some() || self.config["projectOnly"] == true
+    }
+
+    pub(crate) fn turn_access(&self, lane: Lane<'_>, source: &SourceMessage) -> WorkspaceAccess {
+        let Some(sender) = source.human_id() else {
+            return WorkspaceAccess::None;
+        };
+        if matches!(lane, Lane::Direct { peer_id, .. } if peer_id != sender) {
+            return WorkspaceAccess::None;
+        }
+        if let Some(binding) = &self.live_project {
+            return WorkspaceAccess::ProjectRead(binding.identity);
+        }
+        if !self.may_read_worktree(lane, sender) {
+            WorkspaceAccess::None
+        } else if self.config["workspaceFull"] == true {
+            WorkspaceAccess::Full
+        } else {
+            WorkspaceAccess::Read
+        }
+    }
+
     pub(crate) fn owner_request(&self, lane: Lane<'_>, trusted_sender: &str) -> bool {
         self.config["senderId"].as_str() == Some(trusted_sender)
             && match lane {
@@ -368,7 +400,7 @@ mod tests {
         assert_eq!(first["lastTurn"]["retrySafe"], false);
         let mut pending = load();
         assert!(matches!(&pending.data.pending.as_ref().unwrap().stage,
-            Stage::Ready { text, session: None } if text == UNCONFIRMED));
+            Stage::Ready { text, session: None, requires_project: false } if text == UNCONFIRMED));
         let trace = TurnTrace::default();
         trace.model("/private/provider");
         trace.tool_started();
@@ -535,6 +567,127 @@ mod tests {
         assert_eq!(load().data.completed, 1);
         let report = registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap();
         assert!(report["entries"][0]["workspace"].get("lastTurn").is_none());
+    }
+
+    #[test]
+    fn live_projects_follow_admitted_humans_not_conversation_ownership() {
+        let directory = crate::state::private_dir();
+        let secrets = crate::state::private_dir();
+        let root = crate::state::private_dir();
+        let first = fixture(directory.path(), secrets.path());
+        let mut config = first.config.clone();
+        let grant = crate::project::Binding::capture(
+            &root.path().canonicalize().unwrap(),
+            directory.path(),
+        )
+        .unwrap();
+        let fields = config.as_object_mut().unwrap();
+        fields.remove("codex");
+        fields.remove("codexEnvFile");
+        config["harness"] = json!("jcode");
+        config["jcode"] = json!(secrets.path().join("jcode"));
+        config["workspaceRead"] = json!(false);
+        config["liveProject"] = json!(grant);
+        first
+            .state
+            .write(c"managed-agents.json", &json!([config]))
+            .unwrap();
+        assert!(first.still_current().is_err());
+        drop(first);
+        let local = Local::claim(directory.path(), BASE, AGENT).unwrap();
+        assert_eq!(local.workspace, grant.root);
+        local.backfill_guide().unwrap();
+        assert!(!root.path().join("Agent.md").exists());
+        let peer = "usr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let message = |actor: &str, kind: &str, principal: &str, authorship: Option<&str>| {
+            serde_json::from_value(json!({
+                "actor_type":kind,"actor_id":actor,"principal_user_id":principal,"authorship":authorship,
+                "message_id":"message","conversation_id":"thread","sequence":1,"payload":{"text":"question"}
+            })).unwrap()
+        };
+        let source = |actor: &str, kind: &str, principal: &str| {
+            let authorship = if kind == "human" {
+                "human_authored"
+            } else {
+                "agent_sent"
+            };
+            message(actor, kind, principal, Some(authorship))
+        };
+        let direct = Lane::Direct {
+            peer_id: peer,
+            conversation_id: "dm",
+        };
+        let topic = Lane::Topic {
+            topic_id: TOPIC,
+            conversation_id: "primary",
+        };
+        let extra = Lane::Topic {
+            topic_id: "extra",
+            conversation_id: "secondary",
+        };
+        for lane in [direct, topic, extra] {
+            for authorship in [None, Some("agent_sent"), Some("unknown")] {
+                assert_eq!(
+                    local.turn_access(lane, &message(peer, "human", peer, authorship)),
+                    WorkspaceAccess::None
+                );
+            }
+            assert_eq!(
+                local.turn_access(lane, &source(peer, "human", peer)),
+                WorkspaceAccess::ProjectRead(grant.identity)
+            );
+            assert_eq!(
+                local.turn_access(lane, &source(AGENT, "agent", OWNER)),
+                WorkspaceAccess::None
+            );
+            assert_eq!(
+                local.turn_access(lane, &source(peer, "human", OWNER)),
+                WorkspaceAccess::None
+            );
+        }
+        assert_eq!(
+            local.turn_access(topic, &source(OWNER, "human", OWNER)),
+            WorkspaceAccess::ProjectRead(grant.identity)
+        );
+        assert_eq!(
+            local.turn_access(direct, &source(OWNER, "human", OWNER)),
+            WorkspaceAccess::None
+        );
+        let generation = Generation::Topic {
+            participation_since: Utc.timestamp_opt(22, 0).unwrap(),
+            grant_started_at: None,
+        };
+        let session = local.scope(topic, generation, &Value::Null, peer);
+        assert_ne!(session, local.scope(topic, generation, &Value::Null, OWNER));
+        assert_ne!(session, local.scope(extra, generation, &Value::Null, peer));
+        assert_ne!(
+            session,
+            local.scope(
+                direct,
+                Generation::Direct {
+                    membership_since: None
+                },
+                &Value::Null,
+                peer
+            )
+        );
+        config.as_object_mut().unwrap().remove("liveProject");
+        config["revision"] = json!(2);
+        local
+            .state
+            .write(c"managed-agents.json", &json!([config]))
+            .unwrap();
+        assert!(local.still_current().is_err());
+        drop(local);
+        let revoked = Local::claim(directory.path(), BASE, AGENT).unwrap();
+        assert_eq!(
+            revoked.turn_access(topic, &source(peer, "human", peer)),
+            WorkspaceAccess::None
+        );
+        assert_ne!(
+            session,
+            revoked.scope(topic, generation, &Value::Null, peer)
+        );
     }
 
     #[test]

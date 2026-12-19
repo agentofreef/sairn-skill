@@ -82,7 +82,10 @@ async fn setup_accepts_a_launcher_link_and_a_group_writable_tree_but_not_a_world
     fs::create_dir(&runtime).unwrap();
     fs::create_dir(&repo).unwrap();
     let provider = root.path().join("relay.env");
-    put(&provider, format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n"));
+    put(
+        &provider,
+        format!("OPENAI_BASE_URL=https://provider.example/v1\nOPENAI_TOKEN='{KEY}'\n"),
+    );
     // Homebrew keeps formulae under an admin-group writable Cellar.
     let cellar = root.path().join("Cellar");
     let binary = cellar.join("jcode/1.6.0/bin/jcode");
@@ -93,7 +96,10 @@ async fn setup_accepts_a_launcher_link_and_a_group_writable_tree_but_not_a_world
     let launcher = root.path().join("jcode");
     symlink(&binary, &launcher).unwrap();
     for path in [&binary, &launcher] {
-        assert_eq!(validate_setup(path, &provider, &runtime, &repo, false).await, Ok(()));
+        assert_eq!(
+            validate_setup(path, &provider, &runtime, &repo, false).await,
+            Ok(())
+        );
     }
     fs::set_permissions(&cellar, fs::Permissions::from_mode(0o777)).unwrap();
     assert_eq!(
@@ -112,16 +118,29 @@ async fn any_owned_regular_executable_is_accepted_but_unsafe_files_are_not() {
     assert_eq!(verify_stock(&binary).await, Ok(()));
     for mode in [0o775, 0o757, 0o4755] {
         fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(verify_stock(&binary).await, Err(TurnError::JcodeStockRequired), "{mode:o}");
+        assert_eq!(
+            verify_stock(&binary).await,
+            Err(TurnError::JcodeStockRequired),
+            "{mode:o}"
+        );
     }
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let linked = root.path().join("jcode-link");
     symlink(&binary, &linked).unwrap();
-    assert_eq!(verify_stock(&linked).await, Err(TurnError::JcodeStockRequired));
+    assert_eq!(
+        verify_stock(&linked).await,
+        Err(TurnError::JcodeStockRequired)
+    );
     let hard = root.path().join("jcode-hard");
     fs::hard_link(&binary, &hard).unwrap();
-    assert_eq!(verify_stock(&binary).await, Err(TurnError::JcodeStockRequired));
-    assert_eq!(verify_stock(&root.path().join("missing")).await, Err(TurnError::JcodeStockRequired));
+    assert_eq!(
+        verify_stock(&binary).await,
+        Err(TurnError::JcodeStockRequired)
+    );
+    assert_eq!(
+        verify_stock(&root.path().join("missing")).await,
+        Err(TurnError::JcodeStockRequired)
+    );
 }
 
 #[tokio::test]
@@ -168,6 +187,155 @@ fn stream(delta: Value, finish: &str) -> String {
     )
 }
 
+#[tokio::test]
+#[ignore = "opt-in official Jcode, private live project and synthetic loopback provider only"]
+async fn stock_live_project_callbacks_and_revoked_text_only_turns() {
+    const FIRST: &str = "literal @../config.toml @notes.txt /read with no expansion";
+    const SECOND: &str = "check the edited file";
+    const REVOKED: &str = "no project @../config.toml";
+    let binary = stock();
+    let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = directory.path().join("runtime");
+    let project = directory.path().join("live-project");
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&project).unwrap();
+    let binding = crate::project::Binding::capture(&project, &runtime).unwrap();
+    let access = WorkspaceAccess::ProjectRead(binding.identity);
+    put(&project.join("notes.txt"), "first synthetic value");
+    put(&project.join("unavailable.txt"), KEY);
+    put(&project.join("AGENTS.md"), "private auto-discovery marker");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let provider = directory.path().join("relay.env");
+    put(
+        &provider,
+        format!("OPENAI_TOKEN={KEY}\nOPENAI_BASE_URL=http://{address}/v1\nJCODE_MODEL={MODEL}\n"),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serve_calls = calls.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            let step = serve_calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {KEY}"));
+                assert_eq!(body["model"], MODEL);
+                let all = body.to_string();
+                for denied in [KEY, "private auto-discovery marker", "live-project", "sairn-prompt-ref-"] {
+                    assert!(!all.contains(denied));
+                }
+                let messages = body["messages"].as_array().unwrap();
+                let prompts: Vec<_> = messages.iter()
+                    .filter(|message| message["role"] == "user")
+                    .map(|message| message["content"].as_str().unwrap())
+                    .collect();
+                let mut names: Vec<_> = body["tools"].as_array().into_iter().flatten()
+                    .map(|tool| tool["function"]["name"].as_str().unwrap())
+                    .collect();
+                names.sort_unstable();
+                if step < 7 {
+                    assert_eq!(names, ["project_list", "project_read"]);
+                    if step < 5 {
+                        assert_eq!(prompts, [FIRST]);
+                    } else {
+                        assert_eq!(prompts, [FIRST, SECOND]);
+                    }
+                } else {
+                    assert!(names.is_empty());
+                    assert_eq!(prompts, [REVOKED]);
+                    assert!(!all.contains("synthetic value"));
+                }
+                let call = |name: &str, path: &str| {
+                    stream(json!({"tool_calls":[{
+                        "index":0,"id":format!("call_{step}"),"type":"function",
+                        "function":{"name":name,"arguments":json!({"path":path}).to_string()}
+                    }]}), "tool_calls")
+                };
+                let output = || {
+                    let last = messages.last().unwrap();
+                    assert_eq!(last["role"], "tool");
+                    assert_eq!(last["tool_call_id"], format!("call_{}", step - 1));
+                    last["content"].as_str().unwrap()
+                };
+                let data = match step {
+                    0 => call("project_list", "."),
+                    1 => {
+                        assert!(output().contains("notes.txt"));
+                        assert!(!output().contains("first synthetic value"));
+                        call("project_read", "notes.txt")
+                    }
+                    2 => {
+                        assert!(output().contains("first synthetic value"));
+                        call("project_read", "missing.txt")
+                    }
+                    3 => {
+                        assert!(output().contains("incomplete"));
+                        call("project_read", "unavailable.txt")
+                    }
+                    4 => {
+                        assert!(output().contains("incomplete"));
+                        stream(json!({"content":"incomplete report"}), "stop")
+                    }
+                    5 => call("project_read", "notes.txt"),
+                    6 => {
+                        assert!(output().contains("updated synthetic value"));
+                        stream(json!({"content":"updated report"}), "stop")
+                    }
+                    7 => stream(json!({"content":"text only"}), "stop"),
+                    _ => panic!("unexpected extra model request"),
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], data)
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let execute = async |prompt: &str, previous: Option<&str>, policy: WorkspaceAccess| {
+        let live = policy != WorkspaceAccess::None;
+        let turn = Turn {
+            executable: &binary,
+            workspace: live.then_some(project.as_path()),
+            snapshot: None,
+            state: &runtime.join(if live { "conversation" } else { "revoked" }),
+            provider_file: &provider,
+            previous,
+            prompt,
+        };
+        let repo = if live { &project } else { &runtime };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            run(turn, policy, &runtime, repo, true),
+        )
+        .await
+        .expect("live project test timed out")
+    };
+    let fresh = execute(FIRST, None, access).await.unwrap();
+    assert_eq!(fresh.text, "incomplete report");
+    let home = runtime.join("conversation/jcode-home");
+    let session = home
+        .join("sessions")
+        .join(format!("{}.json", fresh.session));
+    let saved = fs::read_to_string(session).unwrap();
+    assert!(!saved.contains(FIRST) && !saved.contains(KEY));
+    assert!(home.join("private-workspace").is_dir());
+    put(&project.join("notes.txt"), "updated synthetic value");
+    let next = execute(SECOND, Some(&fresh.session), access).await.unwrap();
+    assert_eq!(next.session, fresh.session);
+    assert_eq!(next.text, "updated report");
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 3);
+    fs::rename(&project, directory.path().join("removed")).unwrap();
+    fs::create_dir(&project).unwrap();
+    assert_eq!(
+        execute(SECOND, Some(&fresh.session), access).await,
+        Err(TurnError::Isolation)
+    );
+    fs::remove_dir(&project).unwrap();
+    let revoked = execute(REVOKED, None, WorkspaceAccess::None).await.unwrap();
+    assert_eq!(revoked.text, "text only");
+    assert_ne!(revoked.session, fresh.session);
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    server.abort();
+}
+
 #[derive(Default)]
 struct NativeFixture {
     calls: AtomicUsize,
@@ -191,6 +359,45 @@ async fn wait_for_tool_child_exit(pid: u32) {
     })
     .await
     .expect("native Bash left a background process behind");
+}
+
+#[test]
+fn live_relay_rejects_extra_capabilities_and_private_tool_data() {
+    let tools: Vec<_> = crate::codex::project_tools::definitions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|definition| json!({"type":"function", "function":definition}))
+        .collect();
+    let body = json!({"model":MODEL, "stream":true, "tools":tools,
+        "messages":[{"role":"user","content":"literal input"}]});
+    let chat = Chat::project();
+    chat.arm().unwrap();
+    let request = |body: &Value| chat.request(body.to_string().as_bytes(), MODEL, &[KEY]);
+    for field in [
+        "functions",
+        "function_call",
+        "tool_choice",
+        "web_search_options",
+    ] {
+        let mut bad = body.clone();
+        bad[field] = json!({"name":"bash"});
+        assert!(request(&bad).is_none());
+    }
+    let mut bad = body.clone();
+    bad["tools"][0]["function"]["name"] = json!("write");
+    assert!(request(&bad).is_none());
+    let mut bad = body.clone();
+    bad["messages"][0] = json!({"role":"tool", "tool_call_id":"call_1", "content":KEY});
+    assert!(request(&bad).is_none());
+    assert!(request(&body).is_some());
+    let call = stream(
+        json!({"tool_calls":[{"index":0,"id":"call_1","type":"function",
+            "function":{"name":"project_read","arguments":json!({"path":KEY}).to_string()}}]}),
+        "tool_calls",
+    );
+    assert!(chat.response(call.as_bytes(), &[KEY]).is_none());
+    assert!(!chat.confirmed());
 }
 
 #[test]

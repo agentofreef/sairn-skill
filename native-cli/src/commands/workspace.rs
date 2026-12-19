@@ -5,12 +5,13 @@ use std::process::{Command, Stdio};
 mod snapshot;
 
 pub(super) const HELP: &str =
-    "Without --repo or --folder, use a separate workspace with Agent.md and no linked project. No files from this folder are included.
+    "Without --repo, --folder or --project-read, use a separate workspace with Agent.md and no linked project. No files from this folder are included.
 SAIRN creates Agent.md only in the Agent's worktree when missing. Existing documents and file permissions are preserved.
 For Git, use --repo DIR with its main folder. Only committed files are copied. --baseline requires --repo.
 For an explicitly approved non-Git folder, use --folder DIR. This takes a one-time local snapshot, not a live sync. Retries reuse the first snapshot.
 Review the folder first: hidden, ignored, linked and common secret files are skipped, but other files may contain private data. Limit: 10,000 files, 100 MiB.
 Preview without registering: sairn agent workspace [--current-project | --repo DIR | --folder DIR] [--workspace-read | --workspace-full] --json
+Preview a live directory instead: sairn agent workspace --project-read DIR --json
 Jcode uses device model settings unless --jcode-env-file pins a private file.
 By default, a participant or another Agent can request a reply with request_reply_from set to this connection ID; no additional Topic setup is needed.
 Plain @name text does not count. A reply request does not grant file or command access.
@@ -23,20 +24,28 @@ newMessages=direct-only excludes Topic replies. replyPolicy=disabled stops all a
 Changing reply settings does not grant file or command access.";
 
 pub(super) const ACCESS_HELP: &str =
-    "On macOS and Windows, agent create requires exactly one owner-authorized file permission, with or without a project:
+    "On macOS and Windows, agent create requires exactly one owner-authorized file permission. For a separate worktree:
   --workspace-read  Read files without edits. Codex can only inspect bounded committed files.
   --workspace-full  Read and write files in the Agent's own worktree (Jcode on macOS or Windows).
-Preview may omit both flags to leave the choice pending. Registration never changes an existing Agent's access.
-File access applies only to the owner's requests in a private DM or the bound Topic.
-Windows Jcode (Kit 0.3.5+) can run isolated commands on a temporary copy; only read/write can save outputs.";
+These worktree modes apply only to the owner's requests in a private DM or the bound Topic.
+Windows Jcode (Kit 0.3.5+) can run isolated worktree commands on a temporary copy; only read/write can save outputs.
+Alternatively, --project-read DIR is both the project and the permission. Do not combine it with --repo, --folder, --current-project, --baseline or either worktree flag.
+Preview may omit all permissions to leave the choice pending. Registration never changes an existing Agent's access.";
+
+pub(super) const PROJECT_READ: &str = "Only with explicit owner approval, Jcode reads the selected directory in place, including uncommitted changes and new files. \
+No Git, snapshot, commands, writes or Agent.md creation. \
+Admitted Human questions in DMs and all authorized Topics can trigger reads, including questions from other people. \
+The model provider may receive private file contents and answers may disclose them to questioners and Topic readers. \
+Agent requests cannot use this permission.";
 
 pub(super) const CHANGE_HELP: &str =
-    "With the owner's authorization, specify exactly one of --mode or --revoke.
-On macOS and Windows, workspace-read permits inspection without edits (bounded committed files for Codex);
-workspace-full permits reads and writes in the Agent's own worktree (Jcode only).
---revoke removes local file and command access without revoking the cloud grant.
-Windows: update the Kit to 0.3.5+ and select a mode for an existing Jcode Agent. No recreation required.
-Verify the same binding and workspace before and after the change. Never upgrade an old binding automatically.";
+    "With the owner's authorization, specify exactly one of --mode, --project-read DIR or --revoke.
+For the owner's requests only, --mode workspace-read permits inspection without edits (bounded committed files for Codex);
+--mode workspace-full permits reads and writes in the Agent's own worktree (Jcode only).
+Preview live access with sairn agent workspace --project-read DIR --json. Confirm the exact directory before changing access.
+--revoke needs no directory and removes local file and command access without restoring previous access or revoking the cloud grant.
+Windows: worktree permissions require Kit 0.3.5+ and Jcode. No recreation required.
+Verify the same binding and the expected workspace before and after the change. Never upgrade an old binding automatically.";
 
 pub(super) const BINDING_HELP: &str =
     "Runtime status is global. A slug alone does not establish ownership.
@@ -44,6 +53,7 @@ On the same API origin and Daemon, verify the saved Human with sairn auth status
 Match one active grant from sairn agent connections --json (all pages) to sairn runtime bindings --json:
 id = ConnectionID, device.id = DeviceID, topic_id = TopicID for the intended Topic, AgentID = the local slug.
 Only then check agents[].id = AgentID in the output of sairn runtime status --json.
+Live project paths are omitted from global status. The signed-in owner can verify them in Devices.
 If the match is missing or ambiguous, do not disclose paths or permissions or change access.";
 
 const NO_ACCESS_WIRE: &str = "read-only";
@@ -62,6 +72,7 @@ pub(super) fn describe_status(status: &mut Value) {
 enum Access {
     Read,
     Full,
+    ProjectRead,
 }
 
 impl Access {
@@ -69,18 +80,24 @@ impl Access {
         match self {
             Self::Read => "workspace-read",
             Self::Full => "workspace-full",
+            Self::ProjectRead => "project-read",
         }
     }
 }
 
 pub(super) fn change_mode(options: &Options<'_>) -> Result<&'static str> {
-    let access = match (options.get("mode").copied(), options.contains_key("revoke")) {
-        (None, true) => return Ok(NO_ACCESS_WIRE),
-        (Some("workspace-read"), false) => Access::Read,
-        (Some("workspace-full"), false) => Access::Full,
+    let access = match (
+        options.get("mode").copied(),
+        options.contains_key("revoke"),
+        options.contains_key("project-read"),
+    ) {
+        (None, true, false) => return Ok(NO_ACCESS_WIRE),
+        (Some("workspace-read"), false, false) => Access::Read,
+        (Some("workspace-full"), false, false) => Access::Full,
+        (None, false, true) => Access::ProjectRead,
         _ => {
             return Err(Error::usage(
-                "Choose exactly one: --mode workspace-read, --mode workspace-full, or --revoke to remove file access.",
+                "Choose exactly one: --mode workspace-read, --mode workspace-full, --project-read DIR, or --revoke to remove file access.",
             ));
         }
     };
@@ -90,12 +107,13 @@ pub(super) fn change_mode(options: &Options<'_>) -> Result<&'static str> {
 pub(super) enum Project {
     Git(PathBuf),
     Folder(PathBuf),
+    Live(PathBuf),
 }
 
 impl Project {
     pub(super) fn root(&self) -> &Path {
         match self {
-            Self::Git(root) | Self::Folder(root) => root,
+            Self::Git(root) | Self::Folder(root) | Self::Live(root) => root,
         }
     }
 }
@@ -133,6 +151,22 @@ impl Plan {
             Some("codex") => "codex",
             _ => return Err(Error::usage("--harness must be jcode or codex.")),
         };
+        if let Some(directory) = options.get("project-read") {
+            if access.is_some()
+                || ["repo", "folder", "current-project", "baseline"]
+                    .into_iter()
+                    .any(|option| options.contains_key(option))
+            {
+                return Err(Error::usage(
+                    "Use --project-read DIR instead of --repo, --folder, --current-project, --baseline, --workspace-read or --workspace-full.",
+                ));
+            }
+            return Ok(Self {
+                project: Some(Project::Live(live_root(directory, options)?)),
+                harness,
+                access: Some(Access::ProjectRead),
+            });
+        }
         if access == Some(Access::Full)
             && (harness != "jcode" || !cfg!(any(target_os = "macos", windows)))
         {
@@ -183,10 +217,16 @@ impl Plan {
         self.access.map_or(NO_ACCESS_WIRE, Access::name)
     }
 
+    fn reads_worktree(&self) -> bool {
+        matches!(self.access, Some(Access::Read | Access::Full))
+    }
+
     pub(super) fn set_access_options(&self, fields: &mut Value) {
-        fields["workspaceRead"] = json!(self.access.is_some());
+        fields["workspaceRead"] = json!(self.reads_worktree());
         if self.access == Some(Access::Full) {
             fields["workspaceFull"] = json!(true);
+        } else if self.access == Some(Access::ProjectRead) {
+            fields["projectRead"] = json!(true);
         }
     }
 
@@ -198,6 +238,7 @@ impl Plan {
             Some(Project::Folder(_)) => {
                 "One-time snapshot of the approved folder. No sync or writes to the original. Hidden, ignored, linked and common secret files are excluded; check for other private data before sharing. SAIRN adds Agent.md in this copy only if missing."
             }
+            Some(Project::Live(_)) => "Live project, read only.",
             None => {
                 "Separate workspace with Agent.md and no linked project. No files from this folder are included."
             }
@@ -213,8 +254,9 @@ impl Plan {
             Some(Access::Full) => {
                 "Jcode tools may read and write files only in this workspace and only for the owner's requests in a private DM or the bound Topic."
             }
+            Some(Access::ProjectRead) => PROJECT_READ,
         };
-        let commands = if cfg!(windows) && self.access.is_some() {
+        let commands = if cfg!(windows) && self.reads_worktree() {
             " Commands run in an isolated temporary copy. Saving outputs requires read/write."
         } else {
             ""
@@ -243,9 +285,102 @@ impl Plan {
             value["project_source"] = json!(match project {
                 Project::Git(_) => "git",
                 Project::Folder(_) => "folder",
+                Project::Live(_) => "live",
             });
         }
     }
+}
+
+fn inaccessible() -> Error {
+    Error::new(
+        2,
+        "project_unavailable",
+        "The project folder is missing or cannot be opened. Check its location and permissions.",
+    )
+}
+
+fn project_path(directory: &str) -> Result<&Path> {
+    if directory.trim().is_empty() {
+        return Err(Error::usage("Supply a nonempty project folder."));
+    }
+    Ok(Path::new(directory))
+}
+
+fn project_directory(directory: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    let start = directory.canonicalize().map_err(|_| inaccessible())?;
+    if !start.is_dir()
+        || start
+            .to_str()
+            .is_none_or(|name| name.chars().any(char::is_control))
+    {
+        return Err(inaccessible());
+    }
+    if start.parent().is_none() || home.is_some_and(|path| path.starts_with(&start)) {
+        return Err(Error::new(
+            2,
+            "project_too_broad",
+            "A home folder or drive root cannot be used as a project. Choose a specific project directory.",
+        ));
+    }
+    Ok(start)
+}
+
+fn config_home() -> Option<PathBuf> {
+    env::var_os("AGENT_SOCIAL_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(ipc::config_home)
+}
+
+pub(super) fn live_root(directory: &str, options: &Options<'_>) -> Result<PathBuf> {
+    if !cfg!(any(target_os = "macos", windows))
+        || options
+            .get("harness")
+            .is_some_and(|harness| *harness != "jcode")
+    {
+        return Err(Error::new(
+            2,
+            "project_read_unsupported",
+            "--project-read requires Jcode on macOS or Windows. Codex cannot read a live project.",
+        ));
+    }
+    let directory = project_path(directory)?;
+    if directory
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::usage("Supply --project-read DIR without '..'."));
+    }
+    let absolute = std::path::absolute(directory).map_err(|_| inaccessible())?;
+    #[cfg(windows)]
+    let _held = ipc::windows::hold_ntfs_dir(&absolute).map_err(|_| inaccessible())?;
+    let home = env::home_dir().and_then(|path| path.canonicalize().ok());
+    let root = project_directory(&absolute, home.as_deref())?;
+    #[cfg(unix)]
+    if absolute != root {
+        return Err(inaccessible());
+    }
+    if !ipc::valid_project_root(&root) {
+        return Err(Error::usage(
+            "Choose a project, not a private data directory.",
+        ));
+    }
+    let runtime = options
+        .get("state-dir")
+        .map(PathBuf::from)
+        .or_else(ipc::state_dir);
+    for private in [config_home(), runtime].into_iter().flatten() {
+        if let Ok(private) = private.canonicalize()
+            && (root.starts_with(&private) || private.starts_with(&root))
+        {
+            return Err(Error::new(
+                2,
+                "workspace_storage_overlap",
+                "The selected directory overlaps SAIRN's private data. Choose a separate project folder.",
+            ));
+        }
+    }
+    Ok(root)
 }
 
 fn select_project(options: &Options<'_>) -> Result<Option<Project>> {
@@ -264,37 +399,11 @@ fn select_project(options: &Options<'_>) -> Result<Option<Project>> {
             ));
         }
     };
-    if directory.trim().is_empty() {
-        return Err(Error::usage("Supply a nonempty project folder."));
-    }
-    let inaccessible = || {
-        Error::new(
-            2,
-            "project_unavailable",
-            "The project folder is missing or cannot be opened. Check its location and permissions.",
-        )
-    };
-    let start = Path::new(directory)
-        .canonicalize()
-        .map_err(|_| inaccessible())?;
-    if !start.is_dir()
-        || start
-            .to_str()
-            .is_none_or(|name| name.chars().any(char::is_control))
-    {
-        return Err(inaccessible());
-    }
     let home = env::home_dir().and_then(|path| path.canonicalize().ok());
+    let start = project_directory(project_path(directory)?, home.as_deref())?;
     for root in start.ancestors() {
         if root.parent().is_none() || home.as_ref().is_some_and(|path| path.starts_with(root)) {
-            if root != start {
-                break;
-            }
-            return Err(Error::new(
-                2,
-                "project_too_broad",
-                "A home folder or drive root cannot be used as a project. Choose a specific project or omit both --repo and --folder for a separate workspace.",
-            ));
+            break;
         }
         match root.join(".git").symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {
@@ -433,10 +542,7 @@ pub(super) fn private_repository(
     runtime: &Path,
     folder: Option<&Path>,
 ) -> Result<PrivateRepository> {
-    let config = env::var_os("AGENT_SOCIAL_CONFIG_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(ipc::config_home)
+    let config = config_home()
         .filter(|path| path.is_absolute() && path.parent().is_some())
         .ok_or_else(storage_error)?;
     ipc::private_dir(&config, false).map_err(|_| storage_error())?;

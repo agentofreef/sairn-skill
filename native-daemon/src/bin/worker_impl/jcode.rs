@@ -2,11 +2,12 @@ use crate::codex::{Turn, TurnError, TurnResult};
 use agent_social_runtime::llm::Provider;
 use std::path::Path;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkspaceAccess {
     None,
     Read,
     Full,
+    ProjectRead((u64, u64)),
 }
 
 pub(crate) async fn validate_setup(
@@ -81,6 +82,24 @@ pub(crate) fn prepare_provider(
     }
 }
 
+pub(crate) fn prepare_text_provider(
+    file: &Path,
+    runtime: &Path,
+    allow_loopback: bool,
+) -> Result<ProviderSnapshot, TurnError> {
+    #[cfg(all(windows, target_pointer_width = "64", feature = "native-worker"))]
+    {
+        let boundary = windows::Boundary::text_only(runtime)?;
+        let connection = boundary.provider(file, allow_loopback)?;
+        Ok(ProviderSnapshot {
+            connection,
+            boundary,
+        })
+    }
+    #[cfg(not(all(windows, target_pointer_width = "64", feature = "native-worker")))]
+    prepare_provider(file, runtime, runtime, None, allow_loopback)
+}
+
 pub(crate) async fn run_prepared(
     turn: Turn<'_>,
     access: WorkspaceAccess,
@@ -124,7 +143,11 @@ async fn run(
         turn.provider_file,
         runtime,
         repo,
-        turn.workspace,
+        if matches!(access, WorkspaceAccess::ProjectRead(_)) {
+            None
+        } else {
+            turn.workspace
+        },
         allow_loopback,
     )?;
     run_prepared(turn, access, runtime, repo, provider).await
@@ -132,6 +155,8 @@ async fn run(
 
 pub(crate) use agent_social_runtime::llm::tool_stream::valid_id as session_id;
 
+#[cfg(target_os = "macos")]
+pub(crate) use chat::private_project_data;
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::*;
 

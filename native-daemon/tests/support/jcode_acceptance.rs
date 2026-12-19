@@ -126,6 +126,8 @@ fn event(index: usize, lane: Lane) -> Value {
 #[derive(Debug, Default)]
 struct Fixture {
     folder: bool,
+    live: bool,
+    replace_after_send: Option<(PathBuf, PathBuf)>,
     issued: bool,
     device: Option<String>,
     subscribed: bool,
@@ -146,7 +148,18 @@ struct Fixture {
 
 impl Fixture {
     fn turn(&self, index: usize) -> (Lane, &'static str, &'static str) {
-        if self.folder && index == PROJECT_DM_TURN {
+        if self.live {
+            [
+                (Lane::PeerDm, "peer direct question", "new project file"),
+                (Lane::Topic, "peer topic question", "edited project file"),
+                (
+                    Lane::OwnerDm,
+                    "owner question before replacement",
+                    "original project answer",
+                ),
+                (Lane::PeerDm, "question after revoke", "no project access"),
+            ][index]
+        } else if self.folder && index == PROJECT_DM_TURN {
             (Lane::OwnerDm, QUESTION, FOLDER_REPLY)
         } else {
             TURNS[index]
@@ -303,14 +316,12 @@ async fn saas(State(state): State<Arc<Mutex<Fixture>>>, request: Request<Body>) 
                     .split('&')
                     .any(|part| part == format!("cursor={}", inbox_cursor(state.processed)))
             );
-            let next = TURNS
-                .get(state.processed)
-                .filter(|_| state.processed < state.offered);
+            let next = (state.processed < state.offered).then(|| state.turn(state.processed));
             if next.is_none() {
                 state.settled = state.processed;
             }
             let items: Vec<_> = next
-                .map(|(lane, _, _)| event(state.processed, *lane))
+                .map(|(lane, _, _)| event(state.processed, lane))
                 .into_iter()
                 .collect();
             json!({"items":items,"next_cursor":inbox_cursor(state.processed + items.len()),"has_more":false,"retry_pending":false})
@@ -353,8 +364,13 @@ fn delivery(
     let messages = lane.messages();
     match parts.method {
         Method::GET if path == format!("{messages}/{source}") => {
+            let sender = if state.live && lane == Lane::Topic {
+                PEER
+            } else {
+                lane.sender()
+            };
             let mut message = json!({"message_id":source,"conversation_id":lane.conversation(),"sequence":index * 2 + 1,
-                "actor_type":"human","actor_id":lane.sender(),"principal_user_id":lane.sender(),
+                "actor_type":"human","actor_id":sender,"principal_user_id":sender,
                 "authorship":"human_authored","payload":{"text":request}});
             if lane == Lane::Topic {
                 message["reply_request"] = json!({"id":AGENT,"type":"agent"});
@@ -381,6 +397,11 @@ fn delivery(
             if std::mem::replace(&mut state.published, true) {
                 assert_eq!(index, FIRST_WRITE_DM_TURN);
                 assert!(!std::mem::replace(&mut state.recovered_reply, true));
+            } else if let Some((project, backup)) = state.replace_after_send.take() {
+                assert!(state.live && lane == Lane::OwnerDm);
+                fs::rename(&project, backup).unwrap();
+                fs::create_dir(project).unwrap();
+                return (StatusCode::SERVICE_UNAVAILABLE, [(ipc::ACTOR, "agent")]).into_response();
             } else if index == FIRST_WRITE_DM_TURN {
                 return (StatusCode::SERVICE_UNAVAILABLE, [(ipc::ACTOR, "agent")]).into_response();
             }
@@ -1306,6 +1327,9 @@ async fn check_standalone_registration(full: bool) {
     local.shutdown().await;
     remote.shutdown().await;
 }
+
+#[path = "live_project_acceptance.rs"]
+mod live_project;
 
 #[tokio::test]
 #[ignore = "requires release AGENT_SOCIAL_TEST_CLI/AGENT_SOCIAL_TEST_WORKER, pinned official AGENT_SOCIAL_TEST_JCODE and an empty private AGENT_SOCIAL_CONFIG_DIR"]

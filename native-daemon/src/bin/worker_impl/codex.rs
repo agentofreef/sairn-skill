@@ -1,6 +1,10 @@
 use crate::worker_worktree::GitSnapshot;
 use std::{fmt, path::Path};
 
+#[cfg(target_os = "macos")]
+#[path = "codex/project_tools.rs"]
+pub(crate) mod project_tools;
+
 pub(crate) struct Turn<'a> {
     pub executable: &'a Path,
     pub workspace: Option<&'a Path>,
@@ -111,9 +115,10 @@ pub(crate) fn validate_setup(
 
 #[cfg(target_os = "macos")]
 pub(crate) mod darwin {
-    use super::{Turn, TurnError, TurnResult};
+    use super::{Turn, TurnError, TurnResult, project_tools::ProjectTools};
     use crate::{
         jcode,
+        jcode::bridge::{Prompts, Shell, Tools},
         turn::TurnTrace,
         worker_worktree::{CancelGitOnDrop, GitSnapshot},
     };
@@ -200,6 +205,7 @@ pub(crate) mod darwin {
         TextOnly,
         WorkspaceRead,
         WorkspaceFull,
+        ProjectRead((u64, u64)),
     }
 
     #[derive(Clone, Copy, Eq, PartialEq)]
@@ -555,6 +561,8 @@ pub(crate) mod darwin {
     struct Binding {
         scope: Scope,
         session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompts: Option<Prompts>,
     }
 
     fn private_dir(path: &Path) -> io::Result<()> {
@@ -605,6 +613,18 @@ pub(crate) mod darwin {
     }
 
     fn paths(turn: &Turn<'_>, harness: Harness) -> Result<Paths, TurnError> {
+        let workspace = turn
+            .workspace
+            .map(|path| directory(path, false).map_err(|_| TurnError::Isolation))
+            .transpose()?;
+        checked_paths(turn, harness, workspace)
+    }
+
+    fn checked_paths(
+        turn: &Turn<'_>,
+        harness: Harness,
+        workspace: Option<PathBuf>,
+    ) -> Result<Paths, TurnError> {
         if turn
             .previous
             .is_some_and(|previous| !harness.session_id(previous))
@@ -614,10 +634,6 @@ pub(crate) mod darwin {
         if !checked_path(turn.state) || turn.state == Path::new("/") {
             return Err(TurnError::InvalidState);
         }
-        let workspace = turn
-            .workspace
-            .map(|path| directory(path, false).map_err(|_| TurnError::Isolation))
-            .transpose()?;
         let parent = directory(turn.state.parent().ok_or(TurnError::InvalidState)?, false)
             .map_err(|_| TurnError::InvalidState)?;
         let state = parent.join(turn.state.file_name().ok_or(TurnError::InvalidState)?);
@@ -675,6 +691,11 @@ pub(crate) mod darwin {
                     .map_err(|_| TurnError::Isolation)
             })
             .transpose()?;
+        if let Access::ProjectRead(identity) = access
+            && workspace_id != Some(identity)
+        {
+            return Err(TurnError::Isolation);
+        }
         let scope = Scope {
             workspace: paths.workspace.clone(),
             workspace_id,
@@ -683,7 +704,14 @@ pub(crate) mod darwin {
             access,
         };
         let home = state.join(home_name);
-        let binding = match read_private(&state.join(BINDING), MAX_PROVIDER) {
+        let limit = if provider.harness == Harness::Jcode
+            && (scope.workspace.is_none() || matches!(access, Access::ProjectRead(_)))
+        {
+            MAX_REQUEST
+        } else {
+            MAX_PROVIDER
+        };
+        let binding = match read_private(&state.join(BINDING), limit) {
             Ok(data) => {
                 let binding: Binding =
                     serde_json::from_slice(&data).map_err(|_| TurnError::InvalidState)?;
@@ -708,6 +736,7 @@ pub(crate) mod darwin {
                 Binding {
                     scope,
                     session: None,
+                    prompts: None,
                 }
             }
             Err(_) => return Err(TurnError::InvalidState),
@@ -1163,6 +1192,7 @@ pub(crate) mod darwin {
         shutdown: watch::Receiver<()>,
         workspace: Option<Workspace>,
         chat: Option<jcode::Chat>,
+        prompts: Option<Prompts>,
         trace: TurnTrace,
         jcode_pid: AtomicU32,
         scratch: tempfile::TempDir,
@@ -1386,6 +1416,13 @@ pub(crate) mod darwin {
         let provider = &relay.provider.connection;
         let secrets = [&*provider.key, &*relay.token];
         if let Some(chat) = &relay.chat {
+            let data = match &relay.prompts {
+                Some(prompts) => prompts
+                    .resolve(&data, MAX_REQUEST)
+                    .ok_or(StatusCode::FORBIDDEN)?
+                    .into(),
+                None => data,
+            };
             let body = chat
                 .request(&data, &provider.model, &secrets)
                 .ok_or(StatusCode::BAD_REQUEST)?;
@@ -1634,7 +1671,7 @@ pub(crate) mod darwin {
             args.extend(["--disable".into(), feature.into()]);
         }
         let (mcp, instructions) = match access {
-            Access::TextOnly | Access::WorkspaceFull => {
+            Access::TextOnly | Access::WorkspaceFull | Access::ProjectRead(_) => {
                 args.extend([
                     "--disable".into(),
                     "code_mode_only".into(),
@@ -1903,7 +1940,7 @@ pub(crate) mod darwin {
         scratch: &Path,
         socket: &jcode::bridge::Socket,
         relay_port: u16,
-        access: jcode::WorkspaceAccess,
+        tools: &Tools<'_>,
         secrets: &[&str],
     ) -> Result<Command, TurnError> {
         let home_str = home.to_str().ok_or(TurnError::Isolation)?;
@@ -1917,7 +1954,23 @@ pub(crate) mod darwin {
             Harness::Jcode,
         );
         policy.push_str(&socket.policy(binary));
-        jcode_tool_policy(&mut policy, binary, cwd, home, access)?;
+        match tools {
+            Tools::Native(shell) => {
+                jcode_tool_policy(&mut policy, binary, cwd, home, shell.access)?
+            }
+            Tools::Project(_) | Tools::TextOnly => {
+                if Path::new(cwd) != home.join("private-workspace") {
+                    return Err(TurnError::Isolation);
+                }
+                policy.push_str(&format!(
+                    "\n(deny file-write* (subpath {}))\n\
+                     (with-filter (process-path {}) (deny process-exec))",
+                    quote(cwd),
+                    quote(binary),
+                ));
+                jcode_mcp_policy(&mut policy, Path::new(cwd), home)?;
+            }
+        }
         if [binary, cwd, home_str, scratch_str, &policy]
             .into_iter()
             .any(|value| private_text(value, secrets))
@@ -1926,6 +1979,8 @@ pub(crate) mod darwin {
         }
         let mut command = isolated_command(binary, cwd, home_str, scratch, &policy);
         jcode::command_env(&mut command, home, scratch, socket.name());
+        #[cfg(test)]
+        command.env("JCODE_TEST_SESSION", "1");
         command
             .env("PATH", JCODE_PATH)
             .args(["serve", "--temporary-server", "--owner-pid"])
@@ -1944,6 +1999,9 @@ pub(crate) mod darwin {
         home: &Path,
         access: jcode::WorkspaceAccess,
     ) -> Result<(), TurnError> {
+        if matches!(access, jcode::WorkspaceAccess::ProjectRead(_)) {
+            return Err(TurnError::Isolation);
+        }
         policy.push_str(&format!(
             "\n(allow process-fork process-exec)\n\
              (with-filter (require-not (process-path \"/usr/bin/sandbox-exec\"))\n\
@@ -2059,33 +2117,42 @@ pub(crate) mod darwin {
         access: Access,
     ) -> Result<TurnResult, TurnError> {
         let binary = paths.executable.to_str().ok_or(TurnError::Isolation)?;
-        let private_cwd;
-        let (cwd, native_access) = match access {
-            Access::TextOnly => {
-                private_cwd = home.join("private-workspace");
+        let cwd = match access {
+            Access::TextOnly | Access::ProjectRead(_) => {
+                let private_cwd = home.join("private-workspace");
                 match private_dir(&private_cwd) {
                     Ok(()) => (),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                     Err(_) => return Err(TurnError::InvalidState),
                 }
-                (
-                    directory(&private_cwd, true).map_err(|_| TurnError::InvalidState)?,
-                    jcode::WorkspaceAccess::None,
-                )
+                directory(&private_cwd, true).map_err(|_| TurnError::InvalidState)?
             }
-            Access::WorkspaceRead | Access::WorkspaceFull => (
-                paths
-                    .workspace
-                    .clone()
-                    .ok_or(TurnError::WorkspaceRequired)?,
-                if access == Access::WorkspaceFull {
-                    jcode::WorkspaceAccess::Full
-                } else {
-                    jcode::WorkspaceAccess::Read
-                },
-            ),
+            Access::WorkspaceRead | Access::WorkspaceFull => paths
+                .workspace
+                .clone()
+                .ok_or(TurnError::WorkspaceRequired)?,
         };
         let cwd = cwd.to_str().ok_or(TurnError::Isolation)?;
+        let native = |access| {
+            Tools::Native(Shell {
+                binary,
+                cwd,
+                access,
+            })
+        };
+        let tools = match access {
+            Access::TextOnly if paths.workspace.is_none() => Tools::TextOnly,
+            Access::TextOnly => native(jcode::WorkspaceAccess::None),
+            Access::WorkspaceRead => native(jcode::WorkspaceAccess::Read),
+            Access::WorkspaceFull => native(jcode::WorkspaceAccess::Full),
+            Access::ProjectRead(identity) => Tools::Project(ProjectTools {
+                root: paths
+                    .workspace
+                    .as_deref()
+                    .ok_or(TurnError::WorkspaceRequired)?,
+                identity,
+            }),
+        };
         let scratch = relay.scratch.path();
         let socket = jcode::bridge::Socket::new()?;
         let secrets = [&*relay.provider.connection.key, &*relay.token];
@@ -2093,27 +2160,16 @@ pub(crate) mod darwin {
             return Err(TurnError::Isolation);
         }
         relay.trace.model(&relay.provider.connection.model);
-        let mut serve = isolated_jcode_command(
-            binary,
-            cwd,
-            home,
-            scratch,
-            &socket,
-            port,
-            native_access,
-            &secrets,
-        )?;
+        let mut serve =
+            isolated_jcode_command(binary, cwd, home, scratch, &socket, port, &tools, &secrets)?;
         inherit_guard(&mut serve, guard);
         jcode::configure(home, &relay.authority, &relay.provider.connection.model)?;
         let result = jcode::bridge::launch(
             &socket,
             serve,
             jcode::bridge::Exchange {
-                shell: jcode::bridge::Shell {
-                    binary,
-                    cwd,
-                    access: native_access,
-                },
+                cwd,
+                tools,
                 previous: turn.previous,
                 prompt: turn.prompt,
                 chat: relay.chat.as_ref().ok_or(TurnError::Execution)?,
@@ -2127,7 +2183,7 @@ pub(crate) mod darwin {
     }
 
     async fn execute(
-        mut turn: Turn<'_>,
+        turn: Turn<'_>,
         paths: Paths,
         provider: Provider,
         access: Access,
@@ -2158,6 +2214,22 @@ pub(crate) mod darwin {
         if is_jcode && let Some(id) = turn.previous {
             jcode::exact_session(&home, id)?;
         }
+        let project = matches!(access, Access::ProjectRead(_));
+        let text_only = is_jcode && paths.workspace.is_none();
+        let mut prompts = if project || text_only {
+            Some(if turn.previous.is_some() {
+                binding.prompts.take().ok_or(TurnError::InvalidSession)?
+            } else {
+                Prompts::default()
+            })
+        } else {
+            None
+        };
+        let reference = prompts.as_mut().map(|prompts| prompts.add(turn.prompt));
+        let mut turn = Turn {
+            prompt: reference.as_deref().unwrap_or(turn.prompt),
+            ..turn
+        };
         let cancel_reads = CancelGitOnDrop::default();
         let workspace = if access == Access::WorkspaceRead && !is_jcode {
             Some(Workspace::open(
@@ -2200,7 +2272,16 @@ pub(crate) mod darwin {
             active: Semaphore::new(1),
             shutdown,
             workspace,
-            chat: is_jcode.then(jcode::Chat::default),
+            chat: is_jcode.then(|| {
+                if project {
+                    jcode::Chat::project()
+                } else if text_only {
+                    jcode::Chat::text_only()
+                } else {
+                    jcode::Chat::default()
+                }
+            }),
+            prompts,
             trace: TurnTrace::current(),
             jcode_pid: AtomicU32::new(0),
             scratch,
@@ -2225,6 +2306,7 @@ pub(crate) mod darwin {
             } => return Err(TurnError::Relay),
         };
         binding.session = Some(result.session.clone());
+        binding.prompts = relay.prompts.clone();
         save_binding(&paths.state, &binding)?;
         Ok(result)
     }
@@ -2259,7 +2341,26 @@ pub(crate) mod darwin {
             return Err(TurnError::InvalidPrompt);
         }
         executable(turn.executable, runtime, Some(repo))?;
-        let paths = paths(&turn, Harness::Jcode)?;
+        let paths = if let jcode::WorkspaceAccess::ProjectRead(identity) = native_access {
+            let project = crate::project::Binding {
+                root: repo.to_owned(),
+                identity,
+            };
+            if turn.workspace != Some(repo)
+                || turn.snapshot.is_some()
+                || contains(repo, Path::new("/private/tmp"))
+                || SYSTEM_READ.iter().copied().chain(["/dev"]).any(|path| {
+                    let system = Path::new(path);
+                    contains(system, repo) || contains(repo, system)
+                })
+            {
+                return Err(TurnError::Isolation);
+            }
+            project.verify(runtime).map_err(|_| TurnError::Isolation)?;
+            checked_paths(&turn, Harness::Jcode, Some(project.root))?
+        } else {
+            paths(&turn, Harness::Jcode)?
+        };
         if !contains(runtime, &paths.state) {
             return Err(TurnError::InvalidState);
         }
@@ -2267,6 +2368,7 @@ pub(crate) mod darwin {
             jcode::WorkspaceAccess::None => Access::TextOnly,
             jcode::WorkspaceAccess::Read => Access::WorkspaceRead,
             jcode::WorkspaceAccess::Full => Access::WorkspaceFull,
+            jcode::WorkspaceAccess::ProjectRead(identity) => Access::ProjectRead(identity),
         };
         timeout(TURN_TIMEOUT, async {
             jcode::verify_stock(&paths.executable).await?;

@@ -52,10 +52,35 @@ struct Workspace {
     path: PathBuf,
     mode: String,
     access: String,
+    #[serde(default)]
+    project_only: bool,
     harness: String,
     revision: u64,
     last_turn: Option<Value>,
     inbox_ready: Option<Value>,
+}
+
+impl Workspace {
+    fn valid_location(&self, alias: &str) -> bool {
+        if !self.path.is_absolute() {
+            return false;
+        }
+        if self.mode == "live" {
+            return self.harness == "jcode"
+                && self.access == "project-read"
+                && ipc::valid_project_root(&self.path);
+        }
+        if !self.path.ends_with(format!("worktree-{alias}")) {
+            return false;
+        }
+        if self.mode == "unlinked" {
+            return self.project_only
+                && self.harness == "jcode"
+                && self.access == "read-only"
+                && !self.available;
+        }
+        !self.project_only && self.access != "project-read"
+    }
 }
 
 impl WorkerEntry {
@@ -78,8 +103,7 @@ impl WorkerEntry {
             || binding["ConnectionID"] != self.id
             || binding["DeviceID"] != *device
             || binding["TopicID"] != grant.topic_id
-            || !workspace.path.is_absolute()
-            || !workspace.path.ends_with(format!("worktree-{}", self.alias))
+            || !workspace.valid_location(&self.alias)
         {
             return None;
         }
@@ -93,6 +117,9 @@ impl WorkerEntry {
             "mode": workspace.mode, "access": workspace.access, "harness": workspace.harness,
             "revision": workspace.revision.to_string(), "available": workspace.available, "capability": capability,
         });
+        if workspace.project_only {
+            result["projectOnly"] = Value::Bool(true);
+        }
         if let Some(value) = &workspace.last_turn
             && let Ok(turn) = LastTurn::deserialize(value)
             && turn.valid()
@@ -394,12 +421,13 @@ impl WorkerProgram {
                 }
             }
         }
+        if matches!(arguments, ["run" | "manage" | "roster", _, _])
+            && let Some(config) = std::env::var_os("AGENT_SOCIAL_CONFIG_DIR")
+        {
+            command.env("AGENT_SOCIAL_CONFIG_DIR", config);
+        }
         if matches!(arguments.first(), Some(&("run" | "manage"))) {
-            for name in agent_social_runtime::llm::ENVIRONMENT
-                .iter()
-                .copied()
-                .chain(["AGENT_SOCIAL_CONFIG_DIR"])
-            {
+            for &name in agent_social_runtime::llm::ENVIRONMENT {
                 if let Some(value) = std::env::var_os(name) {
                     command.env(name, value);
                 }

@@ -16,7 +16,9 @@ The loopback fixture handles `POST /v1/chat/completions` with `Authorization: Be
 
 ## Authorization and isolation
 
-Only the owner's requests in a private DM or the bound Topic qualify. `workspace-read` allows `agentgrep`, `read` and `bash`; `workspace-full` also allows `write`. Other senders and legacy `read-only` bindings get no tools. Change access with `sairn agent access` after verifying the binding. Neither upgrading nor resuming changes a grant. A change of grant or a transition from the old Windows tool loop starts a fresh model session.
+For worktrees, only the owner's requests in a private DM or the bound Topic qualify. `workspace-read` allows `agentgrep`, `read` and `bash`; `workspace-full` also allows `write`. Other senders and legacy `read-only` bindings get no worktree tools. Change access with `sairn agent access` after verifying the binding. Neither upgrading nor resuming changes a grant. A change of grant or a transition from the old Windows tool loop starts a fresh model session.
+
+Kit 0.3.14+ adds a mutually exclusive `--project-read DIR` grant. After explicit owner approval, admitted human questions in DMs and all authorized Topics, including questions from other people, can trigger live reads. Requests from other Agents cannot. The Worker rechecks the local NTFS directory identity for each operation. Only native `agentgrep` in `find` mode and `read` are allowed; no commands, writes, guide generation or checkout. Contents may reach the model provider and other people in replies. Keep secrets out of the directory. A blocked file returns an incomplete result so Jcode can continue with other files. Never disable OS protections or assume a blocked file is absent.
 
 Before each workspace turn, the Worker checks that the same locked Jcode image routes every permitted tool to its execution worker. This uses a separate disposable profile, a one-shot synthetic model response and a sandboxed fixture read, not the real provider, prompt or workspace. If routing or isolation cannot be verified, the turn stops. There is no fallback to the old parser or to unrestricted host tools.
 
@@ -24,7 +26,7 @@ The controller runs `run --json -- <reference>` with stdin closed, an opaque pro
 
 The Worker checks grants, session and call IDs, the working directory, and a limit of 12 calls per turn. Each admitted operation runs the same Jcode image in `server exec-worker` mode in a fresh AppContainer with no network capabilities, no inherited Human login, a system-only PATH and a 30-second job limit. A temporary local device alias points only to the disposable Jcode home so its path checks need no access to the user's home or parent directories. Background work is not supported. Request frames are limited to 512 KiB and results to 1 MiB.
 
-- `agentgrep` and `bash` see a filtered disposable copy (4,096 entries, 32 MiB). Use `agentgrep` in `find` mode with path `.` to list files. Jcode's Windows `bash` uses `cmd.exe` syntax. All command changes are discarded, even with full access.
+- In both modes, `agentgrep` with explicit `mode: find` and path `.` lists names using metadata only (4,096 entries per search). Other `agentgrep` modes and `bash` are available only on worktrees and see a filtered disposable copy (4,096 entries, 32 MiB). Jcode's Windows `bash` uses `cmd.exe` syntax. All command changes are discarded, even with full access.
 - `read` and `write` stage a single relative UTF-8 file (128 KiB). Only a successful, verified native `write` may persist to the Agent's checkout. Use a separate `write` to save a command result. Missing arguments do not grant file access; Jcode can return a tool error and continue the conversation.
 - Paths exclude Git metadata, common credential and startup files, hard links and reparse points. Keep secrets out of workspaces: filtering cannot identify every secret.
 

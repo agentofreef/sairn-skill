@@ -1,4 +1,5 @@
-use super::{registry, state::State, worker_worktree};
+use super::{project::Binding, registry, state::State, worker_worktree};
+use agent_social_runtime::EnrollmentRejection;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -117,20 +118,40 @@ fn next_revision(config: &mut Value) -> Result<(), SetError> {
     Ok(())
 }
 
+pub(crate) fn capture_project(root: &Path, directory: &Path) -> Result<Binding, SetError> {
+    Binding::capture(root, directory)
+        .map_err(|_| SetError::Enrollment(EnrollmentRejection::WorkspaceInvalid))
+}
+
+pub(crate) fn verify_project(
+    project: &Binding,
+    directory: &Path,
+    configs: &[Value],
+) -> Result<(), SetError> {
+    if !registry::project_excludes_agents(directory, &project.root, configs)
+        .map_err(|_| SetError::State)?
+    {
+        return Err(SetError::Enrollment(EnrollmentRejection::WorkspaceConflict));
+    }
+    project
+        .verify(directory)
+        .map_err(|_| SetError::Enrollment(EnrollmentRejection::ProjectMismatch))
+}
+
 pub(crate) fn access(
     directory: &Path,
     base: &str,
     owner: &str,
     target: &str,
     mode: &str,
+    project_root: Option<&Path>,
     publish_before: DateTime<Utc>,
 ) -> Result<Value, SetError> {
-    let (read, full) = match mode {
-        "read-only" => (false, false),
-        "workspace-read" => (true, false),
-        "workspace-full" => (true, true),
-        _ => return Err(SetError::Invalid),
-    };
+    if !agent_social_runtime::valid_access_request(mode, project_root) {
+        return Err(SetError::Invalid);
+    }
+    let full = mode == "workspace-full";
+    let read = full || mode == "workspace-read";
     let target: AccessTarget = serde_json::from_str(target).map_err(|_| SetError::Invalid)?;
     if !registry::valid_alias(&target.id, 40)
         || !registry::valid_id(&target.connection_id, "agtc_")
@@ -144,15 +165,16 @@ pub(crate) fn access(
         .lock(c"status.lock", WRITER_WAIT)
         .map_err(|_| SetError::State)?;
     let mut configs = load(&state)?;
-    let config = configs
-        .iter_mut()
-        .find(|config| {
+    let position = configs
+        .iter()
+        .position(|config| {
             config["id"] == target.id
                 && config["apiOrigin"] == base
                 && config["senderId"] == owner
                 && config["connectionId"] == target.connection_id
         })
         .ok_or(SetError::Missing)?;
+    let config = &mut configs[position];
     if state
         .read(&managed_file(config, "retired")?)
         .map_err(|_| SetError::State)?
@@ -171,8 +193,9 @@ pub(crate) fn access(
             && read
             && (!agent_social_runtime::JCODE_WORKSPACE || config["harness"] != "jcode"))
         || config["workspaceAccess"] == "read-write"
-        || (full && config["harness"] != "jcode")
-        || (read && config["baseline"].as_str().is_none_or(str::is_empty))
+        || ((full || project_root.is_some()) && config["harness"] != "jcode")
+        || ((read || project_root.is_some() && config["projectOnly"] != true)
+            && config["baseline"].as_str().is_none_or(str::is_empty))
     {
         return Err(SetError::Invalid);
     }
@@ -183,6 +206,9 @@ pub(crate) fn access(
     if publish_before <= Utc::now() {
         return Err(SetError::SessionExpired);
     }
+    let project = project_root
+        .map(|root| capture_project(root, directory))
+        .transpose()?;
     if (read && config["workspaceRead"] != true) || (full && config["workspaceFull"] != true) {
         let repo = Path::new(config["repo"].as_str().ok_or(SetError::State)?);
         let checkout = directory.join(format!("worktree-{}", target.id));
@@ -200,9 +226,31 @@ pub(crate) fn access(
         )
         .map_err(|_| unavailable)?;
     }
-    if read != (config["workspaceRead"] == true) || full != (config["workspaceFull"] == true) {
+    let binding = json!(project);
+    let direct_repo = (config["projectOnly"] == true).then(|| match &project {
+        Some(project) => json!(project.root),
+        None => json!(registry::unlinked_workspace(directory, &target.id)),
+    });
+    let changed = read != (config["workspaceRead"] == true)
+        || full != (config["workspaceFull"] == true)
+        || config["liveProject"] != binding
+        || direct_repo
+            .as_ref()
+            .is_some_and(|repo| repo != &config["repo"]);
+    if changed {
         next_revision(config)?;
         config["workspaceRead"] = json!(read);
+        if let Some(repo) = direct_repo {
+            config["repo"] = repo;
+        }
+        if project.is_some() {
+            config["liveProject"] = binding;
+        } else {
+            config
+                .as_object_mut()
+                .ok_or(SetError::State)?
+                .remove("liveProject");
+        }
         if full {
             config["workspaceFull"] = json!(true);
         } else {
@@ -211,6 +259,12 @@ pub(crate) fn access(
                 .ok_or(SetError::State)?
                 .remove("workspaceFull");
         }
+        configs = registry::validate_configs(configs).map_err(|_| SetError::Invalid)?;
+    }
+    if let Some(project) = &project {
+        verify_project(project, directory, &configs)?;
+    }
+    if changed {
         if !state
             .write_before(c"managed-agents.json", &configs, Some(publish_before))
             .map_err(|_| SetError::State)?
@@ -507,6 +561,7 @@ mod tests {
                 owner,
                 target,
                 "workspace-full",
+                None,
                 deadline,
             )
         };
@@ -536,6 +591,7 @@ mod tests {
                 OWNER,
                 &args,
                 "workspace-full",
+                None,
                 Utc::now()
             ),
             Err(SetError::SessionExpired)
@@ -550,6 +606,263 @@ mod tests {
         state.write(c"managed-example.retired.json", &true).unwrap();
         assert_eq!(change(BASE, OWNER, &args), Err(SetError::Missing));
         assert_eq!(load(&state).unwrap(), [original]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_project_revoke_scrubs_a_stale_unlinked_repo_only_once() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let mut unlinked = worktree_binding(&state, "jcode");
+        let stale = directory.path().with_file_name("former-project");
+        let placeholder = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("worktree-example");
+        unlinked["projectOnly"] = json!(true);
+        unlinked["workspaceRead"] = json!(false);
+        unlinked["baseline"] = json!("");
+        unlinked["branch"] = json!("");
+        unlinked["repo"] = json!(stale);
+        state
+            .write(c"managed-agents.json", &json!([unlinked]))
+            .unwrap();
+        let report = registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap();
+        assert!(!report.to_string().contains("former-project"));
+        assert_eq!(
+            report["entries"][0]["workspace"]["path"],
+            json!(placeholder)
+        );
+        let revoke = |revision| {
+            access(
+                directory.path(),
+                BASE,
+                OWNER,
+                &access_target(revision).to_string(),
+                "read-only",
+                None,
+                Utc::now() + chrono::TimeDelta::minutes(1),
+            )
+        };
+        assert_eq!(revoke(3), Err(SetError::Changed));
+        assert_eq!(load(&state).unwrap()[0], unlinked);
+        revoke(4).unwrap();
+        revoke(5).unwrap();
+        unlinked["repo"] = json!(placeholder);
+        unlinked["revision"] = json!(5);
+        assert_eq!(load(&state).unwrap(), [unlinked]);
+        assert!(!placeholder.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_project_overlay_revisions_pin_identity_and_do_not_restore_old_grants() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let mut original = worktree_binding(&state, "jcode");
+        original["workspaceFull"] = json!(true);
+        state
+            .write(c"managed-agents.json", &json!([original]))
+            .unwrap();
+        let temp = super::super::state::private_dir();
+        let project = temp.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&project).unwrap();
+        let change = |revision, mode, root: Option<&Path>| {
+            access(
+                directory.path(),
+                BASE,
+                OWNER,
+                &access_target(revision).to_string(),
+                mode,
+                root,
+                Utc::now() + chrono::TimeDelta::minutes(1),
+            )
+        };
+        let grant = |revision| change(revision, "project-read", Some(&project));
+        let inspect = || {
+            registry::roster_for(directory.path(), Some((BASE, OWNER))).unwrap()["entries"][0]
+                ["workspace"]
+                .clone()
+        };
+        let receipt = json!({"id":"example","workspace_access":"project-read"});
+        assert_eq!(grant(4).unwrap(), receipt);
+        let mut expected = original;
+        expected["workspaceRead"] = json!(false);
+        expected.as_object_mut().unwrap().remove("workspaceFull");
+        expected["liveProject"] = json!(Binding::capture(&project, directory.path()).unwrap());
+        expected["revision"] = json!(5);
+        assert_eq!(load(&state).unwrap(), [expected.clone()]);
+        let workspace = inspect();
+        assert_eq!(workspace["mode"], "live");
+        assert_eq!(workspace["access"], "project-read");
+        assert_eq!(workspace["path"], json!(project));
+        assert_eq!(workspace["available"], true);
+        assert!(workspace.get("projectOnly").is_none());
+        assert_eq!(change(4, "read-only", None), Err(SetError::Changed));
+        assert_eq!(grant(5).unwrap(), receipt);
+        assert_eq!(load(&state).unwrap(), [expected.clone()]);
+
+        fs::rename(&project, project.with_file_name("previous")).unwrap();
+        fs::create_dir(&project).unwrap();
+        assert_eq!(inspect()["available"], false);
+        assert_eq!(grant(5).unwrap(), receipt);
+        let replacement = Binding::capture(&project, directory.path()).unwrap();
+        assert_ne!(
+            expected["liveProject"]["identity"],
+            json!(replacement.identity)
+        );
+        expected["liveProject"] = json!(replacement);
+        expected["revision"] = json!(6);
+        assert_eq!(load(&state).unwrap(), [expected.clone()]);
+        fs::remove_dir(&project).unwrap();
+        assert_eq!(
+            change(6, "read-only", None).unwrap()["workspace_access"],
+            "read-only"
+        );
+        expected.as_object_mut().unwrap().remove("liveProject");
+        expected["revision"] = json!(7);
+        assert_eq!(load(&state).unwrap(), [expected]);
+        assert!(!directory.path().join("worktree-example").exists());
+        let workspace = inspect();
+        assert_eq!(workspace["mode"], "project");
+        assert_eq!(workspace["access"], "read-only");
+        assert!(workspace.get("projectOnly").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_project_access_keeps_prior_grant_on_indirect_paths_and_other_agents_secrets() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let previous = root.join("previous");
+        let project = root.join("nested/project");
+        fs::create_dir(&previous).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(root.join("nested"), root.join("link")).unwrap();
+        let mut original = worktree_binding(&state, "jcode");
+        original["workspaceRead"] = json!(false);
+        original["liveProject"] = json!(Binding::capture(&previous, directory.path()).unwrap());
+        let mut other = worktree_binding(&state, "codex");
+        other["id"] = json!("notes");
+        other["branch"] = json!("agent-social/notes-binding");
+        other["connectionId"] = json!("agtc_11111111111111111111111111111111");
+        let change = |path: &Path| {
+            access(
+                directory.path(),
+                BASE,
+                OWNER,
+                &access_target(4).to_string(),
+                "project-read",
+                Some(path),
+                Utc::now() + chrono::TimeDelta::minutes(1),
+            )
+        };
+        let records = vec![original.clone(), other.clone()];
+        state.write(c"managed-agents.json", &records).unwrap();
+        assert_eq!(
+            change(&root.join("link/project")),
+            Err(SetError::Enrollment(EnrollmentRejection::WorkspaceInvalid))
+        );
+        assert_eq!(load(&state).unwrap(), records);
+        let private = project.join("settings");
+        fs::write(&private, "OPENAI_API_KEY=fixture-key").unwrap();
+        let launcher = root.join("launcher");
+        std::os::unix::fs::symlink(&private, &launcher).unwrap();
+        for (field, path) in [
+            ("credentialFile", &private),
+            ("codexEnvFile", &private),
+            ("codex", &launcher),
+        ] {
+            let mut conflict = other.clone();
+            conflict[field] = json!(path);
+            let records = vec![original.clone(), conflict];
+            state.write(c"managed-agents.json", &records).unwrap();
+            assert_eq!(
+                change(&project),
+                Err(SetError::Enrollment(EnrollmentRejection::WorkspaceConflict)),
+                "{field}"
+            );
+            assert_eq!(load(&state).unwrap(), records);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_project_access_rejects_unsafe_roots_and_ambiguous_configs() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let secret = project.join("private");
+        let launcher = root.join("launcher");
+        let link = root.join("link");
+        fs::write(&secret, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&secret, &launcher).unwrap();
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let request = json!({"action":"access","options":access_target(4),"mode":"project-read",
+            "projectRoot":project,"publishBefore":Utc::now() + chrono::TimeDelta::minutes(1)});
+        let run = |body: &Value| {
+            super::super::enroll::manage(directory.path(), BASE, OWNER, body.to_string().as_bytes())
+        };
+        let codex = worktree_binding(&state, "codex");
+        assert_eq!(run(&request), Err(SetError::Invalid));
+        assert_eq!(load(&state).unwrap(), [codex]);
+        let original = worktree_binding(&state, "jcode");
+        for (field, value) in [
+            ("projectRoot", json!(link)),
+            ("projectRoot", json!(directory.path())),
+            ("projectRoot", Value::Null),
+            ("projectRoot", json!("relative")),
+            ("mode", json!("workspace-read")),
+            ("mode", json!("read-only")),
+            ("projectIdentity", json!([1, 2])),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(run(&invalid).is_err(), "{field}");
+        }
+        assert_eq!(
+            load(&state).unwrap().as_slice(),
+            std::slice::from_ref(&original)
+        );
+        for (field, path) in [
+            ("credentialFile", &secret),
+            ("jcodeEnvFile", &secret),
+            ("jcode", &secret),
+            ("jcode", &launcher),
+        ] {
+            let mut config = original.clone();
+            config[field] = json!(path);
+            state
+                .write(c"managed-agents.json", &json!([config]))
+                .unwrap();
+            assert_eq!(
+                run(&request),
+                Err(SetError::Enrollment(EnrollmentRejection::WorkspaceConflict)),
+                "{field}"
+            );
+            assert_eq!(load(&state).unwrap(), [config]);
+        }
+        let mut active = original;
+        active["workspaceRead"] = json!(false);
+        active["liveProject"] = json!(Binding::capture(&project, directory.path()).unwrap());
+        for (field, value) in [
+            ("workspaceRead", json!(true)),
+            ("workspaceFull", json!(true)),
+            ("workspaceAccess", json!("read-write")),
+            ("projectOnly", json!(true)),
+            ("liveProject", Value::Null),
+            ("liveProject", json!({"root":"relative","identity":[1,2]})),
+        ] {
+            let mut config = active.clone();
+            config[field] = value;
+            assert!(registry::validate_configs(vec![config]).is_err(), "{field}");
+        }
     }
 
     fn update() -> Value {

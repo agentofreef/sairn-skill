@@ -376,6 +376,78 @@ fn sandbox_denies_workspace_files_and_provider_and_allows_private_home() {
 }
 
 #[test]
+fn project_server_cannot_open_the_source_tree_or_launch_bash() {
+    let temp = scratch();
+    let project = temp.path().join("actual-project");
+    let home = temp.path().join("jcode-home");
+    let cwd = home.join("private-workspace");
+    let scratch = home.join("tmp");
+    for path in [&project, &home, &cwd, &scratch] {
+        private_dir(path).unwrap();
+    }
+    let identity = project.metadata().unwrap();
+    let identity = (identity.dev(), identity.ino());
+    let tools = Tools::Project(ProjectTools {
+        root: &project,
+        identity,
+    });
+    let socket = jcode::bridge::Socket::new().unwrap();
+    let make = |binary: &str, directory: &Path| {
+        isolated_jcode_command(
+            binary,
+            directory.to_str().unwrap(),
+            &home,
+            &scratch,
+            &socket,
+            9,
+            &tools,
+            &[],
+        )
+    };
+    assert!(matches!(
+        make("/bin/cat", &project),
+        Err(TurnError::Isolation)
+    ));
+    assert!(matches!(
+        isolated_jcode_bash(
+            "/bin/cat",
+            cwd.to_str().unwrap(),
+            &scratch,
+            jcode::WorkspaceAccess::ProjectRead(identity),
+            &[],
+        ),
+        Err(TurnError::Isolation)
+    ));
+    let run = |binary: &str, target: &Path| {
+        let command = make(binary, &cwd).unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
+        let policy = command.get_args().nth(1).unwrap();
+        assert!(!policy.to_str().unwrap().contains(project.to_str().unwrap()));
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(policy)
+            .arg(binary)
+            .arg(target)
+            .env_clear()
+            .current_dir(&cwd)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let readable = home.join("config.toml");
+    let source = project.join("notes.txt");
+    private_write(&readable, "control");
+    private_write(&source, "callback only");
+    assert!(run("/bin/cat", &readable));
+    assert!(!run("/bin/cat", &source));
+    assert!(run("/usr/bin/touch", &scratch.join("created")));
+    assert!(!run("/usr/bin/touch", &project.join("created")));
+    assert!(!run("/usr/bin/touch", &cwd.join("created")));
+}
+
+#[test]
 fn workspace_read_sandbox_only_allows_private_state_writes_and_the_turn_port() {
     let temp = scratch();
     let cwd = temp.path().join("worktree");

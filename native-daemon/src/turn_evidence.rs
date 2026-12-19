@@ -79,6 +79,10 @@ pub struct LastTurn {
 }
 
 impl LastTurn {
+    pub fn workspace_denied(&self) -> bool {
+        self.code == Some(FailureCode::WorkspaceAccessDenied)
+    }
+
     pub fn tool_error_after_start(&self) -> bool {
         self.stage == Stage::Tool && self.tool_count > 0
     }

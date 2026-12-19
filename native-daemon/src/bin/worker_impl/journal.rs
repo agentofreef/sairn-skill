@@ -41,6 +41,8 @@ pub(crate) enum Stage {
     Ready {
         text: String,
         session: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requires_project: bool,
     },
     Ack {
         session: Option<String>,
@@ -185,7 +187,7 @@ impl Record {
                     || pending.sequence <= self.completed
                     || pending.event["sequence"].as_i64() != Some(pending.sequence)
                     || match &pending.stage {
-                        Stage::Ready { text, session } => {
+                        Stage::Ready { text, session, .. } => {
                             text.trim().is_empty()
                                 || text.contains('\0')
                                 || text.chars().count() > MAX_REPLY_CHARS
@@ -279,7 +281,12 @@ impl Journal {
             .map(|session| session.native.as_str())
     }
 
-    pub(crate) fn ready(&mut self, text: &str, session: Option<String>) -> io::Result<()> {
+    pub(crate) fn ready(
+        &mut self,
+        text: &str,
+        session: Option<String>,
+        requires_project: bool,
+    ) -> io::Result<()> {
         let pending = self
             .data
             .pending
@@ -298,7 +305,11 @@ impl Journal {
                 session.filter(|value| valid_session(value)),
             )
         };
-        pending.stage = Stage::Ready { text, session };
+        pending.stage = Stage::Ready {
+            text,
+            session,
+            requires_project,
+        };
         Ok(())
     }
 
@@ -388,7 +399,7 @@ mod tests {
                 .start(json!({"sequence":2}), peer.clone(), None)
                 .is_err()
         );
-        journal.ready(UNCONFIRMED, None).unwrap();
+        journal.ready(UNCONFIRMED, None, false).unwrap();
         journal.ack_only(true).unwrap();
         journal.complete().unwrap();
         assert_eq!(journal.previous(topic, None), None);
@@ -397,7 +408,9 @@ mod tests {
             .start(json!({"sequence":2}), peer.clone(), None)
             .unwrap();
         assert!(journal.in_scope(peer) && !journal.in_scope(topic));
-        journal.ready("result", Some(session.to_owned())).unwrap();
+        journal
+            .ready("result", Some(session.to_owned()), false)
+            .unwrap();
         journal.save(&state).unwrap();
         let mut journal = Journal::load(&state, "example", binding).unwrap();
         assert!(matches!(
@@ -440,7 +453,7 @@ mod tests {
             )
             .unwrap();
         journal
-            .ready("ready before model change", Some(native.to_owned()))
+            .ready("ready before model change", Some(native.to_owned()), false)
             .unwrap();
         journal.save(&state).unwrap();
 
@@ -466,7 +479,7 @@ mod tests {
             journal.data.pending.as_ref().unwrap().stage,
             Stage::Started
         ));
-        journal.ready(UNCONFIRMED, None).unwrap();
+        journal.ready(UNCONFIRMED, None, false).unwrap();
         journal.ack_only(true).unwrap();
         journal.complete().unwrap();
         assert_ne!(

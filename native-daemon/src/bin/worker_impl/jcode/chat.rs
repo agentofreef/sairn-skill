@@ -11,10 +11,25 @@ use agent_social_runtime::llm::{
 use serde_json::Value;
 use std::sync::Mutex;
 
+pub(crate) fn private_project_data(data: &str, secrets: &[&str]) -> bool {
+    private_text(data, secrets)
+        || (data.contains('\\')
+            && serde_json::from_str::<Value>(data).is_ok_and(|value| private_json(&value, secrets)))
+}
+
 #[derive(Default)]
 pub(crate) struct Chat {
     phase: Mutex<Phase>,
-    text_only: bool,
+    mode: Mode,
+}
+
+#[derive(Default, Eq, PartialEq)]
+enum Mode {
+    #[default]
+    Native,
+    TextOnly,
+    #[cfg(target_os = "macos")]
+    Project,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -153,10 +168,17 @@ fn is_text_request(body: &Value) -> bool {
 }
 
 impl Chat {
-    #[cfg(windows)]
     pub(crate) fn text_only() -> Self {
         Self {
-            text_only: true,
+            mode: Mode::TextOnly,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn project() -> Self {
+        Self {
+            mode: Mode::Project,
             ..Self::default()
         }
     }
@@ -183,11 +205,33 @@ impl Chat {
             || body.get("n").is_some_and(|count| count.as_u64() != Some(1))
             || body["store"] == true
             || body["messages"].as_array()?.is_empty()
-            || (self.text_only && !is_text_request(&body))
+            || (self.mode == Mode::TextOnly && !is_text_request(&body))
             || private_json(&body, secrets)
             || private_text(std::str::from_utf8(raw).ok()?, secrets)
         {
             return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.mode == Mode::Project {
+            let names = crate::codex::project_tools::NAMES;
+            let tools = body["tools"].as_array()?;
+            if !body["functions"].is_null()
+                || !body["function_call"].is_null()
+                || !body["web_search_options"].is_null()
+                || !(body["tool_choice"].is_null()
+                    || matches!(
+                        body["tool_choice"].as_str(),
+                        Some("auto" | "none" | "required")
+                    ))
+                || tools.len() != names.len()
+                || !names.iter().all(|name| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["type"] == "function" && tool["function"]["name"] == *name)
+                })
+            {
+                return None;
+            }
         }
         let mut phase = self.phase.lock().ok()?;
         if *phase != Phase::Ready {
@@ -215,7 +259,7 @@ impl Chat {
             return Err(FailureCode::LocalStateInvalid);
         }
         *phase = Phase::Failed;
-        let (text, called) = chat(raw, secrets, self.text_only)?;
+        let (text, called) = chat(raw, secrets, self.mode == Mode::TextOnly)?;
         *phase = if called {
             Phase::Ready
         } else {

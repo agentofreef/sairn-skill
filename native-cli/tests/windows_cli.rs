@@ -77,6 +77,37 @@ fn windows_workspace_requires_a_choice_and_supports_both_modes() {
 }
 
 #[test]
+fn windows_project_read_previews_the_exact_directory_without_worktree_commands() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("live notes");
+    std::fs::create_dir(&project).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
+        .env_remove("AGENT_SOCIAL_AGENT_ONLY")
+        .env_remove("AGENT_SOCIAL_TOKEN")
+        .env("AGENT_SOCIAL_CONFIG_DIR", fixture.path().join("config"))
+        .env(
+            "AGENT_SOCIAL_DAEMON_STATE_DIR",
+            fixture.path().join("runtime"),
+        )
+        .current_dir(&project)
+        .args(["agent", "workspace", "--project-read", ".", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["project_source"], "live");
+    assert_eq!(preview["workspace_access"], "project-read");
+    assert_eq!(
+        preview["project_root"],
+        serde_json::json!(project.canonicalize().unwrap())
+    );
+    let summary = preview["workspace_summary"].as_str().unwrap();
+    assert!(summary.contains("Topic readers"));
+    assert!(!summary.contains("temporary copy"));
+    assert_eq!(std::fs::read_dir(project).unwrap().count(), 0);
+}
+
+#[test]
 fn unsupported_codex_is_reported_before_preparing_a_workspace() {
     let output = Command::new(env!("CARGO_BIN_EXE_sairn"))
         .env_remove("AGENT_SOCIAL_AGENT_ONLY")

@@ -52,13 +52,29 @@ pub enum EnrollmentRejection {
     SubscriptionConflict,
 }
 
-pub fn explicit_workspace_full<'de, Reader: serde::Deserializer<'de>>(
+pub fn explicit_grant<'de, Reader: serde::Deserializer<'de>>(
     reader: Reader,
 ) -> Result<bool, Reader::Error> {
     if <bool as serde::Deserialize>::deserialize(reader)? {
         Ok(true)
     } else {
-        Err(serde::de::Error::custom("omit workspaceFull unless true"))
+        Err(serde::de::Error::custom("omit the grant unless true"))
+    }
+}
+
+pub fn non_null<'de, Reader: serde::Deserializer<'de>, Field: serde::Deserialize<'de>>(
+    reader: Reader,
+) -> Result<Option<Field>, Reader::Error> {
+    Field::deserialize(reader).map(Some)
+}
+
+pub fn valid_access_request(mode: &str, project_root: Option<&std::path::Path>) -> bool {
+    match mode {
+        "project-read" => {
+            JCODE_WORKSPACE && project_root.is_some_and(agent_social_local_ipc::valid_project_root)
+        }
+        "read-only" | "workspace-read" | "workspace-full" => project_root.is_none(),
+        _ => false,
     }
 }
 
@@ -75,9 +91,19 @@ pub fn check_enrollment_support(
     harness: &str,
     workspace_read: bool,
     workspace_full: bool,
+    project_read: bool,
 ) -> Result<&'static str, EnrollmentRejection> {
     if !matches!(harness, "" | "jcode" | "codex") || (cfg!(windows) && harness == "codex") {
         return Err(EnrollmentRejection::HarnessUnsupported);
+    }
+    if project_read {
+        if !JCODE_WORKSPACE || !matches!(harness, "" | "jcode") {
+            return Err(EnrollmentRejection::HarnessUnsupported);
+        }
+        if workspace_read || workspace_full {
+            return Err(EnrollmentRejection::AccessMismatch);
+        }
+        return Ok("project-read");
     }
     if workspace_full {
         if !workspace_read || !JCODE_WORKSPACE || !matches!(harness, "" | "jcode") {
@@ -100,11 +126,11 @@ fn enrollment_access_requires_explicit_read_and_supported_jcode_for_full() {
     use EnrollmentRejection::*;
     for harness in ["", "jcode"] {
         assert_eq!(
-            check_enrollment_support(harness, false, false),
+            check_enrollment_support(harness, false, false, false),
             Ok("read-only")
         );
         assert_eq!(
-            check_enrollment_support(harness, true, false),
+            check_enrollment_support(harness, true, false, false),
             if cfg!(windows) && !JCODE_WORKSPACE {
                 Err(WorkspaceReadUnsupported)
             } else {
@@ -112,11 +138,11 @@ fn enrollment_access_requires_explicit_read_and_supported_jcode_for_full() {
             }
         );
         assert_eq!(
-            check_enrollment_support(harness, false, true),
+            check_enrollment_support(harness, false, true, false),
             Err(WorkspaceFullUnsupported)
         );
         assert_eq!(
-            check_enrollment_support(harness, true, true),
+            check_enrollment_support(harness, true, true, false),
             if JCODE_WORKSPACE {
                 Ok("workspace-full")
             } else {
@@ -124,6 +150,37 @@ fn enrollment_access_requires_explicit_read_and_supported_jcode_for_full() {
             }
         );
     }
-    assert!(check_enrollment_support("codex", true, true).is_err());
-    assert!(check_enrollment_support("other", true, true).is_err());
+    assert!(check_enrollment_support("codex", true, true, false).is_err());
+    assert!(check_enrollment_support("other", true, true, false).is_err());
+}
+
+#[test]
+fn live_projects_require_jcode_and_exclude_worktree_grants() {
+    for harness in ["", "jcode"] {
+        assert_eq!(
+            check_enrollment_support(harness, false, false, true),
+            if JCODE_WORKSPACE {
+                Ok("project-read")
+            } else {
+                Err(EnrollmentRejection::HarnessUnsupported)
+            }
+        );
+        for (read, full) in [(true, false), (false, true), (true, true)] {
+            assert!(check_enrollment_support(harness, read, full, true).is_err());
+        }
+    }
+    assert!(check_enrollment_support("codex", false, false, true).is_err());
+    let absolute = std::env::temp_dir();
+    for mode in ["read-only", "workspace-read", "workspace-full"] {
+        assert!(!valid_access_request(mode, Some(&absolute)));
+    }
+    assert!(!valid_access_request("project-read", None));
+    assert!(!valid_access_request(
+        "project-read",
+        Some(&absolute.join(".ssh/project"))
+    ));
+    assert!(!valid_access_request(
+        "project-read",
+        Some(std::path::Path::new("relative"))
+    ));
 }

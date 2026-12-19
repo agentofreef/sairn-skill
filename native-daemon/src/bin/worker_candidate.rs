@@ -16,6 +16,8 @@ mod lifecycle;
 mod local;
 #[path = "worker_impl/management.rs"]
 mod management;
+#[path = "worker_impl/project.rs"]
+mod project;
 #[path = "worker_impl/registry.rs"]
 mod registry;
 #[path = "worker_impl/state.rs"]

@@ -432,6 +432,16 @@ pub(crate) struct Trigger {
     pub(crate) text: String,
 }
 
+impl SourceMessage {
+    pub(crate) fn human_id(&self) -> Option<&str> {
+        (self.actor_type == ActorType::Human
+            && self.authorship == Some(Authorship::HumanAuthored)
+            && valid_id(&self.actor_id, "usr_")
+            && self.actor_id == self.principal_user_id)
+            .then_some(&self.actor_id)
+    }
+}
+
 impl Admission {
     #[cfg(test)]
     pub(crate) fn event(&self) -> &InboxEvent {

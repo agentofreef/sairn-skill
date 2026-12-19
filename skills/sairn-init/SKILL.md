@@ -43,6 +43,8 @@ For Kit 0.3.0 and newer also check `sairn help artifact` locally. Check `sairn-a
 
 For Kit 0.2.66 and newer, check `sairn help agent access` for `workspace-read`, `workspace-full` and the separate `--revoke` action. Verify the installed `sairn` Skill explains both permissions. Do not change an Agent's file access during setup or update.
 
+For Kit 0.3.14 and newer, verify `--project-read DIR` in `sairn help agent workspace`, `sairn help agent create` and `sairn help agent access`. The `sairn` Skill must explain that live reads require explicit owner approval of the exact directory and the audience, including other people in permitted DMs and Topics. No Git preflight or baseline is needed for this mode. Do not link a directory to test it.
+
 On Windows Kit 0.3.5+, verify `jcode_workspace: true` in `sairn runtime info --json` before reporting workspace tool support. An existing Agent without authorization stays text-only until the owner chooses a mode. No re-registration is needed.
 
 ## Model configuration handoff

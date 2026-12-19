@@ -1,7 +1,7 @@
 import { accessDenied, desktopIPC, failure, roomAccessDenied, type Challenge, type DesktopIPC, type Failure, type LocalModelRequest, type ProtectedRequest, type ReadRequest, type Request, type SendRequest, type SocialChange, type TopicPublish, type TopicTarget } from './ipc';
 import {
   account, agent, agentSettings, authorization, contact, deletedTopic, history, inbox, localModelReport, mention, message, modelCatalog, person, preparations, record, room, rows, settingsRoster, unread, validSettings, validText, workspaceModes,
-  toolCheckStatus, workspaceConfig, type ToolCheckStatus,
+  canLinkProject, privateWorkspacePath, projectDirectory, toolCheckStatus, validProjectRoot, workspaceConfig, type ToolCheckStatus,
   type Account, type Agent, type AgentWorkspace, type Contact, type History, type InboxItem, type InboxPage, type Kind, type LocalModelReport, type Mention, type Message, type ModelConnection, type ModelOption, type Page, type Preparation, type Room, type SettingsRoster, type WorkspaceAccess,
 } from './model';
 import { discussion, extendDiscussion, topicKey, type DiscussionSlot, type TopicDraft } from './topic-model';
@@ -50,9 +50,29 @@ export function localWorkspace(view: View, agent: Agent) {
       view.workspaceBindings.get(agent.id) === workspace.deviceId) return workspace;
 }
 
+function sameWorkspaceAgent(current: AgentWorkspace, expected: AgentWorkspace) {
+  return current.deviceId === expected.deviceId && current.alias === expected.alias && current.harness === expected.harness &&
+    Boolean(current.projectOnly) === Boolean(expected.projectOnly);
+}
+
 function sameWorkspaceBinding(current: AgentWorkspace, expected: AgentWorkspace) {
-  return current.deviceId === expected.deviceId && current.alias === expected.alias && current.path === expected.path &&
-    current.mode === expected.mode && current.harness === expected.harness;
+  return sameWorkspaceAgent(current, expected) && current.path === expected.path && current.mode === expected.mode;
+}
+
+type AccessRequest = Extract<ProtectedRequest, { op: 'workspace_access' }>;
+
+function confirmsAccess(current: AgentWorkspace, expected: AgentWorkspace, request: AccessRequest) {
+  if (!sameWorkspaceAgent(current, expected) || current.access !== request.mode ||
+      BigInt(current.revision) !== BigInt(expected.revision) + 1n) return false;
+  if (request.mode === 'project-read') {
+    return current.mode === 'live' && current.available && current.capability === 'full' &&
+      projectDirectory(current.path) === projectDirectory(request.projectRoot);
+  }
+  if (expected.mode === 'live') {
+    return request.mode === 'read-only' && privateWorkspacePath(current.path, current.alias) &&
+      (expected.projectOnly ? current.mode === 'unlinked' : current.mode === 'standalone' || current.mode === 'project');
+  }
+  return sameWorkspaceBinding(current, expected) && (request.mode === 'read-only' || workspaceModes(current).includes(request.mode));
 }
 
 export const emptyDraft: Draft = { text: '', phase: 'ready' };
@@ -1168,7 +1188,7 @@ export class Desktop {
   async openWorkspace(id: string, expected: AgentWorkspace): Promise<string> {
     const scope = this.scope;
     if (!scope || !expected || this.deviceWrite || this.selectedWorkspace(id) !== expected) return 'workspaceChanged';
-    if (!expected.available) return 'workspaceUnavailable';
+    if (!expected.available || expected.mode === 'live' || expected.mode === 'unlinked' || expected.projectOnly) return 'workspaceUnavailable';
     try {
       await this.call(scope, { op: 'open_workspace', id, device_id: expected.deviceId, alias: expected.alias, expected_revision: expected.revision });
       return '';
@@ -1190,24 +1210,34 @@ export class Desktop {
     }
   }
 
-  async changeWorkspaceAccess(id: string, expected: AgentWorkspace, mode: WorkspaceAccess): Promise<string> {
+  async changeWorkspaceAccess(id: string, expected: AgentWorkspace, mode: WorkspaceAccess, projectRoot?: string): Promise<string> {
     const scope = this.scope;
     const selection = this.selection;
-    if (!scope || !expected || this.deviceWrite || this.selectedWorkspace(id) !== expected || mode === expected.access ||
-        (mode !== 'read-only' && !workspaceModes(expected).includes(mode))) return 'workspaceChanged';
+    if (!scope || !expected || this.deviceWrite || this.selectedWorkspace(id) !== expected || mode === expected.access) return 'workspaceChanged';
+    const binding = { op: 'workspace_access', id, alias: expected.alias, expected_revision: expected.revision } as const;
+    let request: AccessRequest;
+    if (mode === 'project-read') {
+      if (!canLinkProject(expected)) return 'workspaceChanged';
+      if (!projectRoot || !validProjectRoot(projectRoot, expected.path)) return 'workspaceInvalidProject';
+      request = { ...binding, mode, projectRoot };
+    } else {
+      if (projectRoot !== undefined || (mode !== 'read-only' && !workspaceModes(expected).includes(mode))) return 'workspaceChanged';
+      request = { ...binding, mode };
+    }
     if (!isOnline(this.view)) return 'workspaceOffline';
     this.deviceWrite = true;
     this.roster = {};
     try {
       let issue = '';
       try {
-        const receipt = record(await this.call(scope, { op: 'workspace_access', id, alias: expected.alias, expected_revision: expected.revision, mode }));
+        const receipt = record(await this.call(scope, request));
         if (receipt.id !== expected.alias || receipt.workspace_access !== mode) issue = 'workspaceUnconfirmed';
       } catch (error) {
         if (this.scope !== scope) return 'workspaceUnconfirmed';
         const detail = failure(error);
         if ([403, 404, 410].includes(detail.status)) this.denyWorkspace(id);
-        issue = detail.code === 'agent_worktree_unavailable' ? 'workspaceAccessUnavailable'
+        issue = mode === 'project-read' && detail.status === 400 ? 'workspaceInvalidProject'
+          : detail.code === 'agent_worktree_unavailable' ? 'workspaceAccessUnavailable'
           : detail.status === 409 ? 'workspaceChanged'
           : detail.status >= 400 && detail.status < 500 ? 'workspaceRejected' : 'workspaceUnconfirmed';
       }
@@ -1216,9 +1246,7 @@ export class Desktop {
       if (issue) return issue;
       const fresh = this.view.devices.find(row => row.id === id);
       const workspace = fresh && localWorkspace(this.view, fresh);
-      if (!verified || selection !== this.selection || !workspace || !sameWorkspaceBinding(workspace, expected) || workspace.access !== mode ||
-          (mode !== 'read-only' && !workspaceModes(workspace).includes(mode)) ||
-          BigInt(workspace.revision) !== BigInt(expected.revision) + 1n) return 'workspaceUnconfirmed';
+      if (!verified || selection !== this.selection || !workspace || !confirmsAccess(workspace, expected, request)) return 'workspaceUnconfirmed';
       return '';
     } finally {
       if (this.scope === scope) this.deviceWrite = false;

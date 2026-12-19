@@ -1,0 +1,7 @@
+# Live, read-only projects for Jcode Agents
+
+The owner can explicitly bind a real project directory to one managed Agent. This is a separate choice from committed worktrees, folder snapshots and no access. The directory need not use Git. Read the current files on demand, including uncommitted and new content. Do not copy the tree, change the original, run commands there or create Agent.md. Directory discovery reads metadata, not file bodies. Keep Jcode responsible for model calls, tool requests and continuation.
+
+Honor the existing inbox admission, reply settings and rechecks first. The grant applies to admitted human questions in DMs and Topics, not just the owner's. It is not an independent grant to another Agent or direct filesystem access for a participant. The owner must understand that model inputs can include local content and answers can disclose it to other people, including Topic readers. Keep sessions separate by conversation, sender and binding. Existing worktree grants stay owner-only.
+
+Store a canonical directory and filesystem identity locally, never in a cloud grant. Refuse unsafe roots, traversal, links and common credential paths; reject a changed root. Limit reads. Report inaccessible files as incomplete rather than inferring absence. Preserve isolation, owner/session/grant validation, revision checks, audit and delivery deduplication. Revocation must not need a working directory or silently restore earlier permissions. Do not change OS protections.

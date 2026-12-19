@@ -591,6 +591,20 @@ fn help_alias_matches_both_flags_without_executing_commands() {
                 assert!(help.contains(expected), "{help}");
             }
         }
+        if path == ["agent", "workspace"]
+            || path == ["agent", "create"]
+            || path == ["agent", "access"]
+        {
+            for expected in [
+                "--project-read=DIR",
+                "owner",
+                "uncommitted",
+                "model",
+                "Topic readers",
+            ] {
+                assert!(help.contains(expected), "{help}");
+            }
+        }
         if path == ["agent", "create"] {
             assert!(help.contains("request_reply_from"));
             assert!(help.contains("no additional Topic setup"));
@@ -1482,6 +1496,269 @@ fn jcode_receipt(fixture: &Fixture, access: &str) -> Value {
         "topic_id":MANAGED_TOPIC,"baseline":"main",
         "workspace":fixture.root.path().join("runtime/worktree-fixture"),"harness":"jcode",
         "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":false})
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn project_read_requires_native_jcode_workspace_support() {
+    let fixture = Fixture::new();
+    for command in [
+        &["agent", "workspace", "--json"][..],
+        CREATE_AGENT,
+        &["agent", "access", "--id", MANAGED_SLUG, "--json"],
+    ] {
+        error_json(
+            fixture
+                .command(command)
+                .arg("--project-read=.")
+                .output()
+                .unwrap(),
+            2,
+            "project_read_unsupported",
+        );
+    }
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn project_read_previews_and_registers_only_the_selected_live_directory() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let project = home.join("live notes");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".git"), "not a primary checkout").unwrap();
+    let root = project.canonicalize().unwrap();
+    let preview = stdout_json(
+        fixture
+            .command(&["agent", "workspace", "--project-read", ".", "--json"])
+            .current_dir(&project)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["workspace_mode"], "project");
+    assert_eq!(preview["project_source"], "live");
+    assert_eq!(preview["project_root"], json!(root));
+    assert_eq!(preview["workspace_access"], "project-read");
+    assert!(preview.get("workspace_access_required").is_none());
+    let summary = preview["workspace_summary"].as_str().unwrap();
+    for warning in [
+        "owner",
+        "uncommitted",
+        "other people",
+        "DM",
+        "Topic readers",
+        "model",
+        "commands",
+        "writes",
+    ] {
+        assert!(summary.contains(warning), "{summary}");
+    }
+    fixture.no_connection();
+
+    fs::remove_file(project.join(".git")).unwrap();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let mut command = fixture.command(CREATE_AGENT);
+    command
+        .current_dir(home)
+        .args(["--harness=jcode", "--project-read=./live notes"]);
+    let (child, mut peer) = fixture.connect(&mut command);
+    peer.managed_info();
+    let request = peer.request("POST", "/local/v1/managed-agents/create");
+    request.scope(Some(BASE), Some(("human", HUMAN)));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"options":{
+            "id":MANAGED_SLUG,"name":MANAGED_SLUG,"description":"Answer questions",
+            "topicId":MANAGED_TOPIC,"harness":"jcode","jcode":"/bin/sh","jcodeEnvFile":"",
+            "repo":root,"baseline":"","projectRead":true,"workspaceRead":false
+        }})
+    );
+    let mut receipt = jcode_receipt(&fixture, "project-read");
+    receipt["workspace"] = json!(root);
+    receipt["baseline"] = json!("");
+    peer.json("200 OK", Some("human"), receipt.clone());
+    peer.done();
+    for field in [
+        "workspace_mode",
+        "project_source",
+        "project_root",
+        "workspace_summary",
+    ] {
+        receipt[field] = preview[field].clone();
+    }
+    assert_eq!(stdout_json(child.wait_with_output().unwrap()), receipt);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn project_read_creation_requires_exact_live_workspace_and_empty_baseline() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let project = fixture.root.path().join("live");
+    fs::create_dir(&project).unwrap();
+    for (field, wrong) in [
+        ("workspace_access", json!("workspace-read")),
+        ("workspace", json!(fixture.root.path())),
+        ("baseline", json!("main")),
+        ("baseline", Value::Null),
+    ] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command.arg("--project-read").arg(&project);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.request("POST", "/local/v1/managed-agents/create");
+        let mut receipt = jcode_receipt(&fixture, "project-read");
+        receipt["workspace"] = json!(project.canonicalize().unwrap());
+        receipt["baseline"] = json!("");
+        receipt[field] = wrong;
+        peer.json("200 OK", Some("human"), receipt);
+        peer.done();
+        let error = error_json(child.wait_with_output().unwrap(), 7, "request_unconfirmed");
+        assert_eq!(error["error"]["diagnostic"]["stage"], "verify_receipt");
+        assert_eq!(error["error"]["diagnostic"]["workspace_mode"], "project");
+    }
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn project_read_access_uses_the_saved_owner_and_exact_receipt() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let project = fixture.root.path().join("live");
+    fs::create_dir(&project).unwrap();
+    let root = project.canonicalize().unwrap();
+    let receipt = json!({"id":MANAGED_SLUG,"workspace_access":"project-read"});
+    for response in [
+        receipt.clone(),
+        json!({"id":MANAGED_SLUG,"workspace_access":"workspace-read"}),
+        json!({"id":MANAGED_SLUG,"workspace_access":"project-read","projectRoot":root}),
+    ] {
+        let mut command = fixture.command(&["agent", "access", "--id", MANAGED_SLUG, "--json"]);
+        command.current_dir(&project).args(["--project-read", "."]);
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        peer.managed_owner(HUMAN);
+        let request = peer.request("POST", "/local/v1/managed-agents/access");
+        request.scope(Some(BASE), Some(("human", HUMAN)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"options":{"id":MANAGED_SLUG},"mode":"project-read","projectRoot":root})
+        );
+        peer.json("200 OK", Some("human"), response.clone());
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        if response == receipt {
+            assert_eq!(stdout_json(output), receipt);
+        } else {
+            error_json(output, 7, "request_unconfirmed");
+        }
+    }
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn project_read_rejects_implicit_or_conflicting_grants_before_contacting_daemon() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let project = fixture.root.path().join("live");
+    fs::create_dir(&project).unwrap();
+    let access = &["agent", "access", "--id", MANAGED_SLUG, "--json"][..];
+    for command in [&["agent", "workspace", "--json"][..], CREATE_AGENT, access] {
+        let request = |flags: &[&str]| {
+            fixture
+                .command(command)
+                .current_dir(&project)
+                .args(flags)
+                .output()
+                .unwrap()
+        };
+        for conflict in [
+            "--repo=.",
+            "--folder=.",
+            "--baseline=main",
+            "--current-project",
+            "--workspace-read",
+            "--workspace-full",
+            "--project-read=.",
+            "--mode=workspace-read",
+            "--mode=workspace-full",
+            "--revoke",
+            "--codex=/bin/sh",
+            "--codex-env-file=secrets",
+        ] {
+            error_json(request(&["--project-read=.", conflict]), 2, "invalid_usage");
+        }
+        for invalid in ["--project-read", "--project-read=", "--mode=project-read"] {
+            error_json(request(&[invalid]), 2, "invalid_usage");
+        }
+        if command != access {
+            error_json(
+                request(&["--project-read=.", "--harness=codex"]),
+                2,
+                "project_read_unsupported",
+            );
+        }
+        error_json(
+            fixture
+                .agent(command)
+                .arg("--project-read")
+                .arg(&project)
+                .output()
+                .unwrap(),
+            4,
+            "local_operator_required",
+        );
+    }
+    fixture.no_connection();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn project_read_rejects_unsafe_or_unavailable_roots_without_fallback() {
+    let fixture = Fixture::new();
+    let home = fixture.root.path();
+    let project = home.join("live");
+    fs::create_dir_all(project.join("nested")).unwrap();
+    fs::create_dir(home.join(".ssh")).unwrap();
+    fs::create_dir(home.join(".env")).unwrap();
+    fs::create_dir_all(home.join(".config/gh")).unwrap();
+    fs::create_dir(home.join("secrets")).unwrap();
+    fs::write(home.join("not-a-directory"), "fixture").unwrap();
+    symlink(&project, home.join("link")).unwrap();
+    for (directory, code) in [
+        ("/", "project_too_broad"),
+        (".", "project_too_broad"),
+        ("missing", "project_unavailable"),
+        ("not-a-directory", "project_unavailable"),
+        ("link", "project_unavailable"),
+        ("link/nested", "project_unavailable"),
+        ("live/../live", "invalid_usage"),
+        (".ssh", "invalid_usage"),
+        (".env", "invalid_usage"),
+        (".config/gh", "invalid_usage"),
+        ("secrets", "invalid_usage"),
+        ("config", "workspace_storage_overlap"),
+        ("runtime", "workspace_storage_overlap"),
+    ] {
+        error_json(
+            fixture
+                .command(&["agent", "workspace", "--json", "--project-read", directory])
+                .current_dir(home)
+                .output()
+                .unwrap(),
+            2,
+            code,
+        );
+    }
+    assert!(!home.join("config/agent-repositories").exists());
+    fixture.no_connection();
 }
 
 #[test]

@@ -27,6 +27,10 @@ struct Request {
     action: String,
     options: Box<RawValue>,
     publish_before: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    project_root: Option<PathBuf>,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    project_identity: Option<(u64, u64)>,
     #[serde(default)]
     initial_files: Vec<String>,
     #[serde(default)]
@@ -58,8 +62,53 @@ struct Options {
     claude_env_file: String,
     context_file: String,
     workspace_read: bool,
-    #[serde(deserialize_with = "agent_social_runtime::explicit_workspace_full")]
+    #[serde(deserialize_with = "agent_social_runtime::explicit_grant")]
     workspace_full: bool,
+    #[serde(deserialize_with = "agent_social_runtime::explicit_grant")]
+    project_read: bool,
+}
+
+impl Options {
+    fn check_project_paths(
+        &self,
+        directory: &Path,
+        configs: &[Value],
+        project: Option<&super::project::Binding>,
+    ) -> Result<(), SetError> {
+        let files = [
+            self.credential_file.as_path(),
+            &self.jcode_env_file,
+            &self.codex_env_file,
+            &self.jcode,
+            &self.codex,
+        ];
+        if let Some(project) = project {
+            if files
+                .into_iter()
+                .any(|file| registry::project_conflict(&project.root, file))
+            {
+                return Err(Enrollment(Rejection::WorkspaceConflict));
+            }
+            management::verify_project(project, directory, configs)?;
+        }
+        protect_existing_projects(configs, files)
+    }
+}
+
+fn protect_existing_projects<'a>(
+    configs: &[Value],
+    files: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), SetError> {
+    if files.into_iter().any(|file| {
+        configs.iter().any(|config| {
+            config["liveProject"]["root"]
+                .as_str()
+                .is_some_and(|root| registry::project_conflict(Path::new(root), file))
+        })
+    }) {
+        return Err(Enrollment(Rejection::WorkspaceConflict));
+    }
+    Ok(())
 }
 
 fn private_credential(path: &Path, repo: &Path, directory: &Path) -> Result<String, SetError> {
@@ -119,7 +168,11 @@ pub(crate) fn manage(
         return Err(SetError::Invalid);
     }
     if request.action == "access" {
-        if request.reuse || request.initialize_repo || !request.initial_files.is_empty() {
+        if request.reuse
+            || request.initialize_repo
+            || !request.initial_files.is_empty()
+            || request.project_identity.is_some()
+        {
             return Err(SetError::Invalid);
         }
         return management::access(
@@ -128,6 +181,7 @@ pub(crate) fn manage(
             owner,
             request.options.get(),
             &request.mode,
+            request.project_root.as_deref(),
             request.publish_before.ok_or(SetError::Invalid)?,
         );
     }
@@ -138,7 +192,9 @@ pub(crate) fn manage(
         || !request.mode.is_empty()
         || !request.initial_files.is_empty()
         || request.initialize_repo
-        || (add && (options.baseline.is_empty() || !exact))
+        || request.project_root.is_some()
+        || request.project_identity.is_some() != (add && options.project_read)
+        || (add && (!exact || options.baseline.is_empty() && !options.project_read))
         || !registry::valid_id(owner, "usr_")
         || !registry::valid_alias(&options.id, 40)
         || !registry::valid_id(&options.topic_id, "topic_")
@@ -153,8 +209,12 @@ pub(crate) fn manage(
         &options.harness,
         options.workspace_read,
         options.workspace_full,
+        options.project_read,
     )
     .map_err(Enrollment)?;
+    if options.project_read && !options.baseline.is_empty() {
+        return Err(Enrollment(Rejection::BaselineInvalid));
+    }
     if !options.claude.is_empty()
         || !options.claude_env_file.is_empty()
         || !options.context_file.is_empty()
@@ -177,18 +237,36 @@ pub(crate) fn manage(
 
     let state = State::open(directory).map_err(|_| SetError::State)?;
     let directory = directory.canonicalize().map_err(|_| SetError::State)?;
-    let repo = options
-        .repo
-        .canonicalize()
-        .map_err(|_| Enrollment(Rejection::WorkspaceInvalid))?;
-    if !repo.is_dir() {
-        return Err(Enrollment(Rejection::WorkspaceInvalid));
-    }
-    if directory.starts_with(&repo) || repo.starts_with(&directory) {
-        return Err(Enrollment(Rejection::WorkspaceConflict));
-    }
-    worker_worktree::verify_checkout_parent(&directory)
-        .map_err(|_| Enrollment(Rejection::RuntimeLocationUnsafe))?;
+    let (repo, project) = if options.project_read {
+        let project = management::capture_project(&options.repo, &directory)?;
+        if project.root.as_os_str() != options.repo.as_os_str()
+            || request
+                .project_identity
+                .is_some_and(|expected| expected != project.identity)
+        {
+            return Err(Enrollment(Rejection::ProjectMismatch));
+        }
+        (project.root.clone(), Some(project))
+    } else {
+        let repo = options
+            .repo
+            .canonicalize()
+            .map_err(|_| Enrollment(Rejection::WorkspaceInvalid))?;
+        if !repo.is_dir() {
+            return Err(Enrollment(Rejection::WorkspaceInvalid));
+        }
+        if directory.starts_with(&repo) || repo.starts_with(&directory) {
+            return Err(Enrollment(Rejection::WorkspaceConflict));
+        }
+        worker_worktree::verify_checkout_parent(&directory)
+            .map_err(|_| Enrollment(Rejection::RuntimeLocationUnsafe))?;
+        (repo, None)
+    };
+    options.check_project_paths(
+        &directory,
+        &registry::configs(&directory).map_err(|_| SetError::State)?,
+        project.as_ref(),
+    )?;
     let (harness, provider) = match options.harness.as_str() {
         "" | "jcode"
             if options.codex.as_os_str().is_empty()
@@ -294,6 +372,7 @@ pub(crate) fn manage(
         .lock(c"status.lock", Duration::from_secs(2))
         .map_err(|_| SetError::Unconfirmed(RegistrationCause::RegistryBusy))?;
     let configs = registry::configs(&directory).map_err(|_| SetError::State)?;
+    options.check_project_paths(&directory, &configs, project.as_ref())?;
     let registered = configs.iter().find(|record| record["id"] == alias.as_str());
     let marker =
         CString::new(format!("managed-{alias}.enrollment.json")).map_err(|_| SetError::Invalid)?;
@@ -325,7 +404,7 @@ pub(crate) fn manage(
         return Err(Enrollment(Rejection::BaselineInvalid));
     }
     let checkout = directory.join(format!("worktree-{alias}"));
-    if let Some(record) = existing {
+    let baseline = if let Some(record) = existing {
         if !request.reuse
             || record["id"] != alias.as_str()
             || record["apiOrigin"] != base
@@ -342,12 +421,23 @@ pub(crate) fn manage(
         if record["description"] != introduction {
             return Err(Enrollment(Rejection::DescriptionMismatch));
         }
-        if record["repo"] != json!(repo) {
+        if (record["projectOnly"] == true) != options.project_read
+            || record.get("liveProject").is_some() != options.project_read
+        {
+            return Err(Enrollment(Rejection::AccessMismatch));
+        }
+        if record["repo"] != json!(repo) || record["liveProject"] != json!(project) {
             return Err(Enrollment(Rejection::ProjectMismatch));
         }
         let baseline = record["baseline"]
             .as_str()
-            .filter(|value| registry::valid_baseline(value))
+            .filter(|value| {
+                if options.project_read {
+                    value.is_empty()
+                } else {
+                    registry::valid_baseline(value)
+                }
+            })
             .ok_or(Enrollment(Rejection::BaselineInvalid))?;
         if !requested.is_empty() && requested != baseline {
             return Err(Enrollment(Rejection::BaselineMismatch));
@@ -375,71 +465,93 @@ pub(crate) fn manage(
         {
             return Err(Enrollment(Rejection::GrantMismatch));
         }
-        worker_worktree::verify_baseline(&repo, baseline).map_err(baseline_error)?;
-        let present = private_checkout(&checkout)?;
-        if registered.is_some() {
-            let unavailable = || Enrollment(Rejection::WorktreeUnavailable);
-            if !present {
-                return Err(unavailable());
+        if project.is_some() {
+            if pending.is_some() {
+                return Err(Enrollment(Rejection::IdConflict));
             }
-            worker_worktree::verify_enrollment_checkout(
-                &repo,
-                baseline,
-                &checkout,
-                record["branch"].as_str().ok_or_else(unavailable)?,
-                EnrollmentState::Registered,
-            )
-            .map_err(|_| unavailable())?;
+        } else {
+            worker_worktree::verify_baseline(&repo, baseline).map_err(baseline_error)?;
+            let present = private_checkout(&checkout)?;
+            if registered.is_some() {
+                let unavailable = || Enrollment(Rejection::WorktreeUnavailable);
+                if !present {
+                    return Err(unavailable());
+                }
+                worker_worktree::verify_enrollment_checkout(
+                    &repo,
+                    baseline,
+                    &checkout,
+                    record["branch"].as_str().ok_or_else(unavailable)?,
+                    EnrollmentState::Registered,
+                )
+                .map_err(|_| unavailable())?;
+            }
         }
-        if let Some(deadline) = request.publish_before {
-            if let Some(pending) = pending.as_ref() {
-                complete_enrollment(
-                    &state, &checkout, &marker, &configs, pending, true, deadline,
-                )?;
-            } else {
-                let _turn = state
-                    .turn_lock(alias)
-                    .map_err(|_| SetError::Unconfirmed(RegistrationCause::RegistryBusy))?;
-                ensure_guide(&checkout, record)?;
-                confirm_existing_enrollment(&state, &marker)?;
+        baseline.to_owned()
+    } else {
+        if configs.len() >= registry::MAX_AGENTS {
+            return Err(Enrollment(Rejection::LimitReached));
+        }
+        if exact
+            && configs
+                .iter()
+                .any(|record| record["connectionId"] == options.connection_id)
+        {
+            return Err(Enrollment(Rejection::IdConflict));
+        }
+        if options.project_read {
+            String::new()
+        } else {
+            if private_checkout(&checkout)? {
+                return Err(Enrollment(Rejection::WorkspaceConflict));
             }
-            return Ok(configured(
-                alias, name, &repo, &checkout, baseline, harness, access,
-            ));
+            let baseline = if requested.is_empty() {
+                worker_worktree::current_baseline(&repo).map_err(baseline_error)?
+            } else {
+                requested.to_owned()
+            };
+            if !registry::valid_baseline(&baseline) {
+                return Err(Enrollment(Rejection::BaselineInvalid));
+            }
+            worker_worktree::verify_baseline(&repo, &baseline).map_err(baseline_error)?;
+            baseline
+        }
+    };
+    let Some(deadline) = request.publish_before else {
+        let mut prepared = json!({"id":alias,"repo":repo,"baseline":baseline,"stateDir":directory});
+        if let Some(project) = project {
+            prepared["projectIdentity"] = json!(project.identity);
         }
         if let Some(pending) = pending.as_ref() {
             registry::validate_configs(vec![pending.clone()]).map_err(|_| SetError::Invalid)?;
         }
-        return Ok(
-            json!({"id":alias,"repo":repo,"baseline":baseline,"stateDir":directory,
-            "connectionId":record["connectionId"],"deviceId":record["deviceId"],
-            "enrollmentPending":pending.is_some()}),
-        );
-    }
-    if configs.len() >= registry::MAX_AGENTS {
-        return Err(Enrollment(Rejection::LimitReached));
-    }
-    if exact
-        && configs
-            .iter()
-            .any(|record| record["connectionId"] == options.connection_id)
-    {
-        return Err(Enrollment(Rejection::IdConflict));
-    }
-    if private_checkout(&checkout)? {
-        return Err(Enrollment(Rejection::WorkspaceConflict));
-    }
-    let baseline = if requested.is_empty() {
-        worker_worktree::current_baseline(&repo).map_err(baseline_error)?
-    } else {
-        requested.to_owned()
+        if let Some(record) = existing {
+            prepared["connectionId"] = record["connectionId"].clone();
+            prepared["deviceId"] = record["deviceId"].clone();
+            prepared["enrollmentPending"] = json!(pending.is_some());
+        }
+        return Ok(prepared);
     };
-    if !registry::valid_baseline(&baseline) {
-        return Err(Enrollment(Rejection::BaselineInvalid));
-    }
-    worker_worktree::verify_baseline(&repo, &baseline).map_err(baseline_error)?;
-    if let Some(deadline) = request.publish_before {
-        let branch = registry::enrollment_branch(alias, &Uuid::new_v4().simple().to_string());
+    if let Some(record) = registered {
+        let _turn = state
+            .turn_lock(alias)
+            .map_err(|_| SetError::Unconfirmed(RegistrationCause::RegistryBusy))?;
+        if options.project_read {
+            state.sync_directory().map_err(|_| SetError::State)?;
+        } else {
+            ensure_guide(&checkout, record)?;
+            confirm_existing_enrollment(&state, &marker)?;
+        }
+    } else if let Some(pending) = &pending {
+        complete_enrollment(
+            &state, &checkout, &marker, &configs, pending, true, deadline,
+        )?;
+    } else {
+        let branch = if options.project_read {
+            String::new()
+        } else {
+            registry::enrollment_branch(alias, &Uuid::new_v4().simple().to_string())
+        };
         let mut record = json!({"id":alias, "name":name, "description":introduction, "repo":repo,
             "baseline":baseline, "branch":branch, "apiOrigin":base, "senderId":owner, "topicId":options.topic_id,
             "connectionId":options.connection_id, "deviceId":options.device_id, "credentialFile":options.credential_file,
@@ -451,14 +563,28 @@ pub(crate) fn manage(
             .as_object_mut()
             .unwrap()
             .extend(provider.as_object().unwrap().clone());
-        complete_enrollment(
-            &state, &checkout, &marker, &configs, &record, false, deadline,
-        )?;
-        return Ok(configured(
-            alias, name, &repo, &checkout, &baseline, harness, access,
-        ));
+        if let Some(project) = &project {
+            record["projectOnly"] = json!(true);
+            record["liveProject"] = json!(project);
+            let mut records = configs;
+            records.push(record);
+            let records = registry::validate_configs(records).map_err(|_| SetError::Invalid)?;
+            management::verify_project(project, &directory, &records)?;
+            publish(&state, &records, deadline)?;
+        } else {
+            complete_enrollment(
+                &state, &checkout, &marker, &configs, &record, false, deadline,
+            )?;
+        }
     }
-    Ok(json!({"id":alias, "repo":repo, "baseline":baseline, "stateDir":directory}))
+    let workspace = if options.project_read {
+        &repo
+    } else {
+        &checkout
+    };
+    Ok(configured(
+        alias, name, &repo, workspace, &baseline, harness, access,
+    ))
 }
 
 fn pending_enrollment(
@@ -534,13 +660,20 @@ fn complete_enrollment(
             .map_err(|_| SetError::Unconfirmed(RegistrationCause::GitWorktreeCreate))?;
     }
     ensure_guide(checkout, record)?;
+    publish(state, &configs, deadline)?;
+    let _ = state.write(marker, &Value::Null);
+    Ok(())
+}
+
+fn publish(state: &State, configs: &[Value], deadline: DateTime<Utc>) -> Result<(), SetError> {
+    let (record, existing) = configs.split_last().ok_or(SetError::State)?;
+    protect_existing_projects(existing, registry::private_files(record))?;
     if !state
         .write_before(c"managed-agents.json", &configs, Some(deadline))
         .map_err(|_| SetError::State)?
     {
         return Err(SetError::SessionExpired);
     }
-    let _ = state.write(marker, &Value::Null);
     Ok(())
 }
 
@@ -954,14 +1087,19 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn jcode_full_enrollment_preserves_exact_access_on_pending_and_registered_retries() {
+    const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
+    #[cfg(target_os = "macos")]
+    const TOPIC: &str = "topic_0123456789abcdef0123456789abcdef";
+    #[cfg(target_os = "macos")]
+    const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
+
+    #[cfg(target_os = "macos")]
+    fn enrollment_server(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use axum::{Json, Router, extract::Request};
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-        const OWNER: &str = "usr_0123456789abcdef0123456789abcdef";
-        const TOPIC: &str = "topic_0123456789abcdef0123456789abcdef";
-        const CONNECTION: &str = "agtc_0123456789abcdef0123456789abcdef";
         let router = Router::new().fallback(|request: Request| async move {
             assert_eq!(request.method(), "GET");
             let value = match request.uri().path() {
@@ -975,20 +1113,23 @@ pub(super) mod tests {
             };
             ([(ipc::ACTOR, "agent")], Json(value))
         });
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let temp = super::super::state::private_dir();
-        let root = temp.path().canonicalize().unwrap();
+        (base, server)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn jcode_files(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
         let directory = root.join("runtime");
         let repo = root.join("project");
         for folder in [&directory, &repo] {
             fs::DirBuilder::new().mode(0o700).create(folder).unwrap();
         }
-        committed_repo(&repo);
         let provider = root.join("provider.env");
         let token = root.join("agent.token");
         fs::write(
@@ -1000,6 +1141,268 @@ pub(super) mod tests {
         for file in [&provider, &token] {
             fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        (directory, repo, provider, token)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_project_enrollment_rejects_other_agents_private_files_in_either_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (base, server) = enrollment_server(&runtime);
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let (directory, project, provider, token) = jcode_files(&root);
+        let state = State::open(&directory).unwrap();
+        let repo = root.join("secondary");
+        fs::create_dir(&repo).unwrap();
+        committed_repo(&repo);
+        let private = project.join("settings");
+        fs::copy(&provider, &private).unwrap();
+        let run = |body: &Value| manage(&directory, &base, OWNER, body.to_string().as_bytes());
+        let primary = json!({"action":"prepare","options":{
+            "id":"calendar","description":"Answer questions","topicId":TOPIC,"repo":project,
+            "harness":"jcode","jcode":"/usr/bin/true","jcodeEnvFile":provider,
+            "projectRead":true,"workspaceRead":false}});
+        let mut add = primary.clone();
+        add["action"] = json!("add");
+        add["projectIdentity"] = run(&primary).unwrap()["projectIdentity"].clone();
+        add["publishBefore"] = json!(Utc::now() + chrono::TimeDelta::minutes(1));
+        add["options"]["connectionId"] = json!(CONNECTION);
+        add["options"]["deviceId"] = json!("dev_0123456789abcdef0123456789abcdef");
+        add["options"]["credentialFile"] = json!(token);
+        let secondary = json!({"id":"notes","name":"Notes","description":"Take notes",
+            "repo":repo,"baseline":"main","branch":"agent-social/notes-binding",
+            "apiOrigin":base,"senderId":OWNER,"topicId":TOPIC,"credentialFile":token,
+            "connectionId":"agtc_11111111111111111111111111111111",
+            "deviceId":"dev_11111111111111111111111111111111","workspaceRead":false});
+        let protected = [
+            ("jcode", "credentialFile"),
+            ("jcode", "jcodeEnvFile"),
+            ("jcode", "jcode"),
+            ("codex", "codexEnvFile"),
+            ("codex", "codex"),
+        ];
+        for (harness, field) in protected {
+            let mut other = secondary.clone();
+            other["harness"] = json!(harness);
+            other[harness] = json!("/usr/bin/true");
+            other[format!("{harness}EnvFile")] = json!(provider);
+            other[field] = json!(private);
+            state
+                .write(c"managed-agents.json", &json!([other]))
+                .unwrap();
+            for request in [&primary, &add] {
+                assert_eq!(
+                    run(request),
+                    Err(Enrollment(Rejection::WorkspaceConflict)),
+                    "{field}"
+                );
+            }
+            assert_eq!(registry::configs(&directory).unwrap(), [other]);
+        }
+        state.write(c"managed-agents.json", &json!([])).unwrap();
+        run(&add).unwrap();
+        let existing = registry::configs(&directory).unwrap();
+        for (harness, field) in protected {
+            let mut options = json!({"id":"notes","name":"Notes","description":"Take notes",
+                "repo":repo,"topicId":TOPIC,"harness":harness,"workspaceRead":false});
+            options[harness] = json!("/usr/bin/true");
+            options[format!("{harness}EnvFile")] = json!(provider);
+            options[field] = json!(private);
+            let prepare = json!({"action":"prepare","options":options});
+            assert_eq!(
+                run(&prepare),
+                Err(Enrollment(Rejection::WorkspaceConflict)),
+                "{field}"
+            );
+            options["baseline"] = json!("main");
+            options["deviceId"] = secondary["deviceId"].clone();
+            options["connectionId"] = secondary["connectionId"].clone();
+            if field != "credentialFile" {
+                options["credentialFile"] = json!(token);
+            }
+            let publish =
+                json!({"action":"add","options":options,"publishBefore":add["publishBefore"]});
+            assert_eq!(
+                run(&publish),
+                Err(Enrollment(Rejection::WorkspaceConflict)),
+                "{field}"
+            );
+            assert_eq!(registry::configs(&directory).unwrap(), existing);
+            assert!(!directory.join("managed-notes.enrollment.json").exists());
+            assert!(!directory.join("worktree-notes").exists());
+        }
+        let mut other = secondary;
+        other["harness"] = json!("jcode");
+        other["jcode"] = json!("/usr/bin/true");
+        other["jcodeEnvFile"] = json!(private);
+        state
+            .write(c"managed-agents.json", &json!([existing[0], other]))
+            .unwrap();
+        let roster = registry::roster_for(&directory, Some((&base, OWNER))).unwrap();
+        assert_eq!(roster["entries"][0]["runnable"], false);
+        assert_eq!(roster["entries"][0]["workspace"]["available"], false);
+        let runnable = || {
+            registry::runnable(&directory, &base, CONNECTION)
+                .unwrap()
+                .is_some()
+        };
+        assert!(!runnable());
+        let revoke = json!({"action":"access","mode":"read-only","publishBefore":add["publishBefore"],
+            "options":{"id":"calendar","connectionId":CONNECTION,"expectedRevision":0}});
+        run(&revoke).unwrap();
+        let configs = registry::configs(&directory).unwrap();
+        assert_eq!(
+            configs[0]["repo"],
+            json!(directory.join("worktree-calendar"))
+        );
+        assert_eq!(configs[1], other);
+        assert!(runnable());
+        server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_project_enrollment_pins_identity_and_revokes_without_a_checkout() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (base, server) = enrollment_server(&runtime);
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let (directory, repo, provider, token) = jcode_files(&root);
+        let checkout = directory.join("worktree-calendar");
+        let deadline = Utc::now() + chrono::TimeDelta::minutes(1);
+        let run = |body: &Value| manage(&directory, &base, OWNER, body.to_string().as_bytes());
+        let prepare = json!({"action":"prepare","reuse":true,"options":{
+            "id":"calendar","description":"Answer questions","topicId":TOPIC,"repo":repo,
+            "harness":"jcode","jcode":"/usr/bin/true","jcodeEnvFile":provider,
+            "projectRead":true,"workspaceRead":false,"baseline":""}});
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        for (field, value, reason) in [
+            ("repo", json!(link), Rejection::WorkspaceInvalid),
+            ("baseline", json!("main"), Rejection::BaselineInvalid),
+            ("workspaceRead", json!(true), Rejection::AccessMismatch),
+            ("workspaceFull", json!(true), Rejection::AccessMismatch),
+            ("harness", json!("codex"), Rejection::HarnessUnsupported),
+        ] {
+            let mut invalid = prepare.clone();
+            invalid["options"][field] = value;
+            assert_eq!(run(&invalid), Err(Enrollment(reason)), "{field}");
+        }
+        for field in ["credentialFile", "jcodeEnvFile", "jcode"] {
+            let mut invalid = prepare.clone();
+            invalid["options"][field] = json!(repo.join("private"));
+            assert_eq!(run(&invalid), Err(Enrollment(Rejection::WorkspaceConflict)));
+        }
+        let plan = run(&prepare).unwrap();
+        assert_eq!(plan["repo"], json!(repo));
+        assert_eq!(plan["baseline"], "");
+        let mut add = prepare.clone();
+        add["action"] = json!("add");
+        add["publishBefore"] = json!(deadline);
+        add["options"]["connectionId"] = json!(CONNECTION);
+        add["options"]["deviceId"] = json!("dev_0123456789abcdef0123456789abcdef");
+        add["options"]["credentialFile"] = json!(token);
+        assert_eq!(run(&add), Err(SetError::Invalid));
+        add["projectIdentity"] = plan["projectIdentity"].clone();
+        fs::rename(&repo, root.join("original")).unwrap();
+        fs::create_dir(&repo).unwrap();
+        assert_eq!(run(&add), Err(Enrollment(Rejection::ProjectMismatch)));
+        assert!(registry::configs(&directory).unwrap().is_empty());
+        add["projectIdentity"] = run(&prepare).unwrap()["projectIdentity"].clone();
+        let receipt = run(&add).unwrap();
+        assert_eq!(receipt["workspace"], json!(repo));
+        assert_eq!(receipt["workspaceAccess"], "project-read");
+        assert_eq!(receipt["baseline"], "");
+        let config = registry::configs(&directory).unwrap().remove(0);
+        assert_eq!(config["projectOnly"], true);
+        assert_eq!(config["liveProject"]["identity"], add["projectIdentity"]);
+        assert_eq!(config["liveProject"]["root"], config["repo"]);
+        assert_eq!(config["baseline"], "");
+        assert_eq!(config["branch"], "");
+        assert_eq!(run(&prepare).unwrap()["connectionId"], CONNECTION);
+        assert_eq!(run(&add).unwrap(), receipt);
+        assert_eq!(registry::configs(&directory).unwrap(), [config]);
+        let inspect = || {
+            registry::roster_for(&directory, Some((&base, OWNER))).unwrap()["entries"][0]
+                ["workspace"]
+                .clone()
+        };
+        let check_launch = |mode, access, path: &Path, available| {
+            let local = crate::local::Local::claim(&directory, &base, CONNECTION).unwrap();
+            local.backfill_guide().unwrap();
+            assert_eq!(local.workspace, path);
+            assert_eq!(local.profile.mode, mode);
+            assert_eq!(local.profile.access, access);
+            let view = json!({"id":"calendar","repo":local.config["repo"],"workspace":local.workspace,
+                "baseline":"","revision":local.config["revision"].as_u64().unwrap_or(0),
+                "binding":crate::local::fingerprint(&local.config),"status":"ready",
+                "online":true,"inboxReady":true,"lastSeen":Utc::now()});
+            local
+                .state
+                .write(c"managed-calendar.view.json", &view)
+                .unwrap();
+            let workspace = inspect();
+            assert_eq!(workspace["inboxReady"], true);
+            assert_eq!(workspace["path"], json!(path));
+            assert_eq!(workspace["mode"], mode);
+            assert_eq!(workspace["access"], access);
+            assert_eq!(workspace["projectOnly"], true);
+            assert_eq!(workspace["available"], available);
+            assert!(!checkout.exists());
+        };
+        check_launch("live", "project-read", &repo, true);
+        let foreign = registry::roster_for(&directory, Some((&base, "other"))).unwrap();
+        assert!(foreign["entries"][0].get("workspace").is_none());
+        assert!(
+            !foreign["runtime"]
+                .to_string()
+                .contains(repo.to_str().unwrap())
+        );
+        assert_eq!(fs::read_dir(&repo).unwrap().count(), 0);
+        assert!(!directory.join("managed-calendar.enrollment.json").exists());
+        fs::rename(&repo, root.join("moved")).unwrap();
+        check_launch("live", "project-read", &repo, false);
+        let mut change = json!({"action":"access","mode":"read-only","publishBefore":deadline,
+            "options":{"id":"calendar","connectionId":CONNECTION,"expectedRevision":0}});
+        assert_eq!(run(&change).unwrap()["workspace_access"], "read-only");
+        let status = registry::roster(&directory).unwrap();
+        assert!(!status.to_string().contains(repo.to_str().unwrap()));
+        assert_eq!(status["runtime"]["agents"][0]["repo"], json!(checkout));
+        assert_eq!(status["runtime"]["agents"][0]["workspace"], json!(checkout));
+        check_launch("unlinked", "read-only", &checkout, false);
+        let revoked = registry::configs(&directory).unwrap().remove(0);
+        assert!(revoked.get("liveProject").is_none());
+        assert_eq!(revoked["projectOnly"], true);
+        assert_eq!(revoked["repo"], json!(checkout));
+        assert_eq!(revoked["revision"], 1);
+        change["options"]["expectedRevision"] = json!(1);
+        assert_eq!(run(&change).unwrap()["workspace_access"], "read-only");
+        change["mode"] = json!("workspace-read");
+        assert_eq!(run(&change), Err(SetError::Invalid));
+        fs::rename(root.join("moved"), &repo).unwrap();
+        assert_eq!(run(&add), Err(Enrollment(Rejection::AccessMismatch)));
+        assert_eq!(registry::configs(&directory).unwrap(), [revoked]);
+        change["mode"] = json!("project-read");
+        change["projectRoot"] = json!(root.join("original"));
+        assert_eq!(run(&change).unwrap()["workspace_access"], "project-read");
+        assert_eq!(
+            registry::configs(&directory).unwrap()[0]["repo"],
+            change["projectRoot"]
+        );
+        check_launch("live", "project-read", &root.join("original"), true);
+        server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn jcode_full_enrollment_preserves_exact_access_on_pending_and_registered_retries() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (base, server) = enrollment_server(&runtime);
+        let temp = super::super::state::private_dir();
+        let root = temp.path().canonicalize().unwrap();
+        let (directory, repo, provider, token) = jcode_files(&root);
+        committed_repo(&repo);
         let deadline = Utc::now() + chrono::TimeDelta::minutes(1);
         let run = |action: &str, harness: &str, read: bool, full: bool| {
             let mut body = json!({"action":action,"reuse":true,"options":{
@@ -1086,6 +1489,7 @@ pub(super) mod tests {
             OWNER,
             &target.to_string(),
             "workspace-read",
+            None,
             deadline,
         )
         .unwrap();

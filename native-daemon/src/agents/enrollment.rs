@@ -56,6 +56,8 @@ pub(super) fn rejection(reason: EnrollmentRejection) -> Failure {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EnrollmentRequest {
     options: EnrollmentOptions,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    project_identity: Option<(u64, u64)>,
     #[serde(default)]
     initial_files: Vec<String>,
     #[serde(default)]
@@ -67,10 +69,12 @@ struct EnrollmentRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AccessRequest {
     options: AccessTarget,
     mode: String,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    project_root: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -110,10 +114,15 @@ struct EnrollmentOptions {
     context_file: String,
     workspace_read: bool,
     #[serde(
-        deserialize_with = "agent_social_runtime::explicit_workspace_full",
+        deserialize_with = "agent_social_runtime::explicit_grant",
         skip_serializing_if = "std::ops::Not::not"
     )]
     workspace_full: bool,
+    #[serde(
+        deserialize_with = "agent_social_runtime::explicit_grant",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    project_read: bool,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +167,8 @@ struct Prepared {
     repo: PathBuf,
     state_dir: PathBuf,
     baseline: String,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    project_identity: Option<(u64, u64)>,
     #[serde(default)]
     connection_id: String,
     #[serde(default)]
@@ -303,6 +314,7 @@ impl Agents {
             });
         }
         if options.workspace_full
+            || options.project_read
             || (options.connection_id.is_empty() && !options.device_id.is_empty())
         {
             return Err(invalid());
@@ -380,9 +392,9 @@ impl Agents {
             || expected
                 .as_ref()
                 .is_some_and(|(connection, _)| !valid_id(connection, "agtc_"))
-            || !matches!(
-                request.mode.as_str(),
-                "read-only" | "workspace-read" | "workspace-full"
+            || !agent_social_runtime::valid_access_request(
+                &request.mode,
+                request.project_root.as_deref(),
             )
             || (cfg!(windows)
                 && !agent_social_runtime::JCODE_WORKSPACE
@@ -436,8 +448,11 @@ impl Agents {
         })
         .await
         .map_err(|_| unconfirmed())??;
-        let payload = json!({"action":"access", "mode":request.mode, "publishBefore":publish_before,
+        let mut payload = json!({"action":"access", "mode":request.mode, "publishBefore":publish_before,
             "options":{"id":alias,"connectionId":binding.connection_id,"expectedRevision":binding.revision}});
+        if let Some(root) = request.project_root {
+            payload["projectRoot"] = json!(root);
+        }
         let result = self
             .worker
             .manage(
@@ -469,7 +484,11 @@ impl Agents {
         let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
         let options = &mut request.options;
         let adopting = !options.connection_id.is_empty();
-        if request.reuse || !request.mode.is_empty() || !request.initial_files.is_empty() {
+        if request.reuse
+            || !request.mode.is_empty()
+            || !request.initial_files.is_empty()
+            || options.project_read && request.initialize_repo
+        {
             return Err(invalid());
         }
         if !valid_id(&options.topic_id, "topic_") {
@@ -484,8 +503,12 @@ impl Agents {
                 "invalid_agent_adoption",
             ));
         }
-        if !Path::new(&options.repo).is_absolute() {
+        let repo = Path::new(&options.repo);
+        if !repo.is_absolute() || options.project_read && !ipc::valid_project_root(repo) {
             return Err(rejection(EnrollmentRejection::WorkspaceInvalid));
+        }
+        if options.project_read && !options.baseline.is_empty() {
+            return Err(rejection(EnrollmentRejection::BaselineInvalid));
         }
         options.name = options.name.trim().to_owned();
         if options.name.is_empty() {
@@ -505,12 +528,10 @@ impl Agents {
             &options.harness,
             options.workspace_read,
             options.workspace_full,
+            options.project_read,
         )
         .map_err(rejection)?;
-        let (specified_id, specified_file) = (
-            std::mem::take(&mut options.connection_id),
-            std::mem::take(&mut options.credential_file),
-        );
+        let specified_id = std::mem::take(&mut options.connection_id);
         let config = cli_config.ok_or_else(session_changed)?;
         let session = EnrollmentSession::capture(config, profile)?;
         let _lifecycle = self.processes.lock().await;
@@ -540,7 +561,8 @@ impl Agents {
         let expected_runtime = self.worker_state_root(projection)?;
         if prepared.id != options.id
             || prepared.state_dir != expected_runtime
-            || prepared.baseline.is_empty()
+            || prepared.baseline.is_empty() != options.project_read
+            || prepared.project_identity.is_some() != options.project_read
             || (!prepared.connection_id.is_empty() && !valid_id(&prepared.connection_id, "agtc_"))
             || (prepared.enrollment_pending && prepared.connection_id.is_empty())
         {
@@ -549,6 +571,7 @@ impl Agents {
         if prepared.repo != Path::new(&options.repo) {
             return Err(rejection(EnrollmentRejection::WorkspaceInvalid));
         }
+        request.project_identity = prepared.project_identity;
         if adopting && !prepared.connection_id.is_empty() && prepared.connection_id != specified_id
         {
             return Err(grant_mismatch());
@@ -556,6 +579,11 @@ impl Agents {
 
         session.check()?;
         let config = config.canonicalize().map_err(|_| device_storage())?;
+        if options.project_read
+            && (config.starts_with(&prepared.repo) || prepared.repo.starts_with(&config))
+        {
+            return Err(rejection(EnrollmentRejection::WorkspaceConflict));
+        }
         options.device_id = ensure_device_id(&config, &profile.base)?;
         if !prepared.connection_id.is_empty() && prepared.device_id != options.device_id {
             return Err(device_conflict());
@@ -577,7 +605,7 @@ impl Agents {
             )
         );
         let file = if adopting {
-            PathBuf::from(specified_file)
+            PathBuf::from(&options.credential_file)
         } else {
             config.join(format!("{key}.token"))
         };
@@ -721,7 +749,11 @@ impl Agents {
             .await?;
         *stage = RegistrationStage::VerifyReceipt;
         let options = &request.options;
-        let workspace = prepared.state_dir.join(format!("worktree-{}", options.id));
+        let workspace = if options.project_read {
+            prepared.repo
+        } else {
+            prepared.state_dir.join(format!("worktree-{}", options.id))
+        };
         if result["id"] != options.id
             || result["baseline"] != options.baseline
             || result["harness"] != options.harness
@@ -1369,6 +1401,7 @@ fn enrollment_forwards_full_only_when_explicit_and_keeps_legacy_lifecycle_option
         let payload: Value =
             serde_json::from_slice(&worker_request(&request, action, deadline).unwrap()).unwrap();
         assert!(payload["options"].get("workspaceFull").is_none());
+        assert!(payload["options"].get("projectRead").is_none());
         assert_eq!(payload["options"]["workspaceRead"], false);
     }
     body["options"]["workspaceRead"] = json!(true);
@@ -1390,6 +1423,26 @@ fn enrollment_forwards_full_only_when_explicit_and_keeps_legacy_lifecycle_option
             serde_json::from_slice(&worker_request(&full, action, deadline).unwrap()).unwrap();
         assert_eq!(payload["options"]["workspaceRead"], true);
         assert_eq!(payload["options"]["workspaceFull"], true);
+    }
+}
+
+#[test]
+fn live_project_ipc_requires_explicit_grants_and_worker_supplied_identity() {
+    let mut body = json!({"options":{"id":"calendar","workspaceRead":false}});
+    for invalid in [json!(false), Value::Null, json!("true")] {
+        body["options"]["projectRead"] = invalid;
+        assert!(serde_json::from_value::<EnrollmentRequest>(body.clone()).is_err());
+    }
+    body["options"]["projectRead"] = json!(true);
+    assert!(serde_json::from_value::<EnrollmentRequest>(body.clone()).is_ok());
+    body["projectIdentity"] = json!([1, 2]);
+    assert!(serde_json::from_value::<EnrollmentRequest>(body).is_err());
+    for invalid in [
+        json!({"options":{"id":"calendar"},"mode":"read-only","projectRoot":null}),
+        json!({"options":{"id":"calendar","projectRoot":"/example"},"mode":"project-read"}),
+        json!({"options":{"id":"calendar"},"mode":"project-read","projectIdentity":[1,2]}),
+    ] {
+        assert!(serde_json::from_value::<AccessRequest>(invalid).is_err());
     }
 }
 
@@ -1430,6 +1483,16 @@ mod access_tests {
 
     #[tokio::test]
     async fn access_checks_the_live_owner_and_binding_without_upstream_mutations() {
+        check_access("workspace-full", None).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_project_access_keeps_the_root_local_and_uses_the_same_cas() {
+        check_access("project-read", Some("/private/fixture/project")).await;
+    }
+
+    async fn check_access(mode: &str, root: Option<&str>) {
         const ALIAS: &str = "tracedown";
         const OWNER: &str = "usr_01010101010101010101010101010101";
         const CONNECTION: &str = "agtc_02020202020202020202020202020202";
@@ -1486,6 +1549,8 @@ mod access_tests {
             .unwrap();
         serde_json::to_writer(file, &manifest).unwrap();
         let worker = runtime.path().join("worker-fixture");
+        let receipt = json!({"id":ALIAS,"workspace_access":mode});
+        fs::write(runtime.path().join("access-result"), receipt.to_string()).unwrap();
         fs::write(
             &worker,
             concat!(
@@ -1494,7 +1559,7 @@ mod access_tests {
                 "test ! -e \"$1/retired\" || exit 3\n",
                 "printf '%s %s' \"$3\" \"$4\" > \"$1/access-actor\"\n",
                 "/bin/cat > \"$1/access-request\" || exit 1\n",
-                "printf '%s' '{\"id\":\"tracedown\",\"workspace_access\":\"workspace-full\"}'\n"
+                "/bin/cat \"$1/access-result\"\n"
             ),
         )
         .unwrap();
@@ -1548,12 +1613,14 @@ mod access_tests {
                 )
                 .unwrap();
             let profile = Profile::new(&base, token).unwrap();
+            let mut body = json!({"options":options,"mode":mode});
+            if let Some(root) = root {
+                body["projectRoot"] = json!(root);
+            }
             let request = Request::post("/local/v1/managed-agents/access")
                 .header(ipc::EXPECT_ACTOR, "human")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"options":options,"mode":"workspace-full"}).to_string(),
-                ))
+                .body(Body::from(body.to_string()))
                 .unwrap();
             let result = agents
                 .manage_with_cli_config(
@@ -1572,19 +1639,15 @@ mod access_tests {
                 }
                 assert!(!runtime.path().join("access-request").exists());
             } else {
-                assert_eq!(
-                    result.unwrap(),
-                    json!({"id":ALIAS,"workspace_access":"workspace-full"})
-                );
+                assert_eq!(result.unwrap(), receipt);
                 let payload: Value = serde_json::from_slice(
                     &fs::read(runtime.path().join("access-request")).unwrap(),
                 )
                 .unwrap();
-                assert_eq!(
-                    payload,
-                    json!({"action":"access","mode":"workspace-full","publishBefore":GRANT_EXPIRY,
-                    "options":target(CONNECTION, 17)})
-                );
+                body["action"] = json!("access");
+                body["options"] = target(CONNECTION, 17);
+                body["publishBefore"] = json!(GRANT_EXPIRY);
+                assert_eq!(payload, body);
                 fs::remove_file(runtime.path().join("access-request")).unwrap();
             }
         }

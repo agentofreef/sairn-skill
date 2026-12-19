@@ -90,6 +90,20 @@ fn overlaps(first: &HeldNtfsDir, second: &HeldNtfsDir) -> io::Result<bool> {
 }
 
 impl Boundary {
+    pub(super) fn text_only(runtime: &Path) -> Result<Self, TurnError> {
+        let (_private_runtime, path) =
+            open_private_root(runtime).map_err(|_| TurnError::InvalidState)?;
+        let runtime = hold_ntfs_dir(&path).map_err(|_| TurnError::InvalidState)?;
+        let repo = CheckedWorkspace::open(&path)?;
+        Ok(Self {
+            runtime,
+            _private_runtime,
+            repo,
+            workspace: None,
+            _private_checkout: None,
+        })
+    }
+
     pub(super) fn open(
         runtime: &Path,
         repo: &Path,
@@ -124,6 +138,39 @@ impl Boundary {
 
     fn excludes(&self, parent: &HeldNtfsDir) -> io::Result<bool> {
         Ok(self.runtime.contains(parent)? || self.repo.directory.contains(parent)?)
+    }
+
+    fn turn_workspace(
+        &self,
+        access: WorkspaceAccess,
+        requested: Option<&Path>,
+    ) -> Result<Option<Arc<CheckedWorkspace>>, TurnError> {
+        if access == WorkspaceAccess::None {
+            return Ok(None);
+        }
+        if self.repo.directory.identity() == self.runtime.identity() {
+            return Err(TurnError::Isolation);
+        }
+        let requested = requested.ok_or(TurnError::WorkspaceRequired)?;
+        if let WorkspaceAccess::ProjectRead(identity) = access {
+            if self.workspace.is_some() || self.repo.directory.identity() != identity {
+                return Err(TurnError::Isolation);
+            }
+            let project = CheckedWorkspace::open(requested)?;
+            if project.scope() != self.repo.scope() {
+                return Err(TurnError::Isolation);
+            }
+            return Ok(Some(Arc::new(project)));
+        }
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or(TurnError::WorkspaceRequired)?;
+        if CheckedWorkspace::open(requested)?.directory.identity() != workspace.directory.identity()
+        {
+            return Err(TurnError::Isolation);
+        }
+        Ok(Some(Arc::clone(workspace)))
     }
 
     fn turn_state(&self, path: &Path) -> Result<State, TurnError> {
@@ -950,29 +997,13 @@ pub(super) async fn run(
     if private_text(turn.prompt, &[&provider.key]) {
         return Err(TurnError::InvalidPrompt);
     }
+    let workspace = boundary.turn_workspace(access, turn.workspace)?;
     let mut scope = Scope::new(&boundary, &provider);
-    let workspace = match access {
+    scope.workspace_mode = match access {
         WorkspaceAccess::None => None,
-        WorkspaceAccess::Read | WorkspaceAccess::Full => {
-            let workspace = boundary
-                .workspace
-                .clone()
-                .ok_or(TurnError::WorkspaceRequired)?;
-            let requested =
-                CheckedWorkspace::open(turn.workspace.ok_or(TurnError::WorkspaceRequired)?)?;
-            if requested.directory.identity() != workspace.directory.identity() {
-                return Err(TurnError::Isolation);
-            }
-            scope.workspace_mode = Some(
-                if access == WorkspaceAccess::Full {
-                    "native-workspace-full"
-                } else {
-                    "native-workspace-read"
-                }
-                .to_owned(),
-            );
-            Some(workspace)
-        }
+        WorkspaceAccess::Read => Some("native-workspace-read".to_owned()),
+        WorkspaceAccess::Full => Some("native-workspace-full".to_owned()),
+        WorkspaceAccess::ProjectRead(_) => Some("native-project-read".to_owned()),
     };
     let binary = boundary.executable(turn.executable)?;
     let state = boundary.turn_state(turn.state)?;

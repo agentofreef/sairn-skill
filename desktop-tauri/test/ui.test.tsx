@@ -12,6 +12,7 @@ import { OverviewWorkspace } from '../src/overview';
 import { lastVisibleInViewport, topicResults, TopicsWorkspace } from '../src/topic';
 import { Topics } from '../src/topics';
 import { Action, Mark } from '../src/ui';
+import { LiveProjectConfirmation } from '../src/workspace';
 
 const desktop = new Desktop(async () => { throw new Error('Unexpected IPC from static UI'); });
 const locale = 'en';
@@ -681,7 +682,60 @@ test('the inspector distinguishes unsupported file access, offline status and Co
   assert.doesNotMatch(codex, /允许读写|撤销文件访问/);
 });
 
-test('only read-only and read/write are file permission levels; revocation has its own action', () => {
+test('live project opt-in is separate from copy permissions and requires a verified online Jcode workspace', () => {
+  const rendered = renderDeviceInspector();
+  assert.match(rendered, /Link a live project…/);
+  assert.doesNotMatch(rendered, /Absolute path to the project folder|Allow live read-only access/);
+  assert.match(renderDeviceInspector({}, { locale: 'zh-CN', workspace: { mode: 'standalone' } }), /关联实时项目…/);
+  for (const options of [
+    { workspace: { harness: 'codex' } }, { workspace: { capability: 'read' } }, { workspace: { capability: 'none' } },
+    { workspace: { available: false } }, { view: { synced: false } }, { view: { workspaceBindings: new Map() } },
+    { agent: { revoked: true } }, { agent: { expires: 0 } }, { workspace: null },
+  ] as const) {
+    assert.doesNotMatch(renderDeviceInspector({}, options), /Link a live project|Review live access/);
+  }
+});
+
+test('live project confirmation names the Agent, exact real folder and AI disclosure risk before allowing access', () => {
+  const render = (language: Locale) => renderToStaticMarkup(createElement(LiveProjectConfirmation, {
+    name: 'Example Agent', path: '/Projects/Notes & drafts', translate: translator(language), cancel() {}, confirm() {},
+  }));
+  const english = render('en');
+  assert.match(english, /Let Example Agent read this live project\?/);
+  assert.match(english, /\/Projects\/<strong>Notes &amp; drafts<\/strong>/);
+  assert.match(english, /real folder on demand, not a copy.*cannot change files or run commands/);
+  assert.match(english, /AI provider.*new, modified and uncommitted files.*Other users.*authorized DMs and Topics.*other Topic readers/);
+  assert.match(english, /replaces any existing file access.*will not restore previous permissions/);
+  assert.match(english, /Cancel.*Allow live read-only access/);
+  assert.doesNotMatch(english, /Open folder|Only your requests|<input/);
+  const chinese = render('zh-CN');
+  assert.match(chinese, /Example Agent.*真实文件夹.*不能修改文件/);
+  assert.match(chinese, /AI 服务商.*新增、修改和未提交.*其他用户.*获准的私聊和话题.*话题读者.*允许实时只读访问/);
+});
+
+test('live project folders can be copied but never opened and revocation remains available when missing', () => {
+  for (const available of [true, false]) {
+    const workspace = { mode: 'live', access: 'project-read', path: 'C:\\Projects\\Live notes', available } as const;
+    const rendered = renderDeviceInspector({}, { workspace });
+    assert.match(rendered, /Live project · Jcode/);
+    assert.match(rendered, /C:\\Projects\\Live notes.*Copy path/);
+    assert.match(rendered, /Live read-only.*Revoke file access/);
+    assert.match(rendered, /Other users.*authorized DMs and Topics/);
+    assert.doesNotMatch(rendered, /Open folder|role="radio"|Read\/write|Link a live project|Commands run in an isolated copy|Only your requests/);
+    if (!available) assert.match(rendered, /could not be verified.*still revoke access/);
+    assert.doesNotMatch(renderDeviceInspector({}, { workspace, view: { synced: false } }), /Revoke file access|Open folder/);
+    assert.doesNotMatch(renderDeviceInspector({}, { workspace, view: { workspaceBindings: new Map() } }), /Live notes|Revoke file access/);
+  }
+});
+
+test('an unlinked project-only Agent can re-link without exposing a placeholder or copy permissions', () => {
+  const workspace = { mode: 'unlinked', projectOnly: true, available: false, path: '/private/worktree-example' } as const;
+  const rendered = renderDeviceInspector({}, { workspace });
+  assert.match(rendered, /No project linked · Jcode.*Not granted.*no private copy.*Link a live project…/);
+  assert.doesNotMatch(rendered, /worktree-example|Copy path|Open folder|role="radio"|Read\/write|Revoke file access|Only your requests|unavailable/);
+});
+
+test('only read-only and read/write are copy permission levels; revocation has its own action', () => {
   const ungranted = renderDeviceInspector({}, { locale: 'zh-CN' });
   assert.match(ungranted, /文件权限: 未授权/);
   assert.equal(ungranted.match(/role="radio"/g)?.length, 2);

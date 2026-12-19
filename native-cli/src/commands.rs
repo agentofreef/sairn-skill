@@ -284,13 +284,13 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent workspace",
         "",
-        "repo=DIR folder=DIR current-project workspace-read workspace-full harness=jcode|codex",
+        "repo=DIR folder=DIR current-project workspace-read workspace-full project-read=DIR harness=jcode|codex",
         Action::Workspace,
     ),
     command(
         "agent create",
         "",
-        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR folder=DIR baseline=BRANCH workspace-read workspace-full harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
+        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR folder=DIR baseline=BRANCH workspace-read workspace-full project-read=DIR harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
         Action::CreateAgent,
     ),
     command(
@@ -328,7 +328,7 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent access",
         "",
-        "id=SLUG mode=workspace-read|workspace-full revoke state-dir=DIR",
+        "id=SLUG mode=workspace-read|workspace-full project-read=DIR revoke state-dir=DIR",
         Action::ManagedAgent(ACCESS_AGENT),
     ),
     managed_agent("agent runtime pause", PAUSE_AGENT),
@@ -581,7 +581,7 @@ fn help(group: &str) -> Reply {
                 "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure in Desktop: Overview → Model configuration → Get model list; select a model and save. Testing is a separate action."
             }
             Action::OperatorRead("/local/v1/runtime") => {
-                "No bearer is sent. In raw JSON, legacy workspaceAccess 'read-only' means NO file access. Only workspace-read and workspace-full grant file access."
+                "No bearer is sent. In raw JSON, legacy workspaceAccess 'read-only' means NO file access. workspace-read and workspace-full apply to the owner's worktree requests. project-read allows live reads for admitted Human questions, including other people's."
             }
             Action::OperatorRead(_) => "No bearer is sent.",
             Action::Get(AGENT_CONNECTIONS) => {
@@ -589,7 +589,7 @@ fn help(group: &str) -> Reply {
             }
             Action::Get(HUMAN_INBOX) => "Explicit tokens and Agent-only mode are not supported.",
             Action::Workspace => {
-                "Use --current-project only when the owner means this project. For project_source=git, pass project_root to agent create --repo (committed files). For project_source=folder, confirm a one-time snapshot of this exact directory before using --folder (no sync). Without a selection, no project is linked. Registration adds Agent.md if missing. Preview does not import files, verify commits, sign in or grant access."
+                "Use --current-project only to identify a source for a copy. For project_source=git, pass project_root to agent create --repo (committed files). For project_source=folder, confirm a one-time snapshot of this exact directory before using --folder (no sync). Only --project-read DIR selects project_source=live. Without a selection, no project is linked. Preview does not import files, verify commits, sign in or grant access."
             }
             Action::CreateAgent => workspace::HELP,
             Action::ManagedAgent(ACCESS_AGENT) => workspace::CHANGE_HELP,
@@ -621,6 +621,16 @@ fn help(group: &str) -> Reply {
         }
         if matches!(spec.action, Action::Workspace | Action::CreateAgent) {
             let _ = writeln!(text, "\n{}", workspace::ACCESS_HELP);
+        }
+        if matches!(
+            spec.action,
+            Action::Workspace | Action::CreateAgent | Action::ManagedAgent(ACCESS_AGENT)
+        ) {
+            let _ = writeln!(
+                text,
+                "\n--project-read DIR (Jcode only)\n{}",
+                workspace::PROJECT_READ
+            );
         }
         if matches!(
             spec.action,
@@ -771,6 +781,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     let mut enrollment = None;
     let mut join_kind = None;
     let mut stdin_scope = None;
+    let project_requested = ["repo", "folder", "project-read"]
+        .into_iter()
+        .any(|option| options.contains_key(option));
     let mut call = match spec.action {
         Action::Social(_) => social::call(spec.name, &operands, &options)?,
         Action::Artifact(_) => artifact::call(spec.name, &operands, &options)?,
@@ -803,11 +816,12 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             call
         }
         Action::CreateAgent => {
-            let project = options.contains_key("repo") || options.contains_key("folder");
-            let plan = workspace::Plan::for_creation(&options)
-                .map_err(|error| error.registration("workspace_selection", project, None))?;
-            let fields = create_agent_options(&options, &plan)
-                .map_err(|error| error.registration("agent_configuration", project, None))?;
+            let plan = workspace::Plan::for_creation(&options).map_err(|error| {
+                error.registration("workspace_selection", project_requested, None)
+            })?;
+            let fields = create_agent_options(&options, &plan).map_err(|error| {
+                error.registration("agent_configuration", project_requested, None)
+            })?;
             enrollment = Some((plan, fields));
             let mut call = Call::new(Method::POST, CREATE_AGENT, Wire::Json);
             call.success_status = Some(StatusCode::OK);
@@ -869,11 +883,7 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
     };
     let registration = |error: Error, stage| {
         if matches!(spec.action, Action::CreateAgent) {
-            error.registration(
-                stage,
-                options.contains_key("repo") || options.contains_key("folder"),
-                None,
-            )
+            error.registration(stage, project_requested, None)
         } else {
             error
         }
@@ -966,6 +976,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
             }
             if matches!(spec.action, Action::ManagedAgent(_)) {
                 verified_owner(&mut daemon, &scope).await?;
+                if !style.json && options.contains_key("project-read") {
+                    eprintln!("{}", workspace::PROJECT_READ);
+                }
             }
             let mut reply = if let Some((plan, mut fields)) = enrollment {
                 let version = info["version"].as_str();
@@ -979,16 +992,21 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                     }
                 }
                 let mut snapshot = None;
-                if let Some(workspace::Project::Git(root)) = &plan.project {
-                    fields["repo"] = json!(root);
-                } else {
-                    let owner = verified_owner(&mut daemon, &scope).await
-                        .map_err(|error| diagnostic(error, "verify_owner"))?;
-                    let repo = workspace::private_repository(&scope.base, &owner, &options, &directory, plan.project.as_ref().map(workspace::Project::root))
-                        .map_err(|error| diagnostic(error, "prepare_workspace"))?;
-                    snapshot = repo.snapshot;
-                    fields["repo"] = json!(repo.path);
-                    fields["baseline"] = json!("main");
+                match &plan.project {
+                    Some(workspace::Project::Git(root)) => fields["repo"] = json!(root),
+                    Some(workspace::Project::Live(root)) => {
+                        fields["repo"] = json!(root);
+                        fields["baseline"] = json!("");
+                    }
+                    Some(workspace::Project::Folder(_)) | None => {
+                        let owner = verified_owner(&mut daemon, &scope).await
+                            .map_err(|error| diagnostic(error, "verify_owner"))?;
+                        let repo = workspace::private_repository(&scope.base, &owner, &options, &directory, plan.project.as_ref().map(workspace::Project::root))
+                            .map_err(|error| diagnostic(error, "prepare_workspace"))?;
+                        snapshot = repo.snapshot;
+                        fields["repo"] = json!(repo.path);
+                        fields["baseline"] = json!("main");
+                    }
                 }
                 call.body = json!({"options": fields}).to_string().into_bytes();
                 let result = daemon.request(&scope, call).await
@@ -1094,6 +1112,9 @@ fn managed_agent_call(route: &str, options: &Options<'_>) -> Result<Call> {
     let mut body = json!({"options": {"id": slug}});
     call.success_status = if route == ACCESS_AGENT {
         body["mode"] = json!(workspace::change_mode(options)?);
+        if let Some(directory) = options.get("project-read") {
+            body["projectRoot"] = json!(workspace::live_root(directory, options)?);
+        }
         Some(StatusCode::OK)
     } else {
         Some(StatusCode::NO_CONTENT)
@@ -1257,6 +1278,23 @@ fn create_agent_receipt(
             .as_str()
             .is_some_and(|id| prefixed_id(id, prefix))
     };
+    let workspace_confirmed = match &plan.project {
+        Some(workspace::Project::Live(root)) => {
+            value["baseline"] == "" && value["workspace"] == json!(root)
+        }
+        _ => {
+            value["baseline"]
+                .as_str()
+                .is_some_and(|refname| !refname.is_empty())
+                && (options.contains_key("repo") || value["baseline"] == "main")
+                && options.get("baseline").is_none_or(|branch| {
+                    value["baseline"] == branch.strip_prefix("refs/heads/").unwrap_or(branch)
+                })
+                && value["workspace"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path).is_absolute())
+        }
+    };
     if value["id"].as_str() != options.get("id").copied()
         || value["topic_id"].as_str() != options.get("topic-id").copied()
         || value["harness"] != plan.harness
@@ -1265,16 +1303,7 @@ fn create_agent_receipt(
         || options
             .get("connection-id")
             .is_some_and(|id| value["connection_id"] != *id)
-        || !value["baseline"]
-            .as_str()
-            .is_some_and(|refname| !refname.is_empty())
-        || !options.contains_key("repo") && value["baseline"] != "main"
-        || options.get("baseline").is_some_and(|branch| {
-            value["baseline"] != branch.strip_prefix("refs/heads/").unwrap_or(branch)
-        })
-        || !value["workspace"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).is_absolute())
+        || !workspace_confirmed
         || value["registered"] != true
         || value["subscribed"] != true
         || !value["agent_dm"].is_boolean()
