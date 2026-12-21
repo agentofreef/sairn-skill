@@ -20,6 +20,8 @@ mod management;
 mod project;
 #[path = "worker_impl/registry.rs"]
 mod registry;
+#[path = "worker_impl/repository.rs"]
+mod repository;
 #[path = "worker_impl/state.rs"]
 mod state;
 #[path = "worker_impl/turn.rs"]

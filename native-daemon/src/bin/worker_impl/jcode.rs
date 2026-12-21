@@ -44,6 +44,10 @@ impl ProviderSnapshot {
     pub(crate) fn fingerprint(&self) -> String {
         self.connection.fingerprint()
     }
+
+    pub(crate) fn repository_secrets<'token>(&'token self, token: &'token str) -> [&'token str; 2] {
+        [token, &self.connection.key]
+    }
 }
 
 pub(crate) fn prepare_provider(

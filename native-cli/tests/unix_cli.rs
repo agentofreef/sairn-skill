@@ -563,6 +563,10 @@ fn help_alias_matches_both_flags_without_executing_commands() {
             assert!(help.contains("--json"));
             assert!(!help.contains("--prompt"));
         }
+        if path == ["runtime", "status"] {
+            assert!(help.contains("githubLinked: true"), "{help}");
+            assert!(help.contains("hides the linked repository name"), "{help}");
+        }
         if path == ["agent", "access"]
             || path == ["runtime", "status"]
             || path == ["runtime", "bindings"]
@@ -931,8 +935,10 @@ fn runtime_status_requires_a_local_operator_and_uses_the_state_override() {
     peer.info();
     peer.request("GET", "/local/v1/runtime")
         .scope(Some(BASE), None);
-    let status =
-        json!({"status":"running","agents":[{"id":MANAGED_SLUG,"workspaceAccess":"read-only"}]});
+    let status = json!({"status":"running","agents":[
+        {"id":MANAGED_SLUG,"workspaceAccess":"read-only"},
+        {"id":"reader","workspaceAccess":"workspace-read","githubLinked":true}
+    ]});
     peer.json("200 OK", None, status.clone());
     peer.done();
     assert_eq!(stdout_json(child.wait_with_output().unwrap()), status);
@@ -946,6 +952,7 @@ fn runtime_status_requires_a_local_operator_and_uses_the_state_override() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("No file access authorized"));
+    assert!(text.contains("githubLinked"));
     assert!(!text.contains("read-only"));
 }
 
@@ -1267,6 +1274,12 @@ fn managed_agent_help_and_invalid_arguments_never_contact_daemon() {
         }
         if command == ["agent", "access"] {
             assert!(help.contains("--mode=workspace-read|workspace-full\n"));
+            assert!(help.contains("--git-history"));
+            assert!(help.contains("--github-public=OWNER/REPO"));
+            assert!(help.contains("--github-linked=OWNER/REPO"));
+            assert!(help.contains("github_linked"));
+            assert!(help.contains("integration.github.repository.read"));
+            assert!(help.contains("integration.github.pull_request.read"));
             assert!(help.contains("--revoke"));
             assert!(!help.contains("--mode=read-only"));
         }
@@ -1496,6 +1509,72 @@ fn jcode_receipt(fixture: &Fixture, access: &str) -> Value {
         "topic_id":MANAGED_TOPIC,"baseline":"main",
         "workspace":fixture.root.path().join("runtime/worktree-fixture"),"harness":"jcode",
         "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":false})
+}
+
+#[test]
+fn github_scopes_require_an_explicit_jcode_project_and_an_exact_receipt() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let project = fixture_project(&fixture);
+    let output = fixture
+        .command(&["agent", "create", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    for text in [
+        "--github-scopes",
+        "integration.github.repository.read",
+        "integration.github.pull_request.read",
+    ] {
+        assert!(help.contains(text), "{help}");
+    }
+    for flags in [
+        &["--github-scopes"][..],
+        &[
+            "--github-scopes",
+            "--harness=codex",
+            "--repo",
+            project.to_str().unwrap(),
+        ],
+        &["--git-history"],
+        &["--github-linked=Agent/Kit"],
+    ] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command.arg("--workspace-read").args(flags);
+        error_json(command.output().unwrap(), 2, "invalid_usage");
+    }
+    fixture.no_connection();
+    for (requested, confirmed) in [(true, true), (true, false), (false, true)] {
+        let mut command = fixture.command(CREATE_AGENT);
+        command.arg("--workspace-read").arg("--repo").arg(&project);
+        if requested {
+            command.arg("--github-scopes");
+        }
+        let (child, mut peer) = fixture.connect(&mut command);
+        peer.managed_info();
+        let request = peer.request("POST", "/local/v1/managed-agents/create");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["options"].get("githubScopes"),
+            requested.then_some(&json!(true))
+        );
+        for field in ["githubPublic", "githubLinked", "gitHistory"] {
+            assert!(body["options"].get(field).is_none());
+        }
+        let mut receipt = jcode_receipt(&fixture, "workspace-read");
+        if confirmed {
+            receipt["github_scopes"] = json!(true);
+        }
+        peer.json("200 OK", Some("human"), receipt);
+        peer.done();
+        let output = child.wait_with_output().unwrap();
+        if requested == confirmed {
+            assert_eq!(stdout_json(output)["github_scopes"], true);
+        } else {
+            error_json(output, 7, "request_unconfirmed");
+        }
+    }
+    fixture.no_connection();
 }
 
 #[test]
@@ -2869,6 +2948,105 @@ fn managed_agent_pause_and_resume_use_the_exact_saved_scope_and_socket() {
             assert!(output.status.success());
             assert!(output.stderr.is_empty());
             assert_eq!(output.stdout, b"OK\n");
+        }
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn repository_access_rejects_ambiguous_or_nonliteral_flags_before_ipc() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for flags in [
+        &["--git-history"][..],
+        &["--revoke", "--git-history"],
+        &["--revoke", "--github-public=Owner/Repo"],
+        &[
+            "--mode=workspace-read",
+            "--github-public=Owner/Repo",
+            "--github-linked=Owner/Repo",
+        ],
+        &[
+            "--mode=workspace-read",
+            "--github-linked=owner/repo",
+            "--github-linked=owner/repo",
+        ],
+        &[
+            "--mode=workspace-read",
+            "--github-public=https://github.com/owner/repo",
+        ],
+        &["--mode=workspace-full", "--github-linked=owner/%2e%2e"],
+        &["--mode=workspace-read", "--github-linked=owner/repo.git"],
+        &["--mode=workspace-read", "--github-public="],
+        &["--mode=workspace-read", "--github-scopes"],
+    ] {
+        let mut command = fixture.command(&["agent", "access", "--id", MANAGED_SLUG, "--json"]);
+        error_json(command.args(flags).output().unwrap(), 2, "invalid_usage");
+    }
+    fixture.no_connection();
+}
+
+#[test]
+fn repository_access_confirms_only_the_requested_grants() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for (mode, flag, field, receipt_field) in [
+        (
+            "workspace-read",
+            "--github-public",
+            "githubPublic",
+            "github_public",
+        ),
+        (
+            "workspace-full",
+            "--github-linked",
+            "githubLinked",
+            "github_linked",
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            "project-read",
+            "--github-public",
+            "githubPublic",
+            "github_public",
+        ),
+    ] {
+        let mut body =
+            json!({"options":{"id":MANAGED_SLUG},"mode":mode,"gitHistory":true,field:"Owner/Kit"});
+        let expected = json!({"id":MANAGED_SLUG,"workspace_access":mode,"git_history":true,receipt_field:"Owner/Kit"});
+        for response in [
+            expected.clone(),
+            json!({"id":MANAGED_SLUG,"workspace_access":mode,receipt_field:"Owner/Kit"}),
+            json!({"id":MANAGED_SLUG,"workspace_access":mode,"git_history":true,receipt_field:true}),
+            json!({"id":MANAGED_SLUG,"workspace_access":mode,"git_history":true,receipt_field:"Other/Kit"}),
+        ] {
+            let mut command = fixture.command(&["agent", "access", "--id", MANAGED_SLUG, "--json"]);
+            command.args(["--git-history", flag, "Owner/Kit"]);
+            if mode == "project-read" {
+                let project = fixture.root.path().join("live");
+                fs::create_dir_all(&project).unwrap();
+                command.arg("--project-read").arg(&project);
+                body["projectRoot"] = json!(project.canonicalize().unwrap());
+            } else {
+                command.args(["--mode", mode]);
+            }
+            let (child, mut peer) = fixture.connect(&mut command);
+            peer.managed_info();
+            peer.managed_owner(HUMAN);
+            let request = peer.request("POST", "/local/v1/managed-agents/access");
+            request.scope(Some(BASE), Some(("human", HUMAN)));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                body
+            );
+            peer.json("200 OK", Some("human"), response.clone());
+            peer.done();
+            let output = child.wait_with_output().unwrap();
+            if response == expected {
+                assert_eq!(stdout_json(output), expected);
+            } else {
+                error_json(output, 7, "request_unconfirmed");
+            }
         }
     }
     fixture.no_connection();

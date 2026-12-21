@@ -451,6 +451,9 @@ pub(crate) fn manage(
         }
         if record["workspaceRead"].as_bool().unwrap_or(false) != options.workspace_read
             || (record["workspaceFull"] == true) != options.workspace_full
+            || ["gitHistory", "githubPublic", "githubLinked"]
+                .iter()
+                .any(|field| record.get(field).is_some())
             || !matches!(
                 record["workspaceAccess"].as_str(),
                 None | Some("" | "read-only")
@@ -1450,11 +1453,33 @@ pub(super) mod tests {
         assert!(configs[0].get("workspaceAccess").is_none());
         assert!(configs[0].get("writeGrant").is_none());
         let state = State::open(&directory).unwrap();
-        state
-            .write(c"managed-calendar.enrollment.json", &configs[0])
-            .unwrap();
-        state.write(c"managed-agents.json", &json!([])).unwrap();
         for pending in [true, false] {
+            let store = |record: &Value| {
+                if pending {
+                    state.write(c"managed-agents.json", &json!([])).unwrap();
+                    state
+                        .write(c"managed-calendar.enrollment.json", record)
+                        .unwrap();
+                } else {
+                    state
+                        .write(c"managed-agents.json", &json!([record]))
+                        .unwrap();
+                }
+            };
+            for (field, grant) in [
+                ("gitHistory", json!(true)),
+                ("githubPublic", json!("Owner/Kit")),
+                ("githubLinked", json!("Owner/Kit")),
+            ] {
+                assert!(configs[0].get(field).is_none());
+                let mut changed = configs[0].clone();
+                changed[field] = grant;
+                store(&changed);
+                for action in ["prepare", "add"] {
+                    assert_eq!(full(action), Err(Enrollment(Rejection::AccessMismatch)));
+                }
+            }
+            store(&configs[0]);
             for action in ["prepare", "add"] {
                 for read in [true, false] {
                     assert_eq!(

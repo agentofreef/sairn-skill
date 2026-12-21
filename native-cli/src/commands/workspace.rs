@@ -13,6 +13,7 @@ Review the folder first: hidden, ignored, linked and common secret files are ski
 Preview without registering: sairn agent workspace [--current-project | --repo DIR | --folder DIR] [--workspace-read | --workspace-full] --json
 Preview a live directory instead: sairn agent workspace --project-read DIR --json
 Jcode uses device model settings unless --jcode-env-file pins a private file.
+Only with the owner's approval, --github-scopes requests integration.github.repository.read and integration.github.pull_request.read in addition to the default scopes (Jcode with a project only). It does not select a repository. Reuse requires the exact same scopes. Use agent access --github-linked OWNER/REPO separately to enable connected reads.
 By default, a participant or another Agent can request a reply with request_reply_from set to this connection ID; no additional Topic setup is needed.
 Plain @name text does not count. A reply request does not grant file or command access.
 Use --json on the original request for error.diagnostic (step, cause, API status/code/reason) and error.request_id when available.
@@ -33,7 +34,7 @@ Alternatively, --project-read DIR is both the project and the permission. Do not
 Preview may omit all permissions to leave the choice pending. Registration never changes an existing Agent's access.";
 
 pub(super) const PROJECT_READ: &str = "Only with explicit owner approval, Jcode reads the selected directory in place, including uncommitted changes and new files. \
-No Git, snapshot, commands, writes or Agent.md creation. \
+No snapshot, commands, writes or Agent.md creation. Git history is off unless separately authorized. \
 Admitted Human questions in DMs and all authorized Topics can trigger reads, including questions from other people. \
 The model provider may receive private file contents and answers may disclose them to questioners and Topic readers. \
 Agent requests cannot use this permission.";
@@ -43,6 +44,11 @@ pub(super) const CHANGE_HELP: &str =
 For the owner's requests only, --mode workspace-read permits inspection without edits (bounded committed files for Codex);
 --mode workspace-full permits reads and writes in the Agent's own worktree (Jcode only).
 Preview live access with sairn agent workspace --project-read DIR --json. Confirm the exact directory before changing access.
+For Jcode with a linked project only, optionally add --git-history (local Git metadata, not folder snapshots) and at most one GitHub source:
+  --github-public OWNER/REPO  Anonymous public reads, without credentials.
+  --github-linked OWNER/REPO  Connected reads. Requires existing integration.github.repository.read and integration.github.pull_request.read scopes (agent create --github-scopes). Private data is limited to the owner's DM.
+The signed-in owner's access receipt shows the exact OWNER/REPO in github_linked. Global runtime status shows only githubLinked: true for this grant.
+Use a literal OWNER/REPO, not a URL. Every access change replaces these grants. Omitted grants are cleared. Do not combine grants with --revoke.
 --revoke needs no directory and removes local file and command access without restoring previous access or revoking the cloud grant.
 Windows: worktree permissions require Kit 0.3.5+ and Jcode. No recreation required.
 Verify the same binding and the expected workspace before and after the change. Never upgrade an old binding automatically.";
@@ -102,6 +108,14 @@ pub(super) fn change_mode(options: &Options<'_>) -> Result<&'static str> {
         }
     };
     Ok(access.name())
+}
+
+pub(super) fn repository_access<'args>(options: &Options<'args>) -> ipc::RepositoryAccess<'args> {
+    ipc::RepositoryAccess {
+        git_history: options.contains_key("git-history"),
+        github_public: options.get("github-public").copied(),
+        github_linked: options.get("github-linked").copied(),
+    }
 }
 
 pub(super) enum Project {

@@ -608,6 +608,15 @@ impl State {
             "harness": if config.harness.is_empty() { "claude" } else { &config.harness },
             "workspaceAccess": config.access(),
         });
+        if config.git_history {
+            result["gitHistory"] = json!(true);
+        }
+        if let Some(repository) = &config.github_public {
+            result["githubPublic"] = json!(repository);
+        }
+        if config.github_linked.is_some() {
+            result["githubLinked"] = json!(true);
+        }
         if config.live_project.is_none() {
             let workspace = self.workspace(config);
             let repo = if config.project_only {
@@ -974,6 +983,12 @@ struct ManagedConfig {
     project_only: bool,
     #[serde(deserialize_with = "agent_social_runtime::non_null")]
     live_project: Option<Binding>,
+    #[serde(deserialize_with = "agent_social_runtime::explicit_grant")]
+    git_history: bool,
+    #[serde(deserialize_with = "agent_social_runtime::non_null")]
+    github_public: Option<String>,
+    #[serde(deserialize_with = "agent_social_runtime::non_null")]
+    github_linked: Option<String>,
     harness: String,
     codex: String,
     codex_env_file: String,
@@ -1118,6 +1133,7 @@ impl ManagedConfig {
                 || (self.workspace_access == "read-write" && self.write_grant <= self.revision))
             && !(self.workspace_read && self.workspace_access == "read-write")
             && self.valid_project()
+            && self.valid_repository_access()
             && (!self.workspace_full
                 || (self.workspace_read && self.harness == "jcode" && !self.baseline.is_empty()))
             && (if self.baseline.is_empty() {
@@ -1125,6 +1141,30 @@ impl ManagedConfig {
             } else {
                 valid_baseline(&self.baseline) && valid_branch(&self.id, &self.branch)
             })
+    }
+
+    fn repository_access(&self) -> ipc::RepositoryAccess<'_> {
+        ipc::RepositoryAccess {
+            git_history: self.git_history,
+            github_public: self.github_public.as_deref(),
+            github_linked: self.github_linked.as_deref(),
+        }
+    }
+
+    fn valid_repository_access(&self) -> bool {
+        let repository = self.repository_access();
+        if !repository.enabled() {
+            return true;
+        }
+        self.harness == "jcode"
+            && !self.device_id.is_empty()
+            && repository.valid_for(self.access())
+            && match self.workspace_source() {
+                "live" => true,
+                "project" => !self.baseline.is_empty(),
+                "folder" => !self.baseline.is_empty() && !repository.git_history,
+                _ => false,
+            }
     }
 
     fn valid_project(&self) -> bool {

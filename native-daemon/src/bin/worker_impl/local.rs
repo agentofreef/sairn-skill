@@ -25,16 +25,13 @@ use std::{
     os::unix::fs::DirBuilderExt,
 };
 
-#[cfg(unix)]
-pub(crate) type HarnessState = PathBuf;
-
-#[cfg(windows)]
 pub(crate) struct HarnessState {
     path: PathBuf,
+    #[cfg(windows)]
     _directory: PrivateDir,
+    _scratch: Option<tempfile::TempDir>,
 }
 
-#[cfg(windows)]
 impl std::ops::Deref for HarnessState {
     type Target = Path;
 
@@ -226,6 +223,18 @@ impl Local {
         fingerprint(&json!(scope))
     }
 
+    pub(crate) fn isolated_harness_state(&self) -> io::Result<HarnessState> {
+        let scratch = tempfile::tempdir_in(&self.directory)?;
+        let path = scratch.path().join("private");
+        agent_social_local_ipc::private_dir(&path, true)?;
+        Ok(HarnessState {
+            #[cfg(windows)]
+            _directory: hold_private_dir(&path)?,
+            path,
+            _scratch: Some(scratch),
+        })
+    }
+
     pub(crate) fn harness_state(&self, scope: &str) -> io::Result<HarnessState> {
         if scope.len() != 64
             || !scope
@@ -253,7 +262,10 @@ impl Local {
             }
         }
         #[cfg(unix)]
-        return Ok(scope_path);
+        return Ok(HarnessState {
+            path: scope_path,
+            _scratch: None,
+        });
         #[cfg(windows)]
         {
             use std::ffi::OsStr;
@@ -273,6 +285,7 @@ impl Local {
             Ok(HarnessState {
                 _directory: hold_private_dir(&scope_path)?,
                 path: scope_path,
+                _scratch: None,
             })
         }
     }
@@ -367,6 +380,22 @@ mod tests {
             .write(c"managed-agents.json", &json!([record]))
             .unwrap();
         Local::claim(directory, BASE, AGENT).unwrap()
+    }
+
+    #[test]
+    fn linked_repository_session_cleanup_does_not_remove_ordinary_state() {
+        let directory = crate::state::private_dir();
+        let secrets = crate::state::private_dir();
+        let local = fixture(directory.path(), secrets.path());
+        let ordinary = local.harness_state(&"a".repeat(64)).unwrap();
+        let linked = local.isolated_harness_state().unwrap();
+        let path = linked.to_path_buf();
+        assert!(path.starts_with(&local.directory));
+        agent_social_local_ipc::private_dir(&path, false).unwrap();
+        std::fs::write(path.join("session.json"), b"private turn").unwrap();
+        drop(linked);
+        assert!(!path.try_exists().unwrap());
+        assert!(ordinary.is_dir());
     }
 
     #[test]

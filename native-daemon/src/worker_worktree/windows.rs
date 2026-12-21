@@ -240,6 +240,10 @@ fn link_contents(file: &GuardedFile) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(super) fn read_git_link(path: &Path) -> io::Result<Vec<u8>> {
+    link_contents(&open_regular(path)?)
+}
+
 fn link_target(base: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let path = git_path(data)?;
     if path.is_absolute() {

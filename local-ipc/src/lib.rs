@@ -308,6 +308,82 @@ pub fn folder_repo_key(base: &str, owner: &str, topic: &str, slug: &str) -> Stri
     format!("folder-{}", standalone_repo_key(base, owner, topic, slug))
 }
 
+pub fn valid_github_repository(repository: &str) -> bool {
+    let Some((owner, name)) = repository.split_once('/') else {
+        return false;
+    };
+    (1..=39).contains(&owner.len())
+        && owner
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && (1..=100).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.to_ascii_lowercase().ends_with(".git")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+pub struct RepositoryAccess<'a> {
+    pub git_history: bool,
+    pub github_public: Option<&'a str>,
+    pub github_linked: Option<&'a str>,
+}
+
+impl RepositoryAccess<'_> {
+    pub fn enabled(&self) -> bool {
+        self.git_history || self.github_public.is_some() || self.github_linked.is_some()
+    }
+
+    pub fn valid_for(&self, mode: &str) -> bool {
+        !self.enabled()
+            || matches!(mode, "workspace-read" | "workspace-full" | "project-read")
+                && !(self.github_public.is_some() && self.github_linked.is_some())
+                && self
+                    .github_public
+                    .or(self.github_linked)
+                    .is_none_or(valid_github_repository)
+    }
+
+    pub fn replace_in(&self, target: &mut serde_json::Value) -> bool {
+        use serde_json::Value;
+        let fields = target
+            .as_object_mut()
+            .expect("repository access requires an object");
+        let mut changed = false;
+        for (name, value) in [
+            ("gitHistory", self.git_history.then_some(Value::Bool(true))),
+            ("githubPublic", self.github_public.map(Value::from)),
+            ("githubLinked", self.github_linked.map(Value::from)),
+        ] {
+            if fields.get(name) != value.as_ref() {
+                changed = true;
+                if let Some(value) = value {
+                    fields.insert(name.into(), value);
+                } else {
+                    fields.remove(name);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn receipt(&self, id: &str, mode: &str) -> serde_json::Value {
+        use serde_json::json;
+        let mut result = json!({"id":id,"workspace_access":mode});
+        if self.git_history {
+            result["git_history"] = json!(true);
+        }
+        if let Some(repository) = self.github_public {
+            result["github_public"] = json!(repository);
+        }
+        if let Some(repository) = self.github_linked {
+            result["github_linked"] = json!(repository);
+        }
+        result
+    }
+}
+
 pub fn actor_kind(token: &str) -> Option<&'static str> {
     let (kind, suffix) = if let Some(suffix) = token.strip_prefix("as_h_") {
         ("human", suffix)
@@ -514,6 +590,15 @@ pub struct Sessions {
     directory: PathBuf,
 }
 
+#[derive(Debug)]
+pub struct SessionLock(fs::File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub struct SessionRevision(Option<[u8; 32]>, u64);
 
@@ -530,7 +615,7 @@ impl Sessions {
         Self { directory }
     }
 
-    pub fn try_hold(&self, base: &str) -> io::Result<fs::File> {
+    pub fn try_hold(&self, base: &str) -> io::Result<SessionLock> {
         let directory = private_dir_metadata(&self.directory, false)?;
         self.lock_with_mode(&self.path(base), &directory, true)
     }
@@ -601,7 +686,7 @@ impl Sessions {
         }
     }
 
-    fn lock(&self, path: &Path, directory: &PrivateDirectory) -> io::Result<fs::File> {
+    fn lock(&self, path: &Path, directory: &PrivateDirectory) -> io::Result<SessionLock> {
         self.lock_with_mode(path, directory, false)
     }
 
@@ -611,7 +696,7 @@ impl Sessions {
         path: &Path,
         directory: &PrivateDirectory,
         nonblocking: bool,
-    ) -> io::Result<fs::File> {
+    ) -> io::Result<SessionLock> {
         fn private_lock(info: &fs::Metadata) -> bool {
             info.is_file() && private(info) && info.nlink() == 1
         }
@@ -642,6 +727,7 @@ impl Sessions {
                 return Err(error);
             }
         }
+        let guard = SessionLock(file);
         let current_directory = private_dir_metadata(&self.directory, false)?;
         let current = path.symlink_metadata()?;
         if !private_lock(&current)
@@ -651,7 +737,7 @@ impl Sessions {
         {
             return Err(unsafe_lock());
         }
-        Ok(file)
+        Ok(guard)
     }
 
     #[cfg(windows)]
@@ -660,8 +746,10 @@ impl Sessions {
         path: &Path,
         directory: &PrivateDirectory,
         nonblocking: bool,
-    ) -> io::Result<fs::File> {
-        directory.lock(&path.with_extension("lock"), nonblocking)
+    ) -> io::Result<SessionLock> {
+        directory
+            .lock(&path.with_extension("lock"), nonblocking)
+            .map(SessionLock)
     }
 
     pub fn write(&self, base: &str, session: &Session) -> io::Result<()> {
@@ -835,6 +923,23 @@ mod tests {
 
         fs::write(path, b"{")?;
         assert!(sessions.inspect(DEFAULT_API).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_lock_ends_with_the_guard_even_when_a_child_inherits_the_descriptor() -> io::Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let sessions = Sessions::at(temporary.path().join("sessions"));
+        private_dir(&sessions.directory, true)?;
+        let guard = sessions.try_hold(DEFAULT_API)?;
+        let _inherited = guard.0.try_clone()?;
+        assert_eq!(
+            sessions.try_hold(DEFAULT_API).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        let _next = sessions.try_hold(DEFAULT_API)?;
         Ok(())
     }
 

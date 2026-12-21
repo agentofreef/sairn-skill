@@ -62,6 +62,12 @@ struct AccessTarget {
     id: String,
     connection_id: String,
     expected_revision: u64,
+    #[serde(default, deserialize_with = "agent_social_runtime::explicit_grant")]
+    git_history: bool,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    github_public: Option<String>,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    github_linked: Option<String>,
 }
 
 fn non_null_expected<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Value>, D::Error> {
@@ -153,7 +159,13 @@ pub(crate) fn access(
     let full = mode == "workspace-full";
     let read = full || mode == "workspace-read";
     let target: AccessTarget = serde_json::from_str(target).map_err(|_| SetError::Invalid)?;
+    let repository = agent_social_local_ipc::RepositoryAccess {
+        git_history: target.git_history,
+        github_public: target.github_public.as_deref(),
+        github_linked: target.github_linked.as_deref(),
+    };
     if !registry::valid_alias(&target.id, 40)
+        || !repository.valid_for(mode)
         || !registry::valid_id(&target.connection_id, "agtc_")
         || !registry::valid_id(owner, "usr_")
         || registry::worker_base(base).as_deref() != Some(base)
@@ -209,29 +221,16 @@ pub(crate) fn access(
     let project = project_root
         .map(|root| capture_project(root, directory))
         .transpose()?;
-    if (read && config["workspaceRead"] != true) || (full && config["workspaceFull"] != true) {
-        let repo = Path::new(config["repo"].as_str().ok_or(SetError::State)?);
-        let checkout = directory.join(format!("worktree-{}", target.id));
-        let unavailable =
-            SetError::Enrollment(agent_social_runtime::EnrollmentRejection::WorktreeUnavailable);
-        if worker_worktree::verify_checkout_links(repo, &checkout).is_err() {
-            return Err(unavailable);
-        }
-        worker_worktree::verify_enrollment_checkout(
-            repo,
-            config["baseline"].as_str().ok_or(SetError::State)?,
-            &checkout,
-            config["branch"].as_str().ok_or(SetError::State)?,
-            worker_worktree::EnrollmentState::Registered,
-        )
-        .map_err(|_| unavailable)?;
-    }
+    let repository_changed = repository.replace_in(config);
+    let verify_checkout = (read && (config["workspaceRead"] != true || repository.enabled()))
+        || (full && config["workspaceFull"] != true);
     let binding = json!(project);
     let direct_repo = (config["projectOnly"] == true).then(|| match &project {
         Some(project) => json!(project.root),
         None => json!(registry::unlinked_workspace(directory, &target.id)),
     });
-    let changed = read != (config["workspaceRead"] == true)
+    let changed = repository_changed
+        || read != (config["workspaceRead"] == true)
         || full != (config["workspaceFull"] == true)
         || config["liveProject"] != binding
         || direct_repo
@@ -263,6 +262,22 @@ pub(crate) fn access(
     }
     if let Some(project) = &project {
         verify_project(project, directory, &configs)?;
+    } else if verify_checkout {
+        let config = &configs[position];
+        let repo = Path::new(config["repo"].as_str().ok_or(SetError::State)?);
+        let checkout = directory.join(format!("worktree-{}", target.id));
+        let unavailable = SetError::Enrollment(EnrollmentRejection::WorktreeUnavailable);
+        if worker_worktree::verify_checkout_links(repo, &checkout).is_err() {
+            return Err(unavailable);
+        }
+        worker_worktree::verify_enrollment_checkout(
+            repo,
+            config["baseline"].as_str().ok_or(SetError::State)?,
+            &checkout,
+            config["branch"].as_str().ok_or(SetError::State)?,
+            worker_worktree::EnrollmentState::Registered,
+        )
+        .map_err(|_| unavailable)?;
     }
     if changed {
         if !state
@@ -274,7 +289,7 @@ pub(crate) fn access(
     } else {
         state.sync_directory().map_err(|_| SetError::State)?;
     }
-    Ok(json!({"id":target.id,"workspace_access":mode}))
+    Ok(repository.receipt(&target.id, mode))
 }
 
 pub(crate) fn set(
@@ -460,6 +475,146 @@ mod tests {
     #[cfg(unix)]
     fn access_target(revision: u64) -> Value {
         json!({"id":"example","connectionId":CONNECTION,"expectedRevision":revision})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_access_replaces_revisioned_grants_and_confirms_runtime_status() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let mut original = worktree_binding(&state, "jcode");
+        let repo = super::super::state::private_dir();
+        super::super::enroll::tests::committed_repo(repo.path());
+        let checkout = directory.path().join("worktree-example");
+        worker_worktree::prepare(
+            repo.path(),
+            "main",
+            &checkout,
+            "agent-social/example-binding",
+        )
+        .unwrap();
+        original["repo"] = json!(repo.path());
+        state
+            .write(c"managed-agents.json", &json!([original]))
+            .unwrap();
+        let change = |revision, mode: &str, extras: Value| {
+            let mut options = access_target(revision);
+            options
+                .as_object_mut()
+                .unwrap()
+                .extend(extras.as_object().unwrap().clone());
+            let request = json!({"action":"access","options":options,"mode":mode,
+                "publishBefore":Utc::now() + chrono::TimeDelta::minutes(1)});
+            super::super::enroll::manage(
+                directory.path(),
+                BASE,
+                OWNER,
+                &serde_json::to_vec(&request).unwrap(),
+            )
+        };
+        let check = |revision, extras: Value| {
+            let saved = load(&state).unwrap().remove(0);
+            let inventory = registry::roster(directory.path()).unwrap();
+            let status = &inventory["runtime"]["agents"][0];
+            assert_eq!(saved["revision"], revision);
+            for field in ["gitHistory", "githubPublic", "githubLinked"] {
+                assert_eq!(saved.get(field), extras.get(field), "{field}");
+            }
+            for field in ["gitHistory", "githubPublic"] {
+                assert_eq!(status.get(field), extras.get(field), "{field}");
+            }
+            if let Some(repository) = extras["githubLinked"].as_str() {
+                assert_eq!(status["githubLinked"], true);
+                assert!(!inventory["runtime"].to_string().contains(repository));
+            } else {
+                assert!(status.get("githubLinked").is_none());
+            }
+            assert_eq!(saved["futureMetadata"], original["futureMetadata"]);
+        };
+        let public = json!({"gitHistory":true,"githubPublic":"Owner/Kit"});
+        let linked = json!({"githubLinked":"Other/Repo"});
+        check(4, json!({}));
+        assert_eq!(
+            change(4, "workspace-read", public.clone()).unwrap(),
+            json!({"id":"example","workspace_access":"workspace-read","git_history":true,"github_public":"Owner/Kit"})
+        );
+        assert!(change(5, "workspace-read", public.clone()).is_ok());
+        assert_eq!(
+            change(4, "workspace-read", linked.clone()),
+            Err(SetError::Changed)
+        );
+        for invalid in [
+            json!({"gitHistory":false}),
+            json!({"gitHistory":null}),
+            json!({"gitHistory":"true"}),
+            json!({"githubPublic":null}),
+            json!({"githubLinked":""}),
+            json!({"githubPublic":"Owner/../Kit"}),
+            json!({"githubPublic":"Owner/Kit","githubLinked":"Owner/Kit"}),
+        ] {
+            assert_eq!(change(5, "workspace-read", invalid), Err(SetError::Invalid));
+        }
+        assert_eq!(
+            change(5, "read-only", public.clone()),
+            Err(SetError::Invalid)
+        );
+        check(5, public.clone());
+        assert_eq!(
+            change(5, "workspace-full", linked.clone()).unwrap(),
+            json!({"id":"example","workspace_access":"workspace-full","github_linked":"Other/Repo"})
+        );
+        check(6, linked);
+        assert!(change(6, "workspace-full", json!({})).is_ok());
+        check(7, json!({}));
+        assert!(change(7, "workspace-full", public.clone()).is_ok());
+        check(8, public);
+        assert!(change(8, "read-only", json!({})).is_ok());
+        check(9, json!({}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_access_rejects_codex_legacy_and_standalone_without_writes() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let codex = worktree_binding(&state, "codex");
+        let mut legacy = worktree_binding(&state, "jcode");
+        let mut standalone = legacy.clone();
+        let key = agent_social_local_ipc::standalone_repo_key(
+            BASE,
+            OWNER,
+            standalone["topicId"].as_str().unwrap(),
+            "example",
+        );
+        standalone["repo"] = json!(directory.path().join("agent-repositories").join(key));
+        legacy["baseline"] = json!("");
+        legacy["branch"] = json!("");
+        for original in [codex, standalone, legacy] {
+            state
+                .write(c"managed-agents.json", &json!([original]))
+                .unwrap();
+            for (key, value) in [
+                ("gitHistory", json!(true)),
+                ("githubPublic", json!("Owner/Kit")),
+                ("githubLinked", json!("Owner/Kit")),
+            ] {
+                let mut target = access_target(4);
+                target[key] = value;
+                assert_eq!(
+                    access(
+                        directory.path(),
+                        BASE,
+                        OWNER,
+                        &target.to_string(),
+                        "workspace-read",
+                        None,
+                        Utc::now() + chrono::TimeDelta::minutes(1)
+                    ),
+                    Err(SetError::Invalid)
+                );
+            }
+            assert_eq!(load(&state).unwrap(), [original]);
+        }
     }
 
     #[cfg(unix)]
@@ -669,11 +824,16 @@ mod tests {
         let project = temp.path().canonicalize().unwrap().join("project");
         fs::create_dir(&project).unwrap();
         let change = |revision, mode, root: Option<&Path>| {
+            let mut target = access_target(revision);
+            if root.is_some() {
+                target["gitHistory"] = json!(true);
+                target["githubLinked"] = json!("Owner/Live");
+            }
             access(
                 directory.path(),
                 BASE,
                 OWNER,
-                &access_target(revision).to_string(),
+                &target.to_string(),
                 mode,
                 root,
                 Utc::now() + chrono::TimeDelta::minutes(1),
@@ -685,10 +845,12 @@ mod tests {
                 ["workspace"]
                 .clone()
         };
-        let receipt = json!({"id":"example","workspace_access":"project-read"});
+        let receipt = json!({"id":"example","workspace_access":"project-read","git_history":true,"github_linked":"Owner/Live"});
         assert_eq!(grant(4).unwrap(), receipt);
         let mut expected = original;
         expected["workspaceRead"] = json!(false);
+        expected["gitHistory"] = json!(true);
+        expected["githubLinked"] = json!("Owner/Live");
         expected.as_object_mut().unwrap().remove("workspaceFull");
         expected["liveProject"] = json!(Binding::capture(&project, directory.path()).unwrap());
         expected["revision"] = json!(5);
@@ -699,6 +861,16 @@ mod tests {
         assert_eq!(workspace["path"], json!(project));
         assert_eq!(workspace["available"], true);
         assert!(workspace.get("projectOnly").is_none());
+        let other = registry::roster_for(
+            directory.path(),
+            Some((BASE, "usr_05050505050505050505050505050505")),
+        )
+        .unwrap();
+        assert!(other["entries"][0].get("workspace").is_none());
+        let runtime = &other["runtime"];
+        assert_eq!(runtime["agents"][0]["githubLinked"], true);
+        assert!(!runtime.to_string().contains("Owner/Live"));
+        assert!(!runtime.to_string().contains(project.to_str().unwrap()));
         assert_eq!(change(4, "read-only", None), Err(SetError::Changed));
         assert_eq!(grant(5).unwrap(), receipt);
         assert_eq!(load(&state).unwrap(), [expected.clone()]);
@@ -721,6 +893,8 @@ mod tests {
             "read-only"
         );
         expected.as_object_mut().unwrap().remove("liveProject");
+        expected.as_object_mut().unwrap().remove("gitHistory");
+        expected.as_object_mut().unwrap().remove("githubLinked");
         expected["revision"] = json!(7);
         assert_eq!(load(&state).unwrap(), [expected]);
         assert!(!directory.path().join("worktree-example").exists());

@@ -30,6 +30,12 @@ use std::{
 
 #[path = "worker_worktree/guide.rs"]
 pub(crate) mod guide;
+#[path = "worker_worktree/history.rs"]
+mod history;
+pub(crate) use history::{contains_credentials, recent_history};
+#[cfg(test)]
+#[path = "worker_worktree/history_tests.rs"]
+pub(crate) mod history_tests;
 #[cfg(windows)]
 #[path = "worker_worktree/windows.rs"]
 mod windows;

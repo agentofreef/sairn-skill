@@ -14,6 +14,10 @@ const LAUNCH_SCOPES: [&str; 5] = [
     "message.send",
     "topic.read",
 ];
+const GITHUB_SCOPES: [&str; 2] = [
+    "integration.github.repository.read",
+    "integration.github.pull_request.read",
+];
 const INBOX_TYPES: [&str; 2] = ["topic.message.created", "dm.agent.message.created"];
 
 pub(super) fn rejection(reason: EnrollmentRejection) -> Failure {
@@ -75,6 +79,12 @@ struct AccessRequest {
     mode: String,
     #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
     project_root: Option<PathBuf>,
+    #[serde(default, deserialize_with = "agent_social_runtime::explicit_grant")]
+    git_history: bool,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    github_public: Option<String>,
+    #[serde(default, deserialize_with = "agent_social_runtime::non_null")]
+    github_linked: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +133,21 @@ struct EnrollmentOptions {
         skip_serializing_if = "std::ops::Not::not"
     )]
     project_read: bool,
+    #[serde(
+        deserialize_with = "agent_social_runtime::explicit_grant",
+        skip_serializing
+    )]
+    github_scopes: bool,
+}
+
+impl EnrollmentOptions {
+    fn launch_scopes(&self) -> Vec<&'static str> {
+        let mut scopes = LAUNCH_SCOPES.to_vec();
+        if self.github_scopes {
+            scopes.extend(GITHUB_SCOPES);
+        }
+        scopes
+    }
 }
 
 #[derive(Deserialize)]
@@ -315,6 +340,7 @@ impl Agents {
         }
         if options.workspace_full
             || options.project_read
+            || options.github_scopes
             || (options.connection_id.is_empty() && !options.device_id.is_empty())
         {
             return Err(invalid());
@@ -388,7 +414,13 @@ impl Agents {
                 expected_revision,
             } => (id, Some((connection_id, expected_revision))),
         };
+        let repository = ipc::RepositoryAccess {
+            git_history: request.git_history,
+            github_public: request.github_public.as_deref(),
+            github_linked: request.github_linked.as_deref(),
+        };
         if !valid_alias(&alias)
+            || !repository.valid_for(&request.mode)
             || expected
                 .as_ref()
                 .is_some_and(|(connection, _)| !valid_id(connection, "agtc_"))
@@ -438,6 +470,7 @@ impl Agents {
             if !valid_id(&binding.device_id, "dev_")
                 || !valid_id(&binding.topic_id, "topic_")
                 || grant.topic_id != binding.topic_id
+                || (repository.github_linked.is_some() && !grant.has_scopes(&GITHUB_SCOPES))
                 || grant
                     .device
                     .is_none_or(|device| device.id != binding.device_id)
@@ -450,6 +483,7 @@ impl Agents {
         .map_err(|_| unconfirmed())??;
         let mut payload = json!({"action":"access", "mode":request.mode, "publishBefore":publish_before,
             "options":{"id":alias,"connectionId":binding.connection_id,"expectedRevision":binding.revision}});
+        repository.replace_in(&mut payload["options"]);
         if let Some(root) = request.project_root {
             payload["projectRoot"] = json!(root);
         }
@@ -465,7 +499,7 @@ impl Agents {
                 StatusCode::NOT_FOUND if expected.is_some() => changed(),
                 _ => failure,
             })?;
-        let receipt = json!({"id":alias, "workspace_access":request.mode});
+        let receipt = repository.receipt(&alias, &request.mode);
         if result != receipt {
             return Err(unconfirmed());
         }
@@ -531,6 +565,9 @@ impl Agents {
             options.project_read,
         )
         .map_err(rejection)?;
+        if options.github_scopes && (options.harness != "jcode" || access == "read-only") {
+            return Err(invalid());
+        }
         let specified_id = std::mem::take(&mut options.connection_id);
         let config = cli_config.ok_or_else(session_changed)?;
         let session = EnrollmentSession::capture(config, profile)?;
@@ -542,6 +579,13 @@ impl Agents {
         session.check()?;
         *stage = RegistrationStage::VerifyOwner;
         let owner = live_owner(remote, profile).await?;
+        if options.github_scopes
+            && Path::new(&options.repo).ends_with(Path::new("agent-repositories").join(
+                ipc::standalone_repo_key(&profile.base, &owner, &options.topic_id, &options.id),
+            ))
+        {
+            return Err(invalid());
+        }
         *stage = RegistrationStage::VerifyTopic;
         check_topic(remote, profile, &request.options.topic_id).await?;
         request.reuse = true;
@@ -768,12 +812,14 @@ impl Agents {
             return Err(grant_mismatch());
         }
         current.grant.publish_before(session_expiry, Utc::now())?;
-        Ok(
-            json!({"id":options.id,"connection_id":options.connection_id,"device_id":options.device_id,
+        let mut receipt = json!({"id":options.id,"connection_id":options.connection_id,"device_id":options.device_id,
             "topic_id":options.topic_id,"harness":options.harness,"baseline":options.baseline,
             "workspace":workspace,"workspace_access":access,"registered":true,"subscribed":true,
-            "agent_dm":inbox.types.iter().any(|kind| kind == INBOX_TYPES[1])}),
-        )
+            "agent_dm":inbox.types.iter().any(|kind| kind == INBOX_TYPES[1])});
+        if options.github_scopes {
+            receipt["github_scopes"] = json!(true);
+        }
+        Ok(receipt)
     }
 
     async fn verified_launch_grant(
@@ -992,7 +1038,7 @@ async fn issue_grant(
     session.check()?;
     let response = enrollment_api(remote, session.profile, Method::POST, GRANTS)
         .header("idempotency-key", key)
-        .json(&json!({"name":options.name,"description":options.description,"topic_id":options.topic_id,"scopes":LAUNCH_SCOPES}))
+        .json(&json!({"name":options.name,"description":options.description,"topic_id":options.topic_id,"scopes":options.launch_scopes()}))
         .send().await.map_err(upstream_failure)?;
     let response = check_enrollment_response(response, "human")?;
     let diagnostic = registration_response(&response);
@@ -1294,12 +1340,17 @@ fn grant_revoked() -> Failure {
 }
 
 impl Grant {
-    fn matches_scope(&self, topic: &str) -> bool {
-        self.topic_id == topic
-            && self.scopes.len() == LAUNCH_SCOPES.len()
-            && LAUNCH_SCOPES
-                .iter()
-                .all(|scope| self.scopes.iter().any(|owned| owned == scope))
+    fn has_scopes(&self, scopes: &[&str]) -> bool {
+        scopes
+            .iter()
+            .all(|scope| self.scopes.iter().any(|owned| owned == scope))
+    }
+
+    fn matches_scope(&self, options: &EnrollmentOptions) -> bool {
+        let expected = options.launch_scopes();
+        self.topic_id == options.topic_id
+            && self.scopes.len() == expected.len()
+            && self.has_scopes(&expected)
     }
 
     fn checked_expiry(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, Failure> {
@@ -1335,7 +1386,7 @@ impl Grant {
         require_binding: bool,
     ) -> Result<(), Failure> {
         self.check_active()?;
-        if !self.matches_scope(&options.topic_id)
+        if !self.matches_scope(options)
             || !self
                 .device
                 .as_ref()
@@ -1351,7 +1402,7 @@ impl EnrollmentGrant {
     fn matches_creation(&self, options: &EnrollmentOptions) -> bool {
         self.name == options.name
             && self.description == options.description
-            && self.grant.matches_scope(&options.topic_id)
+            && self.grant.matches_scope(options)
     }
 }
 
@@ -1441,6 +1492,11 @@ fn live_project_ipc_requires_explicit_grants_and_worker_supplied_identity() {
         json!({"options":{"id":"calendar"},"mode":"read-only","projectRoot":null}),
         json!({"options":{"id":"calendar","projectRoot":"/example"},"mode":"project-read"}),
         json!({"options":{"id":"calendar"},"mode":"project-read","projectIdentity":[1,2]}),
+        json!({"options":{"id":"calendar"},"mode":"workspace-read","gitHistory":false}),
+        json!({"options":{"id":"calendar"},"mode":"workspace-read","gitHistory":null}),
+        json!({"options":{"id":"calendar"},"mode":"workspace-read","githubPublic":null}),
+        json!({"options":{"id":"calendar"},"mode":"workspace-read","githubLinked":["Owner/Kit"]}),
+        json!({"options":{"id":"calendar"},"mode":"workspace-read","githubScopes":true}),
     ] {
         assert!(serde_json::from_value::<AccessRequest>(invalid).is_err());
     }
@@ -1521,7 +1577,14 @@ mod access_tests {
                         } else { GRANT_EXPIRY };
                         let revoked = (token == Some("Bearer as_h_revoked")).then_some("2026-12-01T00:00:00Z");
                         let device = if token == Some("Bearer as_h_unbound") {json!(null)} else {json!({"id":DEVICE})};
-                        json!({"items":[{"id":CONNECTION,"topic_id":TOPIC,"device":device,"expires_at":expiry,"revoked_at":revoked}],"has_more":false})
+                        let mut scopes = LAUNCH_SCOPES.to_vec();
+                        match token {
+                            Some("Bearer as_h_gh_repo") => scopes.push("integration.github.repository.read"),
+                            Some("Bearer as_h_gh_pull") => scopes.push("integration.github.pull_request.read"),
+                            Some("Bearer as_h_gh_both") => scopes.extend(["integration.github.pull_request.read", "integration.github.repository.read"]),
+                            _ => (),
+                        }
+                        json!({"items":[{"id":CONNECTION,"topic_id":TOPIC,"device":device,"expires_at":expiry,"scopes":scopes,"revoked_at":revoked}],"has_more":false})
                     }
                     _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
                 };
@@ -1549,8 +1612,6 @@ mod access_tests {
             .unwrap();
         serde_json::to_writer(file, &manifest).unwrap();
         let worker = runtime.path().join("worker-fixture");
-        let receipt = json!({"id":ALIAS,"workspace_access":mode});
-        fs::write(runtime.path().join("access-result"), receipt.to_string()).unwrap();
         fs::write(
             &worker,
             concat!(
@@ -1588,6 +1649,7 @@ mod access_tests {
                 Some("agent_management_rejected"),
             ),
             ("as_h_foreign", legacy.clone(), Some("connection_not_found")),
+            ("as_h_locked", current.clone(), Some("session_changed")),
             ("as_h_foreign", current.clone(), Some("settings_changed")),
             ("as_h_owner", target(other, 17), Some("settings_changed")),
             ("as_h_owner", stale, Some("settings_changed")),
@@ -1597,6 +1659,29 @@ mod access_tests {
             ("as_h_revoked", current.clone(), Some("agent_grant_revoked")),
             ("as_h_owner", legacy.clone(), None),
             ("as_h_owner", current.clone(), None),
+            ("as_h_public", current.clone(), None),
+            (
+                "as_h_public_missing",
+                current.clone(),
+                Some("agent_management_unconfirmed"),
+            ),
+            (
+                "as_h_gh_none",
+                current.clone(),
+                Some("agent_grant_mismatch"),
+            ),
+            (
+                "as_h_gh_repo",
+                current.clone(),
+                Some("agent_grant_mismatch"),
+            ),
+            (
+                "as_h_gh_pull",
+                current.clone(),
+                Some("agent_grant_mismatch"),
+            ),
+            ("as_h_gh_both", legacy.clone(), None),
+            ("as_h_revoke", current.clone(), None),
             ("as_h_retired", legacy, Some("connection_not_found")),
             ("as_h_retired", current, Some("settings_changed")),
         ] {
@@ -1613,7 +1698,30 @@ mod access_tests {
                 )
                 .unwrap();
             let profile = Profile::new(&base, token).unwrap();
+            let _writer = (token == "as_h_locked").then(|| sessions.try_hold(&base).unwrap());
+            let (mode, root) = if token == "as_h_revoke" {
+                ("read-only", None)
+            } else {
+                (mode, root)
+            };
             let mut body = json!({"options":options,"mode":mode});
+            let mut receipt = json!({"id":ALIAS,"workspace_access":mode});
+            let mut worker_options = target(CONNECTION, 17);
+            if token.starts_with("as_h_gh_") {
+                body["githubLinked"] = json!("Owner/Kit");
+                worker_options["githubLinked"] = json!("Owner/Kit");
+                receipt["github_linked"] = json!("Owner/Kit");
+            } else if token.starts_with("as_h_public") {
+                body["gitHistory"] = json!(true);
+                body["githubPublic"] = json!("Owner/Kit");
+                worker_options["gitHistory"] = json!(true);
+                worker_options["githubPublic"] = json!("Owner/Kit");
+                receipt["git_history"] = json!(true);
+                if token != "as_h_public_missing" {
+                    receipt["github_public"] = json!("Owner/Kit");
+                }
+            }
+            fs::write(runtime.path().join("access-result"), receipt.to_string()).unwrap();
             if let Some(root) = root {
                 body["projectRoot"] = json!(root);
             }
@@ -1633,21 +1741,26 @@ mod access_tests {
                 .await;
             if let Some(expected) = expected_error {
                 let failure = result.unwrap_err();
-                assert_eq!(failure.code, expected);
+                assert_eq!(failure.code, expected, "{token}: {mode}");
                 if expected == "settings_changed" {
                     assert_eq!(failure.status, StatusCode::CONFLICT);
                 }
-                assert!(!runtime.path().join("access-request").exists());
+                if token == "as_h_public_missing" {
+                    fs::remove_file(runtime.path().join("access-request")).unwrap();
+                } else {
+                    assert!(!runtime.path().join("access-request").exists());
+                }
             } else {
                 assert_eq!(result.unwrap(), receipt);
                 let payload: Value = serde_json::from_slice(
                     &fs::read(runtime.path().join("access-request")).unwrap(),
                 )
                 .unwrap();
-                body["action"] = json!("access");
-                body["options"] = target(CONNECTION, 17);
-                body["publishBefore"] = json!(GRANT_EXPIRY);
-                assert_eq!(payload, body);
+                let mut expected = json!({"action":"access","mode":mode,"options":worker_options,"publishBefore":GRANT_EXPIRY});
+                if let Some(root) = root {
+                    expected["projectRoot"] = json!(root);
+                }
+                assert_eq!(payload, expected);
                 fs::remove_file(runtime.path().join("access-request")).unwrap();
             }
         }
@@ -1655,7 +1768,7 @@ mod access_tests {
             fs::read_to_string(runtime.path().join("access-actor")).unwrap(),
             format!("{base} {OWNER}")
         );
-        assert_eq!(*requests.lock().unwrap(), vec![Method::GET; 20]);
+        assert_eq!(*requests.lock().unwrap(), vec![Method::GET; 34]);
         server.abort();
     }
 }

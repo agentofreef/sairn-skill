@@ -192,16 +192,21 @@ async fn registration_distinguishes_unreadable_incomplete_and_oversized_api_repl
 
 #[tokio::test]
 async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
-    check_native_create(false).await;
+    check_native_create(false, false).await;
+}
+
+#[tokio::test]
+async fn github_scopes_provision_and_reuse_only_the_exact_opted_in_grant() {
+    check_native_create(false, true).await;
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn live_project_create_keeps_the_identity_private_and_returns_the_bound_root() {
-    check_native_create(true).await;
+    check_native_create(true, false).await;
 }
 
-async fn check_native_create(project_read: bool) {
+async fn check_native_create(project_read: bool, github_scopes: bool) {
     const TOKEN: &str = "as_a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const AVAILABLE: usize = 0;
     const ONLINE: usize = 1;
@@ -326,6 +331,9 @@ async fn check_native_create(project_read: bool) {
                 "device":bound.load(Ordering::SeqCst).then(|| json!({"id":grant_device})),
                 "runtime":matches!(view, ONLINE | FOREIGN_INSTALLATION).then(|| json!({"status":"online"})),
                 "subscription":subscribed.load(Ordering::SeqCst).then(|| json!({"types":["topic.message.created","dm.agent.message.created"]}))});
+            if github_scopes {
+                grant["scopes"].as_array_mut().unwrap().extend([json!("integration.github.repository.read"), json!("integration.github.pull_request.read")]);
+            }
             match view {
                 EXPIRED => grant["expires_at"] = json!("2000-01-01T00:00:00Z"),
                 REVOKED => grant["revoked_at"] = json!(REVOKED_AT),
@@ -453,8 +461,29 @@ async fn check_native_create(project_read: bool) {
         request["options"]["projectRead"] = json!(true);
         request["options"]["baseline"] = json!("");
     }
+    if github_scopes {
+        request["options"]["githubScopes"] = json!(true);
+    }
     let invoke =
         |request| agents.manage_with_cli_config(&app, &api, &profile, request, Some(config.path()));
+    for (field, value) in [
+        ("githubScopes", json!(false)),
+        ("githubScopes", Value::Null),
+        ("githubScopes", json!("true")),
+        ("githubPublic", json!("example/repo")),
+        ("githubLinked", json!("example/repo")),
+        ("gitHistory", json!(true)),
+    ] {
+        let mut invalid = request.clone();
+        invalid["options"][field] = value;
+        assert_eq!(
+            invoke(managed_request("create", &invalid))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_json"
+        );
+    }
     let mut forged = request.clone();
     forged["publishBefore"] = json!("9999-01-01T00:00:00Z");
     let failure = invoke(managed_request("create", &forged))
@@ -482,6 +511,22 @@ async fn check_native_create(project_read: bool) {
         assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, code));
     }
     let create = || invoke(managed_request("create", &request));
+    if github_scopes {
+        let mut standalone = request.clone();
+        let key = ipc::standalone_repo_key(&base, OWNER, TOPIC, "calendar");
+        standalone["options"]["repo"] = json!(config.path().join("agent-repositories").join(key));
+        let mut codex = request.clone();
+        codex["options"]["harness"] = json!("codex");
+        for invalid in [standalone, codex] {
+            assert_eq!(
+                invoke(managed_request("create", &invalid))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "agent_management_rejected"
+            );
+        }
+    }
     for (view, code) in [
         (CLOSED, "topic_not_open_for_agent"),
         (NON_MEMBER, "topic_membership_required"),
@@ -636,13 +681,30 @@ async fn check_native_create(project_read: bool) {
     for view in [AVAILABLE, ONLINE] {
         grant_view.store(view, Ordering::SeqCst);
         let receipt = create().await.unwrap();
-        assert_eq!(
-            receipt,
-            json!({"id":"calendar","connection_id":TARGET,"device_id":DEVICE,
+        let mut expected = json!({"id":"calendar","connection_id":TARGET,"device_id":DEVICE,
             "topic_id":TOPIC,"baseline":baseline,"workspace":workspace,"harness":"jcode",
-            "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":true})
-        );
+            "workspace_access":access,"registered":true,"subscribed":true,"agent_dm":true});
+        if github_scopes {
+            expected["github_scopes"] = json!(true);
+        }
+        assert_eq!(receipt, expected);
     }
+    let mut changed = request.clone();
+    if github_scopes {
+        changed["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("githubScopes");
+    } else {
+        changed["options"]["githubScopes"] = json!(true);
+    }
+    assert_eq!(
+        invoke(managed_request("create", &changed))
+            .await
+            .unwrap_err()
+            .code,
+        "agent_grant_mismatch"
+    );
     assert_eq!(created.load(Ordering::SeqCst), 1);
     assert!(subscribed.load(Ordering::SeqCst) && bound.load(Ordering::SeqCst));
     let forwarded = fs::read(state.join("add-input")).unwrap();
@@ -657,6 +719,9 @@ async fn check_native_create(project_read: bool) {
             .any(|part| part == profile.token.as_bytes())
     );
     let payload: Value = serde_json::from_slice(&forwarded).unwrap();
+    for field in ["githubScopes", "gitHistory", "githubPublic", "githubLinked"] {
+        assert!(payload["options"].get(field).is_none());
+    }
     if project_read {
         assert_eq!(payload["projectIdentity"], json!([7, 11]));
         assert_eq!(payload["options"]["projectRead"], true);

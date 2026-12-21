@@ -429,7 +429,8 @@ also check the binding before considering a retry. Never retry just to get logs.
   after revocation. Check the exact ID with `sairn agent connections --json` and
   confirm its revocation before explicitly issuing a replacement via the Human SaaS API
   (`POST /v1/agent/connections`) for the same Topic, name, description and scopes
-  (`conversation.read`, `event.ack`, `event.read`, `message.send`, `topic.read`). Keep the
+  (`conversation.read`, `event.ack`, `event.read`, `message.send`, `topic.read`, and only
+  for `--github-scopes` the two additional [GitHub scopes](#repository-questions)). Keep the
   new credential in an owner-only regular file outside the repo and Runtime. To adopt
   it, run `agent create` with `--connection-id ID --token-file FILE`. Reuse the original
   local options if no local binding was started. If enrollment already reserved the
@@ -478,6 +479,66 @@ Require `workspaceAccess` to match the selected mode, or `read-only` after
 revocation. If only the access value is stale, repeat the read-only checks up
 to twice, about three seconds apart. Never repeat the write to verify it.
 Do not claim success if unconfirmed.
+
+### Repository questions
+
+Kit 0.3.15+ on Windows and macOS supports separate, opt-in metadata reads for
+Jcode Agents with projects. Verify the existing binding as above. Confirm the
+exact source, sharing audience and **complete** desired permission set with the
+owner first. A public project in an existing Git worktree needs no new Agent:
+
+```sh
+sairn agent access --id SLUG --mode workspace-read --git-history --github-public OWNER/REPO --json
+```
+
+Use the actual approved mode, not necessarily `workspace-read`. For an approved
+live directory use `--project-read DIR` **instead of** `--mode …`. The metadata
+and answers may reach the model provider and the conversation's readers. Worktree
+reads are only for the owner's DM and requests from that owner in the primary
+Topic. With live access, **other admitted humans** can also trigger local history
+and public GitHub reads in DMs and authorized Topics. Agent requests cannot.
+
+- `--git-history`: local commit and merge summaries at the synchronized base or
+  the approved live root's HEAD. Requires a primary Git directory, not a folder
+  snapshot or a subdirectory. No fetch. Shallow or stale local history is not
+  proof of which PRs GitHub has merged.
+- `--github-public OWNER/REPO`: anonymous reads from the device to GitHub's
+  public API. Use a literal name, not a URL. The Worker does not inspect remotes,
+  infer a repository from a question or use `gh` credentials.
+- `--github-linked OWNER/REPO` **instead of** `--github-public`: requires SaaS
+  0.3.4+, a connected GitHub identity, App access, the primary Topic's repository
+  link and a grant with `integration.github.repository.read` and
+  `integration.github.pull_request.read`. Only the owner's questions qualify;
+  private results are restricted to the owner's DM. There is no public fallback.
+  With explicit approval, `sairn agent create --github-scopes` alongside the
+  normal project creation options requests those scopes, not a repository grant.
+  Existing grants are not expanded. Linked access is rechecked before sending a
+  reply. Linked results use a disposable model session, discarded at the end
+  of the turn and never resumed. The private delivery journal retains the pending
+  reply for recovery until acknowledged. If GitHub is unavailable or rate
+  limited during this check, the Worker withholds the details. It may send a
+  notice only if the original reply has never been attempted.
+
+Every `agent access` change **replaces** the metadata grants. Omitting both from
+the same file access command removes them without revoking file access. `--revoke`
+alone removes both file and metadata permissions, not the cloud grant. Confirm
+`git_history`, `github_public` or `github_linked` on the receipt and the matching
+`gitHistory`, `githubPublic` or `githubLinked` in runtime status. Global status
+uses `githubLinked: true` without the linked repository name; verify that name
+on the owner's receipt. Absent means off.
+
+On requests mentioning PRs, merges, issues, commits, Git history or releases
+(for example, `这个项目最新有哪些 PR？`), the Worker prepares recent summaries
+before Jcode runs. Each list contains up to five items. A PR question checks open
+PRs by creation date and merged PRs by merge date, not all closed PRs. A limited
+scan is marked `partial` when it cannot establish the latest results. Only `ok`
+with an empty list means zero for **that category**. No grant, denial, malformed
+responses, rate limits and unavailability are not empty results.
+
+The default tests use a loopback GitHub fixture. For a separate **online** smoke
+test, set `SAIRN_TEST_PUBLIC_REPOSITORY` to an approved public `OWNER/REPO` and
+run `cargo test --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-worker-candidate public_repository_pr_smoke -- --ignored --nocapture`.
+This reads the two public PR lists anonymously. It does not access a real Agent.
 
 ## Isolated verification
 

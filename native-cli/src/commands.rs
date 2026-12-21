@@ -290,7 +290,7 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent create",
         "",
-        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR folder=DIR baseline=BRANCH workspace-read workspace-full project-read=DIR harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
+        "id=SLUG description=TEXT topic-id=TOPIC_ID name=NAME repo=DIR folder=DIR baseline=BRANCH workspace-read workspace-full project-read=DIR github-scopes harness=jcode|codex jcode=PATH jcode-env-file=FILE codex=PATH codex-env-file=FILE connection-id=CONNECTION_ID token-file=FILE state-dir=DIR",
         Action::CreateAgent,
     ),
     command(
@@ -328,7 +328,7 @@ const COMMANDS: &[Spec] = &[
     command(
         "agent access",
         "",
-        "id=SLUG mode=workspace-read|workspace-full project-read=DIR revoke state-dir=DIR",
+        "id=SLUG mode=workspace-read|workspace-full project-read=DIR git-history github-public=OWNER/REPO github-linked=OWNER/REPO revoke state-dir=DIR",
         Action::ManagedAgent(ACCESS_AGENT),
     ),
     managed_agent("agent runtime pause", PAUSE_AGENT),
@@ -581,7 +581,8 @@ fn help(group: &str) -> Reply {
                 "Show redacted model status and the private jcode.env path. No sign-in or provider request. Configure in Desktop: Overview → Model configuration → Get model list; select a model and save. Testing is a separate action."
             }
             Action::OperatorRead("/local/v1/runtime") => {
-                "No bearer is sent. In raw JSON, legacy workspaceAccess 'read-only' means NO file access. workspace-read and workspace-full apply to the owner's worktree requests. project-read allows live reads for admitted Human questions, including other people's."
+                "No bearer is sent. In raw JSON, legacy workspaceAccess 'read-only' means NO file access. workspace-read and workspace-full apply to the owner's worktree requests. project-read allows live reads for admitted Human questions, including other people's.
+Global status hides the linked repository name. gitHistory: true and githubLinked: true indicate local grants, not availability. githubPublic shows the public OWNER/REPO. An absent field means no grant."
             }
             Action::OperatorRead(_) => "No bearer is sent.",
             Action::Get(AGENT_CONNECTIONS) => {
@@ -1044,7 +1045,9 @@ fn invoke(spec: &Spec, arguments: &[String], style: Style) -> Result<Reply> {
                     }
                     Action::ManagedAgent(ACCESS_AGENT) => {
                         let mut value = reply.into_json()?;
-                        if value != json!({"id":managed_slug(&options)?,"workspace_access":workspace::change_mode(&options)?}) {
+                        let expected = workspace::repository_access(&options)
+                            .receipt(managed_slug(&options)?, workspace::change_mode(&options)?);
+                        if value != expected {
                             return Err(Error::unconfirmed());
                         }
                         if options.contains_key("revoke") {
@@ -1111,7 +1114,15 @@ fn managed_agent_call(route: &str, options: &Options<'_>) -> Result<Call> {
     let mut call = Call::new(Method::POST, route, Wire::Json);
     let mut body = json!({"options": {"id": slug}});
     call.success_status = if route == ACCESS_AGENT {
-        body["mode"] = json!(workspace::change_mode(options)?);
+        let mode = workspace::change_mode(options)?;
+        let repository = workspace::repository_access(options);
+        if !repository.valid_for(mode) {
+            return Err(Error::usage(
+                "Repository grants require --mode or --project-read, never --revoke. Choose at most one of --github-public or --github-linked with a literal OWNER/REPO, not a URL or path.",
+            ));
+        }
+        body["mode"] = json!(mode);
+        repository.replace_in(&mut body);
         if let Some(directory) = options.get("project-read") {
             body["projectRoot"] = json!(workspace::live_root(directory, options)?);
         }
@@ -1138,6 +1149,11 @@ fn create_agent_options(options: &Options<'_>, plan: &workspace::Plan) -> Result
         .filter(|value| prefixed_id(value, "topic_"))
         .ok_or_else(|| Error::usage("Supply a canonical Topic ID with --topic-id."))?;
     let harness = plan.harness;
+    if options.contains_key("github-scopes") && (harness != "jcode" || plan.project.is_none()) {
+        return Err(Error::usage(
+            "--github-scopes requires Jcode and --repo, --folder or --project-read.",
+        ));
+    }
     let (env_flag, env_field, other_flags) = if harness == "jcode" {
         (
             "jcode-env-file",
@@ -1198,6 +1214,9 @@ fn create_agent_options(options: &Options<'_>, plan: &workspace::Plan) -> Result
     let mut fields = json!({"id":id,"name":flag("name").map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id),
         "description":description,"topicId":topic,"harness":harness});
     plan.set_access_options(&mut fields);
+    if options.contains_key("github-scopes") {
+        fields["githubScopes"] = json!(true);
+    }
     fields[harness] = json!(executable);
     fields[env_field] = provider;
     if let Some(baseline) = flag("baseline") {
@@ -1295,7 +1314,9 @@ fn create_agent_receipt(
                     .is_some_and(|path| Path::new(path).is_absolute())
         }
     };
-    if value["id"].as_str() != options.get("id").copied()
+    let github_scopes = options.contains_key("github-scopes");
+    if value.get("github_scopes") != github_scopes.then_some(&Value::Bool(true))
+        || value["id"].as_str() != options.get("id").copied()
         || value["topic_id"].as_str() != options.get("topic-id").copied()
         || value["harness"] != plan.harness
         || !matches_id("connection_id", "agtc_")
@@ -1325,6 +1346,7 @@ fn create_agent_receipt(
             "agent_dm",
         ]
         .into_iter()
+        .chain(github_scopes.then_some("github_scopes"))
         .map(|field| (field.to_owned(), value[field].take()))
         .collect(),
     ))

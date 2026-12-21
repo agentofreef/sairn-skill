@@ -1,6 +1,8 @@
 pub mod llm;
 pub mod turn_evidence;
 
+pub use agent_social_local_ipc::valid_github_repository;
+
 pub fn registration_response(
     response: &reqwest::Response,
 ) -> agent_social_local_ipc::RegistrationResponse {
@@ -86,6 +88,55 @@ pub const JCODE_WORKSPACE: bool = cfg!(any(
         feature = "native-worker"
     )
 ));
+
+#[test]
+fn github_repository_requires_one_literal_ascii_owner_and_name() {
+    for valid in ["Octo-Cat/Kit_1.0", "o/.github", "1/a-b"] {
+        assert!(valid_github_repository(valid), "{valid}");
+    }
+    assert!(valid_github_repository(&format!(
+        "{}/{}",
+        "a".repeat(39),
+        "b".repeat(100)
+    )));
+    for invalid in [
+        "",
+        "owner",
+        "/repo",
+        "owner/",
+        "/owner/repo",
+        "a/b/",
+        "a/b/c",
+        " a/b",
+        "a/b ",
+        "a/b\n",
+        "a/..",
+        "a/.",
+        "../repo",
+        "a/.git",
+        "a/b.Git",
+        "a/b\\c",
+        "a/b?foo",
+        "a/b#ref",
+        "a/b%2Fc",
+        "a/%2e%2e",
+        "a/b@main",
+        "a/b:tag",
+        "a/b,c",
+        "a/猫",
+        "а/b",
+        "-a/b",
+        "a-/b",
+        "a--b/c",
+        "a_b/c",
+        "git@github.com:a/b",
+        "https://github.com/a/b",
+        &format!("{}/b", "a".repeat(40)),
+        &format!("a/{}", "b".repeat(101)),
+    ] {
+        assert!(!valid_github_repository(invalid), "{invalid:?}");
+    }
+}
 
 pub fn check_enrollment_support(
     harness: &str,

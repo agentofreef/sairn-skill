@@ -362,6 +362,7 @@ struct MessagePayload {
 #[derive(Clone, Copy)]
 enum Operation {
     Status,
+    Repository,
     Checkpoint,
     Pull,
     Preparation,
@@ -408,6 +409,15 @@ impl Operation {
     fn rejection(self, status: StatusCode, code: Option<&str>) -> RemoteError {
         use RemoteError as Error;
         match (self, status, code) {
+            (Self::Repository, StatusCode::TOO_MANY_REQUESTS, _)
+            | (Self::Repository, StatusCode::SERVICE_UNAVAILABLE, Some("github_rate_limited")) => {
+                Error::Rejected(StatusCode::TOO_MANY_REQUESTS)
+            }
+            (Self::Repository, StatusCode::CONFLICT, Some("github_connection_required")) => {
+                Error::Unauthorized
+            }
+            (Self::Repository, StatusCode::NOT_FOUND, Some("not_found"))
+            | (Self::Repository, StatusCode::CONFLICT, Some("topic_not_open")) => Error::StaleGrant,
             (Self::Pull, StatusCode::GONE, Some("cursor_expired")) => Error::CursorExpired,
             (Self::Pull, StatusCode::CONFLICT, Some("inbox_changed")) => Error::InboxChanged,
             (Self::Pull | Self::Ack, StatusCode::CONFLICT, Some("inbox_webhook_configured")) => {
@@ -549,6 +559,22 @@ impl RemoteClient {
             return Err(RemoteError::IdentityMismatch);
         }
         Ok(actor)
+    }
+
+    pub(crate) async fn recent_repository(
+        &self,
+        repository: &str,
+        kind: crate::repository::Kind,
+    ) -> RemoteResult<serde_json::Value> {
+        if self.enrolling || !agent_social_runtime::valid_github_repository(repository) {
+            return Err(RemoteError::InvalidInput);
+        }
+        let path = format!("/v1/github/repositories/{repository}/recent");
+        let request = self.request(Method::GET, &path).query(&[
+            ("topic_id", self.identity.primary_topic.as_str()),
+            ("kind", kind.wire()),
+        ]);
+        self.json(Operation::Repository, request, 16 << 10).await
     }
 
     pub(crate) async fn check_enrollment_topic(&self) -> RemoteResult<()> {
@@ -1532,6 +1558,169 @@ mod tests {
 
     fn status(connection: &str, scopes: &[&str]) -> Value {
         json!({"actor":{"type":"agent","id":connection,"topic_id":TOPIC,"scopes":scopes}})
+    }
+
+    #[tokio::test]
+    async fn repository_evidence_is_bound_to_the_grant_and_rechecked_before_posting() {
+        use crate::{
+            jcode::WorkspaceAccess,
+            repository::{Grants, History, Question},
+        };
+        let path =
+            format!("/v1/github/repositories/owner/project/recent?topic_id={TOPIC}&kind=merged_pr");
+        let page = json!({"private":true,"status":"ok","items":[{
+            "number":41,"title":"Fix tests","url":"https://github.com/owner/project/pull/41","at":"2026-12-20T08:00:00Z"
+        },{
+            "number":40,"title":format!("{}fixture-secre", "界".repeat(137)),"url":"https://github.com/owner/project/pull/40","at":"2026-12-19T08:00:00Z"
+        }]});
+        let (fixture, client) = Fixture::start(vec![
+            Exchange::get(&path, page.clone()),
+            Exchange::get(&path, page.clone()),
+            Exchange::get(&path, page),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::SERVICE_UNAVAILABLE, "github_rate_limited"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::BAD_GATEWAY, "github_unavailable"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::FORBIDDEN, "forbidden"),
+            ),
+        ])
+        .await;
+        let config = json!({"harness":"jcode","githubLinked":"owner/project"});
+        let history = History::Base(std::path::Path::new("unused"), "");
+        let request = "最近合并了什么？https://example.invalid/other/repo?secret=sentinel";
+        let mut ordinary = Question::new("项目简介");
+        let grants = Grants::for_turn(&config, "project", WorkspaceAccess::Read, true, true);
+        assert!(
+            ordinary
+                .prepare(&grants, &client, history, &[TOKEN])
+                .await
+                .is_none()
+        );
+        for direct in [false, true] {
+            let grants = Grants::for_turn(&config, "project", WorkspaceAccess::Read, true, direct);
+            let mut question = Question::new(request);
+            let guard = question
+                .prepare(&grants, &client, history, &[TOKEN, "fixture-secret"])
+                .await
+                .unwrap();
+            let mut prompt = json!({});
+            question.attach(&mut prompt);
+            let github = &prompt["repository"]["github"];
+            assert!(!github.to_string().contains("sentinel"));
+            assert_eq!(guard.isolated(), direct);
+            if direct {
+                assert_eq!(github["merged_pr"]["items"][0]["number"], 41);
+                assert_eq!(github["merged_pr"]["items"][1]["title"], "[redacted]");
+                assert_eq!(
+                    guard.recheck(&grants, &client, "changed").await,
+                    Err(RemoteError::StaleGrant)
+                );
+                assert_eq!(
+                    guard.recheck(&Grants::default(), &client, request).await,
+                    Err(RemoteError::StaleGrant)
+                );
+                assert_eq!(guard.recheck(&grants, &client, request).await, Ok(()));
+                assert_eq!(
+                    guard.recheck(&grants, &client, request).await,
+                    Err(RemoteError::Rejected(StatusCode::TOO_MANY_REQUESTS))
+                );
+                assert_eq!(
+                    guard.recheck(&grants, &client, request).await,
+                    Err(RemoteError::Transport)
+                );
+                assert_eq!(
+                    guard.recheck(&grants, &client, request).await,
+                    Err(RemoteError::StaleGrant)
+                );
+            } else {
+                assert_eq!(github["merged_pr"], json!({"status":"denied"}));
+                assert!(!github.to_string().contains("owner/project"));
+                assert!(!github.to_string().contains("Fix tests"));
+            }
+        }
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn repository_reads_pin_the_primary_topic_and_do_not_treat_failed_reads_as_empty() {
+        use crate::repository::Kind;
+        let path =
+            format!("/v1/github/repositories/owner/project/recent?topic_id={TOPIC}&kind=merged_pr");
+        let page = json!({"private":false,"status":"ok","items":[]});
+        let (fixture, client) = Fixture::start(vec![
+            Exchange::get(&path, page.clone()),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::FORBIDDEN, "forbidden"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::NOT_FOUND, "not_found"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::CONFLICT, "topic_not_open"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::CONFLICT, "github_connection_required"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::NOT_FOUND, "unknown_route"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::SERVICE_UNAVAILABLE, "github_rate_limited"),
+            ),
+            Exchange::call(
+                Method::GET,
+                &path,
+                error(StatusCode::BAD_GATEWAY, "github_unavailable"),
+            ),
+            Exchange::call(Method::GET, &path, error(StatusCode::FOUND, "redirect")),
+        ])
+        .await;
+        assert_eq!(
+            client
+                .recent_repository("owner/../another", Kind::MergedPr)
+                .await,
+            Err(RemoteError::InvalidInput)
+        );
+        for expected in [
+            Ok(page),
+            Err(RemoteError::Unauthorized),
+            Err(RemoteError::StaleGrant),
+            Err(RemoteError::StaleGrant),
+            Err(RemoteError::Unauthorized),
+            Err(RemoteError::Rejected(StatusCode::NOT_FOUND)),
+            Err(RemoteError::Rejected(StatusCode::TOO_MANY_REQUESTS)),
+            Err(RemoteError::Transport),
+            Err(RemoteError::InvalidResponse),
+        ] {
+            assert_eq!(
+                client
+                    .recent_repository("owner/project", Kind::MergedPr)
+                    .await,
+                expected
+            );
+        }
+        fixture.finish();
     }
 
     fn cursor(resource: &str, delimiter: char, sequence: i64) -> String {

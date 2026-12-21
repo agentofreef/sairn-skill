@@ -6,6 +6,7 @@ use super::{
     jcode::{self, ProviderSnapshot, WorkspaceAccess},
     journal::{Journal, Stage, UNCONFIRMED},
     local::Local,
+    repository::{Grants, History, Question, ReadGuard},
     turn::TurnTrace,
     worker_remote::{
         AckStage, Delivery, DeliveryRoute, ExactMessage, Heartbeat, InboxCheckpoint, Preparation,
@@ -374,8 +375,17 @@ async fn process(
 
     let access = local.turn_access(event.lane(), &source);
     let project = matches!(access, WorkspaceAccess::ProjectRead(_));
-    if journal.data.pending.is_none() {
-        let trigger = trigger.ok_or("missing Agent Inbox trigger")?;
+    let owner_request = local.owner_request(event.lane(), exact.actor_id());
+    let grants = Grants::for_turn(
+        &local.config,
+        local.profile.mode,
+        access,
+        owner_request,
+        topic_access.is_none(),
+    );
+    let first_attempt = journal.data.pending.is_none();
+    if first_attempt {
+        let trigger = trigger.as_ref().ok_or("missing Agent Inbox trigger")?;
         let harness = field(local, "harness")?;
         let started = Instant::now();
         let trace = TurnTrace::default();
@@ -428,6 +438,7 @@ async fn process(
             )
         };
         turn_guard = guard;
+        let mut read_guard = None;
         let result: Result<TurnResult> = async {
             let applied = applied.map_err(|_| codex::TurnError::WorkspaceRequired)?;
             journal.data.base = applied.base;
@@ -468,25 +479,44 @@ async fn process(
             } else {
                 None
             };
-            let model_session = snapshot.as_ref().map(|provider| {
-                journal.model_session(&scope, &provider.fingerprint(), delivery.sequence())
-            });
-            let previous = journal
-                .previous(&scope, model_session.as_ref())
-                .map(str::to_owned);
-            let state = local.harness_state(
-                model_session
-                    .as_ref()
-                    .map_or(&scope, |session| &session.state),
-            )?;
+            let mut question = Question::new(&trigger.text);
+            if let Some(provider) = &snapshot {
+                let history = match &local.live_project {
+                    Some(binding) => History::Live(binding, &local.directory),
+                    None => History::Base(repo, &journal.data.base),
+                };
+                read_guard = question.prepare(&grants, remote, history, &provider.repository_secrets(&local.token)).await;
+                if read_guard.is_some() {
+                    let current = recheck(remote, &delivery, topic_access.as_ref()).await?;
+                    if current.raw() != exact.raw() {
+                        return Err(RemoteError::EventUnavailable.into());
+                    }
+                    local.still_current()?;
+                    if project {
+                        verify_live_project(local)?;
+                    }
+                }
+            }
+            let (state, model_session, previous) = if read_guard.as_ref().is_some_and(ReadGuard::isolated) {
+                (local.isolated_harness_state()?, None, None)
+            } else {
+                let model_session = snapshot.as_ref().map(|provider| {
+                    journal.model_session(&scope, &provider.fingerprint(), delivery.sequence())
+                });
+                let previous = journal.previous(&scope, model_session.as_ref()).map(str::to_owned);
+                let state = local.harness_state(
+                    model_session.as_ref().map_or(&scope, |session| &session.state),
+                )?;
+                (state, model_session, previous)
+            };
             let prompt = model_prompt(
                 harness,
-                &trigger.text,
+                question,
                 &local.profile.settings,
                 local.profile.mode,
                 &local.token,
                 access,
-                local.owner_request(event.lane(), exact.actor_id()),
+                owner_request,
             )?;
             let turn = Turn {
                 executable: &executable,
@@ -521,7 +551,7 @@ async fn process(
                         }
                         if Instant::now() >= refresh {
                             let current = recheck(remote, &delivery, topic_access.as_ref()).await?;
-                            if project && current.raw() != exact.raw() {
+                            if (project || read_guard.is_some()) && current.raw() != exact.raw() {
                                 break Err(RemoteError::EventUnavailable.into());
                             }
                             refresh = Instant::now() + Duration::from_secs(5);
@@ -550,6 +580,12 @@ async fn process(
                 } else {
                     result.session
                 };
+                journal
+                    .data
+                    .pending
+                    .as_mut()
+                    .ok_or("missing pending turn")?
+                    .repository = read_guard;
                 local.finish_turn(
                     &mut journal,
                     &result.text,
@@ -616,16 +652,43 @@ async fn process(
         local.finish_turn(&mut journal, message, None, TurnTrace::interrupted())?;
     }
 
+    if let Some(pending) = journal.data.pending.as_mut()
+        && let Some(guard) = &mut pending.repository
+    {
+        let Some(request) = &trigger else {
+            return discard_delivery(local, remote, &delivery, &mut journal).await;
+        };
+        if let Err(error) = guard.recheck(&grants, remote, &request.text).await {
+            let chinese = reply_in_chinese("jcode", &request.text);
+            let Some(message) = guard.fallback(error, first_attempt, chinese) else {
+                return discard_delivery(local, remote, &delivery, &mut journal).await;
+            };
+            let Stage::Ready { text, session, .. } = &mut pending.stage else {
+                return Err(RemoteError::InvalidInput.into());
+            };
+            *text = message.to_owned();
+            *session = None;
+            journal.save(&local.state)?;
+        }
+    }
     let result = async {
+        let pending = journal
+            .data
+            .pending
+            .as_ref()
+            .ok_or(RemoteError::InvalidInput)?;
         let source = recheck(remote, &delivery, topic_access.as_ref()).await?;
+        if pending.repository.is_some() && source.raw() != exact.raw() {
+            return Err(RemoteError::StaleGrant);
+        }
         if source.actor_id() != exact.actor_id() {
             return Err(RemoteError::IdentityMismatch);
         }
-        let Some(Stage::Ready {
+        let Stage::Ready {
             text,
             requires_project,
             ..
-        }) = journal.data.pending.as_ref().map(|pending| &pending.stage)
+        } = &pending.stage
         else {
             return Err(RemoteError::InvalidInput);
         };
@@ -785,16 +848,16 @@ fn verify_live_project(local: &Local) -> std::result::Result<(), codex::TurnErro
         .map_err(|_| codex::TurnError::WorkspaceRequired)
 }
 
-fn model_prompt(
+pub(crate) fn model_prompt(
     harness: &str,
-    request: &str,
+    question: Question<'_>,
     settings: &Value,
     mode: &str,
     token: &str,
     access: WorkspaceAccess,
     owner_request: bool,
 ) -> Result<String> {
-    let mut prompt = json!({"request": request});
+    let mut prompt = json!({"request": question.text});
     let live = matches!(access, WorkspaceAccess::ProjectRead(_));
     let include_workspace = live || (owner_request && access != WorkspaceAccess::None);
     if live {
@@ -825,6 +888,7 @@ fn model_prompt(
         }
     }
     if harness == "jcode" {
+        question.attach(&mut prompt);
         prompt["worktree_guidance"] = Value::String(match access {
             WorkspaceAccess::ProjectRead(_) => {
                 let tools = if cfg!(windows) {
@@ -1109,6 +1173,25 @@ fn jcode_fallback_localizes_known_failures_but_never_promises_safety_after_tools
 
 #[cfg(test)]
 #[test]
+fn repository_question_without_a_grant_is_not_an_empty_result() {
+    let prompt = model_prompt(
+        "jcode",
+        Question::new("这个项目最新有哪些PR？"),
+        &json!({}),
+        "project",
+        "secret-token",
+        WorkspaceAccess::Read,
+        true,
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&prompt).unwrap();
+    assert_eq!(parsed["repository"]["github"]["status"], "not_granted");
+    assert_eq!(parsed["repository"]["local_git"]["status"], "not_granted");
+    assert!(parsed["repository"]["github"].get("items").is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
     let request = "Multiline request with \"introduction\":\n- not settings";
     let settings = json!({"introduction":"Answer as the project historian."});
@@ -1116,7 +1199,7 @@ fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
     let prompt = |harness: &str, request: &str, settings: &Value| {
         let raw = model_prompt(
             harness,
-            request,
+            Question::new(request),
             settings,
             "project",
             token,
@@ -1149,8 +1232,16 @@ fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
         (WorkspaceAccess::Read, true, "read-only"),
         (WorkspaceAccess::Full, true, "Read and write only inside"),
     ] {
-        let raw =
-            model_prompt("jcode", request, &settings, "project", token, access, owner).unwrap();
+        let raw = model_prompt(
+            "jcode",
+            Question::new(request),
+            &settings,
+            "project",
+            token,
+            access,
+            owner,
+        )
+        .unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let guidance = parsed["worktree_guidance"].as_str().unwrap();
         assert!(guidance.contains(expected));
@@ -1161,7 +1252,7 @@ fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
     assert!(
         model_prompt(
             "jcode",
-            token,
+            Question::new(token),
             &settings,
             "project",
             token,
@@ -1173,7 +1264,7 @@ fn jcode_prompt_keeps_the_request_distinct_from_the_enrollment_introduction() {
     assert!(
         model_prompt(
             "jcode",
-            request,
+            Question::new(request),
             &json!({"introduction":token}),
             "project",
             token,
@@ -1189,7 +1280,7 @@ fn live_projects_describe_real_read_only_files_to_all_authorized_humans() {
     for owner in [true, false] {
         let prompt = model_prompt(
             "jcode",
-            "给我讲一下这个项目",
+            Question::new("给我讲一下这个项目"),
             &json!({"name":"guide"}),
             "live",
             "secret-token",
@@ -1206,7 +1297,7 @@ fn live_projects_describe_real_read_only_files_to_all_authorized_humans() {
     }
     let prompt = model_prompt(
         "jcode",
-        "question",
+        Question::new("question"),
         &json!({}),
         "live",
         "secret-token",
@@ -1225,7 +1316,7 @@ fn workspace_facts_follow_the_current_request_not_the_agent_name_or_guide() {
         let prompt = |mode, access, owner| {
             let text = model_prompt(
                 harness,
-                "介绍这个项目",
+                Question::new("介绍这个项目"),
                 &settings,
                 mode,
                 "secret",
@@ -1272,7 +1363,7 @@ fn workspace_facts_follow_the_current_request_not_the_agent_name_or_guide() {
         assert!(
             model_prompt(
                 harness,
-                "request",
+                Question::new("request"),
                 &settings,
                 "standalone",
                 "project-looking-name",

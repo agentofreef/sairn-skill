@@ -275,6 +275,26 @@ fn inspector_metadata_uses_the_managed_checkout_and_exact_standalone_source() {
     ] {
         binding["repo"] = json!(source.join(name));
         assert_eq!(workspace_profile(&binding).unwrap().mode, kind);
+        for (field, value, allowed) in [
+            ("gitHistory", json!(true), kind == "project"),
+            ("githubPublic", json!("Owner/Repo"), kind != "standalone"),
+            ("githubLinked", json!("Owner/Repo"), kind != "standalone"),
+            ("gitHistory", json!(false), false),
+            (
+                "githubPublic",
+                json!("https://github.com/owner/name"),
+                false,
+            ),
+            ("githubLinked", Value::Null, false),
+        ] {
+            let mut config = binding.clone();
+            config[field] = value;
+            assert_eq!(decode_config(&config).is_ok(), allowed, "{kind}: {field}");
+        }
+        let mut ambiguous = binding.clone();
+        ambiguous["githubPublic"] = json!("Owner/Repo");
+        ambiguous["githubLinked"] = json!("Owner/Repo");
+        assert!(decode_config(&ambiguous).is_err());
         fixture.record("managed-agents.json", json!([binding]));
         assert!(
             roster(&fixture.state).unwrap()["entries"][0]
@@ -415,7 +435,7 @@ fn last_turn_and_inbox_readiness_require_the_same_live_inspector_binding() {
     }
     view["lastSeen"] = json!(Utc::now());
     fixture.record("managed-reader.view.json", view);
-    drop(lock);
+    lock.unlock().unwrap();
     assert_eq!(inspect(base, &owner)["inboxReady"], false);
     assert_eq!(inspect(base, &owner)["lastTurn"], failed);
     for (field, value) in [

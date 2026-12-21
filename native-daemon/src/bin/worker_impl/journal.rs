@@ -1,4 +1,4 @@
-use super::state::State;
+use super::{repository::ReadGuard, state::State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::CString, io};
@@ -31,6 +31,8 @@ pub(crate) struct Pending {
     scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_session: Option<ModelSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<ReadGuard>,
     pub(crate) stage: Stage,
 }
 
@@ -244,6 +246,7 @@ impl Journal {
             sequence,
             scope,
             model_session,
+            repository: None,
             stage: Stage::Started,
         });
         Ok(())
@@ -302,7 +305,10 @@ impl Journal {
         } else {
             (
                 text.to_owned(),
-                session.filter(|value| valid_session(value)),
+                session.filter(|value| {
+                    valid_session(value)
+                        && !pending.repository.as_ref().is_some_and(ReadGuard::isolated)
+                }),
             )
         };
         pending.stage = Stage::Ready {
@@ -328,6 +334,7 @@ impl Journal {
         if session.is_none() {
             self.data.sessions.remove(&pending.scope);
         }
+        pending.repository = None;
         pending.stage = Stage::Ack { session };
         Ok(())
     }
@@ -376,6 +383,48 @@ impl Journal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn linked_repository_replies_keep_the_read_check_but_do_not_resume_the_model() {
+        let directory = super::super::state::private_dir();
+        let state = State::open(directory.path()).unwrap();
+        let binding = "a".repeat(64);
+        let scope = "b".repeat(64);
+        let mut journal = Journal::load(&state, "example", &binding).unwrap();
+        let model = journal.model_session(&scope, &"c".repeat(64), 1);
+        journal
+            .start(json!({"sequence":1}), scope.clone(), Some(model.clone()))
+            .unwrap();
+        journal.data.pending.as_mut().unwrap().repository = Some(
+            serde_json::from_value(json!({
+                "linked":["merged_pr"],"request":"d".repeat(64)
+            }))
+            .unwrap(),
+        );
+        journal
+            .ready(
+                "private result",
+                Some("session-1766050421-a43b83c2".to_owned()),
+                false,
+            )
+            .unwrap();
+        journal.save(&state).unwrap();
+        let mut journal = Journal::load(&state, "example", &binding).unwrap();
+        assert!(
+            journal
+                .data
+                .pending
+                .as_ref()
+                .unwrap()
+                .repository
+                .as_ref()
+                .unwrap()
+                .isolated()
+        );
+        journal.ack_only(true).unwrap();
+        journal.complete().unwrap();
+        assert!(journal.previous(&scope, Some(&model)).is_none());
+    }
 
     #[test]
     fn restart_retains_ambiguous_turn_and_only_commits_confirmed_sessions() {
