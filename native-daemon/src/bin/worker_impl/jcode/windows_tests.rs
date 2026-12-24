@@ -650,6 +650,69 @@ async fn upstream_jcode_live_project_recovers_and_reads_current_text() {
 
 #[tokio::test]
 #[ignore = "requires the candidate Worker and installed Jcode as a standard user"]
+async fn upstream_jcode_worktree_recovers_from_a_locked_file() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (layout, listener) = guide_fixture().await;
+    let locked = layout.checkout.join("notes.txt");
+    fs::write(&locked, "LOCKED_BODY").unwrap();
+    let _lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(locked)
+        .unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let provider = tokio::spawn(async move {
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let raw = body.to_string();
+                assert!(exec::exact_tools(raw.as_bytes(), exec::allowed(WorkspaceAccess::Read)));
+                for private in ["LOCKED_BODY", "worktree-alias", "project with spaces"] {
+                    assert!(!raw.contains(private));
+                }
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let result = last["content"].as_str().unwrap_or_default();
+                let id = last["tool_call_id"].as_str();
+                if matches!(id, Some("tree" | "locked")) {
+                    assert_eq!(last["role"], "tool");
+                    assert!(result.contains("incomplete"));
+                    assert!(!result.contains("SAIRN_BASH_RAN") && !result.contains('\\') && !result.contains(":/"));
+                }
+                let tool = |name, id, input: Value| event(json!({"tool_calls":[{"index":0,"type":"function","id":id,"function":{"name":name,"arguments":input.to_string()}}]}), "tool_calls");
+                let payload = match (index, id) {
+                    (0, None) => tool("agentgrep", "list", json!({"mode":"find","path":".","query":"*.md"})),
+                    (1, Some("list")) if result.contains("README.md") => tool("bash", "tree", json!({"command":"echo SAIRN_BASH_RAN"})),
+                    (2, Some("tree")) => tool("read", "locked", json!({"file_path":"notes.txt"})),
+                    (3, Some("locked")) => tool("read", "readme", json!({"file_path":"README.md"})),
+                    (4, Some("readme")) if result.contains(GUIDE_README) => event(json!({"role":"assistant","content":"README_OK"}), "stop"),
+                    _ => panic!("unexpected worktree request {index}: {id:?}"),
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], payload)
+            }
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let trace = TurnTrace::default();
+    let reply = trace
+        .scope(crate::jcode::run(
+            layout.turn("inspect the worktree", None),
+            WorkspaceAccess::Read,
+            &layout.runtime,
+            &layout.repo,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reply.text.trim(), "README_OK");
+    assert_eq!(trace.tool_count(), 4);
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    layout.check_clean();
+    provider.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires the candidate Worker and installed Jcode as a standard user"]
 async fn upstream_jcode_native_read_guide_resumes_and_rejects_interruption() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (layout, listener) = guide_fixture().await;

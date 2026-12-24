@@ -30,6 +30,7 @@ The Worker checks grants, session and call IDs, the working directory, and a lim
 
 - In both modes, `agentgrep` with explicit `mode: find` and path `.` lists names using metadata only (4,096 entries per search). Other `agentgrep` modes and `bash` are available only on worktrees and see a filtered disposable copy (4,096 entries, 32 MiB). Jcode's Windows `bash` uses `cmd.exe` syntax. All command changes are discarded, even with full access.
 - `read` and `write` stage a single relative UTF-8 file (128 KiB). Only a successful, verified native `write` may persist to the Agent's checkout. Use a separate `write` to save a command result. Missing arguments do not grant file access; Jcode can return a tool error and continue the conversation.
+- On a worktree, Windows can block a source file because of permissions, a lock or security software. If that prevents a `read` or preparation of a disposable copy, the Worker returns an incomplete tool result without running that tool. Even a command unrelated to the blocked file can require the copy. Jcode can still list names with `agentgrep` in `find` mode and read other files in the same turn. Report any gaps. Do not retry the blocked operation or disable protection.
 - Paths exclude Git metadata, common credential and startup files, hard links and reparse points. Keep secrets out of workspaces: filtering cannot identify every secret.
 
 ## Confirmation and retries
@@ -42,7 +43,7 @@ Only a connection failure known to precede the initial request can trigger a sin
 
 ## Offline verification
 
-To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_WINDOWS` to the absolute path of an official Jcode executable. Run as a standard Windows user with the matching native Rust toolchain. The loopback suite uses a synthetic project and a simulated provider. It covers a Chinese project guide and cold follow-up, fragmented arguments, native error recovery, read/write permissions, disposable commands, revocation and interruption. Do not use a live provider or a real project.
+To test the real binary without a Daemon, set `SAIRN_TEST_JCODE_WINDOWS` to the absolute path of an official Jcode executable. Run as a standard Windows user with the matching native Rust toolchain. The loopback suite uses a synthetic project and a simulated provider. It covers a Chinese project guide and cold follow-up, fragmented arguments, recovery from a locked file during copy and direct read, read/write permissions, disposable commands, revocation and interruption. Do not use a live provider or a real project.
 
 ```powershell
 cargo build --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-worker-candidate

@@ -1,6 +1,6 @@
 use super::{
-    CheckedWorkspace, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    WorkspaceAccess, private_json, private_text,
+    CheckedWorkspace, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, WorkspaceAccess, private_json, private_text,
 };
 use crate::{jcode::chat::private_project_data, worker_worktree::valid_workspace_segment};
 use agent_social_local_ipc::windows::{CommandSandbox, HeldNtfsDir, hold_ntfs_dir, same_file};
@@ -16,12 +16,16 @@ use std::{
 
 const FILE_LIMIT: u64 = 128 << 10;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+const ERROR_VIRUS_INFECTED: i32 = 225;
+const ERROR_VIRUS_DELETED: i32 = 226;
 const COPY_LIMIT: u64 = 32 << 20;
 const ENTRY_LIMIT: usize = 4096;
 const PROJECT_PATH_LIMIT: usize = 1024;
 const RESULT_LIMIT: usize = 1 << 20;
 const MAX_FOREGROUND_MS: u64 = 30_000;
 const INCOMPLETE: &str = "Results are incomplete: some data was unavailable. Do not infer absence.";
+const INPUT_UNAVAILABLE: &str = "Results are incomplete: a workspace input was unavailable. The tool did not run. Do not retry this operation. Use agentgrep mode=find for names and read other available files.";
 const FIND_ONLY: &str = "Only agentgrep mode=find is available. Use path '.' for names, then read with a relative file_path for text.";
 
 pub(super) struct Workspace {
@@ -137,10 +141,9 @@ fn checked_parent(root: &Path, path: &Path, create: bool) -> io::Result<(HeldNtf
     Ok((guard, target))
 }
 
-fn read(root: &Path, path: &Path) -> io::Result<String> {
-    let (_parent, file) = checked_parent(root, path, false)?;
+fn read_text(file: &Path) -> io::Result<String> {
     let mut text = String::new();
-    regular(&file)?
+    regular(file)?
         .take(FILE_LIMIT + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > FILE_LIMIT {
@@ -169,16 +172,42 @@ fn write(root: &Path, path: &Path, text: &str, secrets: &[&str]) -> io::Result<(
     Ok(())
 }
 
+#[derive(Debug)]
+enum Staged {
+    Ready,
+    Partial,
+    Unavailable,
+}
+
+fn blocked_input(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            ERROR_ACCESS_DENIED
+                | ERROR_SHARING_VIOLATION
+                | ERROR_LOCK_VIOLATION
+                | ERROR_VIRUS_INFECTED
+                | ERROR_VIRUS_DELETED
+        )
+    )
+}
+
 fn stage_file(
     root: &Path,
     copy: &Path,
     path: &Path,
     secrets: &[&str],
     project: bool,
-) -> io::Result<()> {
-    match read(root, path) {
-        Ok(text) => write(copy, path, &text, secrets),
-        Err(error) if !project && error.kind() == io::ErrorKind::NotFound => Ok(()),
+) -> io::Result<Staged> {
+    let missing = |error: &io::Error| !project && error.kind() == io::ErrorKind::NotFound;
+    let (_parent, source) = match checked_parent(root, path, false) {
+        Err(error) if missing(&error) => return Ok(Staged::Ready),
+        checked => checked?,
+    };
+    match read_text(&source) {
+        Ok(text) => write(copy, path, &text, secrets).map(|()| Staged::Ready),
+        Err(error) if missing(&error) => Ok(Staged::Ready),
+        Err(error) if !project && blocked_input(&error) => Ok(Staged::Unavailable),
         Err(error) => Err(error),
     }
 }
@@ -290,7 +319,7 @@ fn entries(directory: &Path, secrets: &[&str]) -> io::Result<Vec<(String, bool)>
     Ok(result)
 }
 
-async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<()> {
+async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<Staged> {
     let mut directories = vec![PathBuf::new()];
     let mut remaining = COPY_LIMIT;
     let mut count = 0;
@@ -309,9 +338,14 @@ async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<(
                 directories.push(child);
             } else {
                 let mut input = Vec::new();
-                regular(&source.join(name))?
-                    .take(remaining + 1)
-                    .read_to_end(&mut input)?;
+                let loaded = regular(&source.join(name))
+                    .and_then(|file| file.take(remaining + 1).read_to_end(&mut input));
+                if let Err(error) = loaded {
+                    if error.kind() == io::ErrorKind::NotFound || blocked_input(&error) {
+                        return Ok(Staged::Unavailable);
+                    }
+                    return Err(error);
+                }
                 remaining = remaining
                     .checked_sub(input.len() as u64)
                     .ok_or(io::ErrorKind::FileTooLarge)?;
@@ -322,7 +356,7 @@ async fn copy_inputs(root: &Path, copy: &Path, secrets: &[&str]) -> io::Result<(
             tokio::task::yield_now().await;
         }
     }
-    Ok(())
+    Ok(Staged::Ready)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -494,18 +528,27 @@ impl Workspace {
             CommandSandbox::new(&self.scratch).map_err(|_| FailureCode::LocalStateInvalid)?;
         let project = matches!(self.access, WorkspaceAccess::ProjectRead(_));
         let staged = match &stage {
-            Stage::Empty => Ok(false),
-            Stage::File(file) => {
-                stage_file(root, sandbox.path(), file, secrets, project).map(|()| false)
-            }
-            Stage::Find(scope) => stage_find(root, sandbox.path(), scope, secrets, project).await,
-            Stage::Tree if !project => copy_inputs(root, sandbox.path(), secrets)
+            Stage::Empty => Ok(Staged::Ready),
+            Stage::File(file) => stage_file(root, sandbox.path(), file, secrets, project),
+            Stage::Find(scope) => stage_find(root, sandbox.path(), scope, secrets, project)
                 .await
-                .map(|()| false),
+                .map(|partial| {
+                    if partial {
+                        Staged::Partial
+                    } else {
+                        Staged::Ready
+                    }
+                }),
+            Stage::Tree if !project => copy_inputs(root, sandbox.path(), secrets).await,
             Stage::Tree | Stage::Unavailable(_) => return Err(FailureCode::WorkspaceAccessDenied),
         };
         let incomplete = match staged {
-            Ok(incomplete) => incomplete,
+            Ok(Staged::Ready) => false,
+            Ok(Staged::Partial) => true,
+            Ok(Staged::Unavailable) if frame["name"] == "write" => {
+                return Err(FailureCode::WorkspaceAccessDenied);
+            }
+            Ok(Staged::Unavailable) => return unavailable(INPUT_UNAVAILABLE),
             Err(error) => {
                 let message = match error.kind() {
                     _ if project || matches!(stage, Stage::Find(_)) => INCOMPLETE,
@@ -526,8 +569,10 @@ impl Workspace {
             let Stage::File(file) = &stage else {
                 return Err(FailureCode::JcodeExecutionFailed);
             };
+            let (_parent, staged_file) = checked_parent(sandbox.path(), file, false)
+                .map_err(|_| FailureCode::WorkspaceAccessDenied)?;
             let content =
-                read(sandbox.path(), file).map_err(|_| FailureCode::WorkspaceAccessDenied)?;
+                read_text(&staged_file).map_err(|_| FailureCode::WorkspaceAccessDenied)?;
             if frame["input"]["content"].as_str() != Some(content.as_str()) {
                 return Err(FailureCode::JcodeExecutionFailed);
             }
@@ -650,6 +695,106 @@ mod tests {
             Err(WorkspaceAccessDenied)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_worktree_input_stops_only_the_affected_read_tool() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let parent = scratch.path().join("private");
+        agent_social_local_ipc::private_dir(&parent, true)?;
+        let path = root.path().join("locked.txt");
+        fs::write(&path, "locked body")?;
+        let lock = OpenOptions::new().read(true).share_mode(0).open(&path)?;
+        let mut workspace = Workspace {
+            root: Arc::new(CheckedWorkspace::open(root.path()).unwrap()),
+            access: WorkspaceAccess::Read,
+            scratch: parent,
+        };
+        let binary = Path::new("must-not-run");
+        for access in [WorkspaceAccess::Read, WorkspaceAccess::Full] {
+            workspace.access = access;
+            for request in [
+                call("read", json!({"file_path":"locked.txt"})),
+                call(
+                    "agentgrep",
+                    json!({"mode":"grep","query":"text","path":"."}),
+                ),
+                call("bash", json!({"command":"dir"})),
+            ] {
+                let result = workspace.execute(&request, binary, &[]).await.unwrap();
+                assert_eq!(
+                    result,
+                    json!({"type":"result","id":7,"error":INPUT_UNAVAILABLE})
+                );
+            }
+        }
+        let write = call(
+            "write",
+            json!({"file_path":"locked.txt","content":"replacement"}),
+        );
+        assert_eq!(
+            workspace.execute(&write, binary, &[]).await,
+            Err(WorkspaceAccessDenied)
+        );
+        drop(lock);
+        assert_eq!(fs::read(&path)?, b"locked body");
+        let read = call("read", json!({"file_path":"locked.txt"}));
+        assert_eq!(
+            workspace.execute(&read, binary, &["locked body"]).await,
+            Err(WorkspaceAccessDenied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_parent_guard_is_not_a_blocked_input_file() -> io::Result<()> {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let root = tempfile::tempdir()?;
+        let copy = tempfile::tempdir()?;
+        let directory = root.path().join("subdir");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("notes.txt"), "example")?;
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&directory)?;
+        let path = Path::new("subdir/notes.txt");
+        let error = checked_parent(root.path(), path, false).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert!(stage_file(root.path(), copy.path(), path, &[], false).is_err());
+        assert!(!copy.path().join(path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn losing_an_enumerated_file_invalidates_the_copy() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let copy = tempfile::tempdir()?;
+        fs::write(root.path().join("first.txt"), "first")?;
+        let second = root.path().join("second.txt");
+        fs::write(&second, "second")?;
+        let (result, removed) = tokio::join!(
+            biased;
+            copy_inputs(root.path(), copy.path(), &[]),
+            async {
+                assert!(copy.path().join("first.txt").is_file());
+                fs::remove_file(second)
+            }
+        );
+        removed?;
+        assert!(matches!(result?, Staged::Unavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn only_windows_input_blocks_are_recoverable() {
+        for code in [5, 32, 33, 225, 226] {
+            assert!(blocked_input(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!blocked_input(&denied()));
+        assert!(!blocked_input(&io::Error::from_raw_os_error(87)));
     }
 
     #[tokio::test]
