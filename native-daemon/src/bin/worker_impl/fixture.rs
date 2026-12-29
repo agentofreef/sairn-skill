@@ -104,7 +104,7 @@ pub(crate) fn run(
         let result = tokio::select! {
             biased;
             _ = parent => Ok(()),
-            result = drive(&local, enrollment, &remote, &mut presence_due, &mut preparing) => result,
+            result = super::repository::with_public_budget(drive(&local, enrollment, &remote, &mut presence_due, &mut preparing)) => result,
         };
         let _ = time::timeout(Duration::from_millis(750), async {
             tokio::join!(async {
@@ -892,11 +892,11 @@ pub(crate) fn model_prompt(
         prompt["worktree_guidance"] = Value::String(match access {
             WorkspaceAccess::ProjectRead(_) => {
                 let tools = if cfg!(windows) {
-                    "Use agentgrep in find mode with path '.' for names, and read with file_path for individual files."
+                    "Use agentgrep in find mode with path '.' for names, and read with file_path for individual files up to 128 KiB. Do not retry oversized or blocked files."
                 } else {
                     "Use project_list with path '.' or a relative directory (follow next_offset using offset), and project_read for individual files."
                 };
-                format!("The entire authorized project is read-only. {tools} Inspect current files relevant to the question, including on follow-ups. Use relative paths only. No commands or edits. Some files may be excluded or blocked. Continue with other files and say when the evidence is incomplete; never infer an empty project from a failed read.")
+                format!("The entire authorized project is read-only. {tools} For a project overview, start with the README and relevant documentation. Inspect only files relevant to the question, including on follow-ups. Use relative paths only. No commands or edits. Continue with other files if one is blocked. Report incomplete evidence when it affects the answer, not unrelated gaps. Never infer an empty project from a failed read.")
             }
             WorkspaceAccess::None if matches!(mode, "live" | "unlinked") =>
                 "This request has no project access. Do not inspect or disclose local files, paths or any previously read information.".into(),
@@ -1293,6 +1293,10 @@ fn live_projects_describe_real_read_only_files_to_all_authorized_humans() {
         assert_eq!(prompt["workspace"]["access"], "project-read");
         let guidance = prompt["worktree_guidance"].as_str().unwrap();
         assert!(guidance.contains("read-only") && guidance.contains("incomplete"));
+        assert!(guidance.contains("overview") && guidance.contains("README"));
+        if cfg!(windows) {
+            assert!(guidance.contains("128 KiB"));
+        }
         assert!(!prompt.to_string().contains("124"));
     }
     let prompt = model_prompt(

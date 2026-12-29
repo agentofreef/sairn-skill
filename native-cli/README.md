@@ -535,6 +535,17 @@ scan is marked `partial` when it cannot establish the latest results. Only `ok`
 with an empty list means zero for **that category**. No grant, denial, malformed
 responses, rate limits and unavailability are not empty results.
 
+Kit 0.3.17 combines a public open-and-merged PR question into one scan of up
+to three pages of 30 recently updated PRs. It ranks creation and merge
+times separately. If a state never appeared in a truncated scan, one
+targeted page can check that state within the same 15-second deadline.
+An interrupted scan can retain earlier verified matches as a partial
+sample; only a proven complete list can establish absence. A Worker
+observing an anonymous rate limit pauses subsequent public lookups until
+the retry/reset time (one minute if unknown). It does not borrow a login,
+automatically repeat a request, or replay old answers. The linked GitHub
+authorization path is separate.
+
 The default tests use a loopback GitHub fixture. For a separate **online** smoke
 test, set `SAIRN_TEST_PUBLIC_REPOSITORY` to an approved public `OWNER/REPO` and
 run `cargo test --locked --manifest-path native-daemon/Cargo.toml --features worker-candidate --bin agent-social-worker-candidate public_repository_pr_smoke -- --ignored --nocapture`.

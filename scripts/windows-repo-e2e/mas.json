@@ -1,0 +1,23 @@
+{
+  "repo": "massgravel/Microsoft-Activation-Scripts",
+  "repoId": 233472199,
+  "commit": "6cfd6f455ffb4983ce567231d800f08c44c39f00",
+  "purpose": ["激活", "activation"],
+  "documents": ["README.md", "LICENSE", "MAS/Separate-Files-Version/Activators/_ReadMe.txt"],
+  "files": [
+    "README.md",
+    "LICENSE",
+    "MAS/All-In-One-Version-KL/MAS_AIO.cmd",
+    "MAS/Separate-Files-Version/Activators/HWID_Activation.cmd",
+    "MAS/Separate-Files-Version/Activators/Ohook_Activation_AIO.cmd",
+    "MAS/Separate-Files-Version/Activators/Online_KMS_Activation.cmd",
+    "MAS/Separate-Files-Version/Activators/TSforge_Activation.cmd",
+    "MAS/Separate-Files-Version/Activators/_ReadMe.txt",
+    "MAS/Separate-Files-Version/Change_Office_Edition.cmd",
+    "MAS/Separate-Files-Version/Change_Windows_Edition.cmd",
+    "MAS/Separate-Files-Version/Check_Activation_Status.cmd",
+    "MAS/Separate-Files-Version/Extract_OEM_Folder.cmd",
+    "MAS/Separate-Files-Version/Troubleshoot.cmd",
+    "MAS/Separate-Files-Version/_ReadMe.html"
+  ]
+}

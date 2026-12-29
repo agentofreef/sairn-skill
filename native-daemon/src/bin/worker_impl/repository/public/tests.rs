@@ -31,13 +31,23 @@ async fn public_repository_pr_smoke() {
     use crate::repository::{GitHub, safe_metadata};
     let repository = std::env::var("SAIRN_TEST_PUBLIC_REPOSITORY").unwrap();
     let source = GitHub::Public(&repository);
-    LIVE.scope((), async {
-        let (opened, merged) = tokio::join!(
-            recent(&repository, Kind::OpenPr, &[]),
-            recent(&repository, Kind::MergedPr, &[])
-        );
+    with_public_budget(LIVE.scope((), async {
+        let [opened, merged] = pulls(&repository, &[]).await;
+        let mut complete = true;
         for (kind, result) in [(Kind::OpenPr, opened), (Kind::MergedPr, merged)] {
-            let page = source.checked(kind, result.unwrap()).unwrap();
+            let page = match result.and_then(|page| source.checked(kind, page)) {
+                Ok(page) => page,
+                Err(error) => {
+                    println!(
+                        "{}: {error:?}, retry_after_seconds={:?}",
+                        kind.wire(),
+                        pause_seconds()
+                    );
+                    complete = false;
+                    continue;
+                }
+            };
+            complete &= page["status"] == "ok";
             assert!(safe_metadata(&page, &["fixture-only"]));
             let items = page["items"].as_array().unwrap();
             let dates = items.iter().map(|item| timestamp(&item["at"]).unwrap());
@@ -48,11 +58,23 @@ async fn public_repository_pr_smoke() {
                 .collect();
             println!("{}: {} {numbers:?}", kind.wire(), page["status"]);
         }
-    })
+        assert!(complete, "Public PR smoke did not establish both lists");
+    }))
     .await;
 }
 
 async fn fixture(kind: Kind, pages: Vec<Response>) -> (Result<Value, Failure>, Vec<String>) {
+    serve(pages, recent(REPO, kind, &["fixture-secret"])).await
+}
+
+async fn paired(pages: Vec<Response>) -> ([Result<Value, Failure>; 2], Vec<String>) {
+    serve(pages, pulls(REPO, &["fixture-secret"])).await
+}
+
+async fn serve<Output>(
+    pages: Vec<Response>,
+    read: impl Future<Output = Output>,
+) -> (Output, Vec<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (send, mut received) = mpsc::unbounded_channel();
@@ -63,9 +85,7 @@ async fn fixture(kind: Kind, pages: Vec<Response>) -> (Result<Value, Failure>, V
         async move { response }
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let result = SERVER
-        .scope(address, recent(REPO, kind, &["fixture-secret"]))
-        .await;
+    let result = SERVER.scope(address, read).await;
     server.abort();
     let mut paths = Vec::new();
     while let Ok((method, uri, headers)) = received.try_recv() {
@@ -90,15 +110,109 @@ fn more(rows: Value) -> Response {
 }
 
 fn open(number: u64) -> Value {
-    json!({"state":"open", "number":number, "title":"  Test change  ",
+    json!({"state":"open", "number":number, "title":"  Test change  ", "merged_at":null,
+        "base":{"repo":{"private":false,"full_name":REPO}},
         "created_at":format!("2026-10-{number:02}T00:00:00Z"),
         "html_url":"https://elsewhere.invalid/secret", "body":"not evidence"})
 }
 
 fn closed(number: u64, updated: u64, merged: Option<u64>) -> Value {
     json!({"state":"closed", "number":number, "title":"  Change  ",
+        "base":{"repo":{"private":false,"full_name":REPO}},
         "updated_at":format!("2026-10-{updated:02}T00:00:00Z"),
         "merged_at":merged.map(|day| format!("2026-10-{day:02}T00:00:00Z"))})
+}
+
+fn active(number: u64, updated: u64) -> Value {
+    let mut row = open(number);
+    row["updated_at"] = json!(format!("2026-10-{updated:02}T00:00:00Z"));
+    row["merged_at"] = Value::Null;
+    row
+}
+
+#[tokio::test]
+async fn one_public_page_can_prove_both_lists_even_with_no_remaining_quota() {
+    let rows = json!([
+        active(1, 29),
+        closed(10, 28, None),
+        closed(11, 27, Some(4)),
+        active(5, 22),
+        closed(12, 21, Some(19))
+    ]);
+    let last = ([("x-ratelimit-remaining", "0")], Json(rows)).into_response();
+    let ([opened, merged], paths) = paired(vec![last]).await;
+    assert_eq!(
+        paths,
+        [format!(
+            "/repos/{REPO}/pulls?state=all&sort=updated&direction=desc&per_page=30&page=1"
+        )]
+    );
+    for (page, expected) in [(opened, [5, 1]), (merged, [12, 11])] {
+        let page = page.unwrap();
+        assert_eq!(page["status"], "ok");
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["number"], expected[0]);
+        assert_eq!(items[1]["number"], expected[1]);
+    }
+}
+
+#[tokio::test]
+async fn updated_order_is_not_creation_order_and_does_not_prove_an_empty_merge_list() {
+    let first = more(json!([
+        active(2, 28),
+        active(4, 27),
+        active(3, 26),
+        active(1, 25),
+        active(5, 24)
+    ]));
+    let second = Json(json!([active(12, 16), closed(10, 15, Some(8))])).into_response();
+    let ([opened, merged], paths) = paired(vec![first, second]).await;
+    assert_eq!(paths.len(), 2);
+    let opened = opened.unwrap();
+    assert_eq!(opened["items"][0]["number"], 12);
+    assert_eq!(opened["items"][4]["number"], 2);
+    assert_eq!(merged.unwrap()["items"][0]["number"], 10);
+}
+
+#[tokio::test]
+async fn completed_category_survives_an_interrupted_sibling_without_claiming_absence() {
+    let first = more(json!([
+        active(9, 23),
+        active(8, 22),
+        active(7, 21),
+        active(6, 20),
+        active(5, 16),
+        closed(10, 4, None)
+    ]));
+    let ([opened, merged], paths) =
+        paired(vec![first, StatusCode::TOO_MANY_REQUESTS.into_response()]).await;
+    assert_eq!(paths.len(), 2);
+    assert_eq!(opened.unwrap()["status"], "ok");
+    assert_eq!(merged, Err(Failure::RateLimited));
+}
+
+#[tokio::test]
+async fn reject_ambiguous_or_misattributed_mixed_pages() {
+    for row in [
+        json!({"state":"other","updated_at":"2026-10-01T00:00:00Z"}),
+        active(5, 2),
+        active(2, 30),
+        closed(7, 16, Some(9)),
+        {
+            let mut row = active(4, 14);
+            row["base"] = json!({"repo":{"full_name":"other/project","private":false}});
+            row
+        },
+    ] {
+        let ([opened, merged], _) = paired(vec![
+            more(json!([active(7, 20)])),
+            Json(json!([row])).into_response(),
+        ])
+        .await;
+        assert_eq!(opened, Err(Failure::Invalid));
+        assert_eq!(merged, Err(Failure::Invalid));
+    }
 }
 
 #[tokio::test]
@@ -141,16 +255,14 @@ async fn a_repository_question_combines_local_history_with_independent_open_and_
                 assert_eq!(uri.path(), "/repos/example/test-repo/pulls");
                 let query = uri.query().unwrap();
                 assert!(!query.contains("other-repo"));
-                if query.starts_with("state=open&") {
-                    Json(json!([])).into_response()
-                } else {
-                    assert!(query.starts_with("state=closed&"));
-                    if limited.load(Ordering::Relaxed) {
-                        return (StatusCode::FORBIDDEN, [("x-ratelimit-remaining", "0")])
-                            .into_response();
-                    }
-                    Json(json!([closed(12, 15, None), closed(10, 14, Some(8))])).into_response()
+                if !query.starts_with("state=all&sort=updated&direction=desc&") {
+                    return StatusCode::BAD_REQUEST.into_response();
                 }
+                if limited.load(Ordering::Relaxed) {
+                    return (StatusCode::FORBIDDEN, [("x-ratelimit-remaining", "0")])
+                        .into_response();
+                }
+                Json(json!([closed(12, 15, None), closed(10, 14, Some(8))])).into_response()
             },
         )
         .with_state(limited.clone());
@@ -186,13 +298,12 @@ async fn a_repository_question_combines_local_history_with_independent_open_and_
             )
         };
         let mut question = Question::new("这个项目最新有哪些PR？另有 other/other-repo");
-        let guard = SERVER
-            .scope(
-                address,
-                question.prepare(&grants, &remote, history, &["example-token"]),
-            )
-            .await
-            .unwrap();
+        let guard = with_public_budget(SERVER.scope(
+            address,
+            question.prepare(&grants, &remote, history, &["example-token"]),
+        ))
+        .await
+        .unwrap();
         assert!(!guard.isolated());
         let (mode, access) = if direct {
             ("project", WorkspaceAccess::Read)
@@ -213,14 +324,22 @@ async fn a_repository_question_combines_local_history_with_independent_open_and_
         )
         .unwrap();
         let evidence = &prompt["repository"];
-        assert_eq!(evidence["github"]["open_pr"]["status"], "ok");
-        assert_eq!(evidence["github"]["open_pr"]["items"], json!([]));
         if throttled {
+            assert!(matches!(
+                evidence["github"]["retry_after_seconds"].as_u64(),
+                Some(1..=60)
+            ));
+            assert_eq!(
+                evidence["github"]["open_pr"],
+                json!({"status":"rate_limited"})
+            );
             assert_eq!(
                 evidence["github"]["merged_pr"],
                 json!({"status":"rate_limited"})
             );
         } else {
+            assert_eq!(evidence["github"]["open_pr"]["status"], "ok");
+            assert_eq!(evidence["github"]["open_pr"]["items"], json!([]));
             assert_eq!(evidence["github"]["merged_pr"]["items"][0]["number"], 10);
         }
         assert_eq!(evidence["local_git"]["commits"][0]["title"], "Initial ✓");
@@ -369,14 +488,20 @@ async fn commits_deduplicate_and_sort_across_the_bounded_sample() {
     };
     let pages = (1..=MAX_PAGES)
         .map(|page| {
-            more(json!([
+            let mut response = more(json!([
                 commit(1),
                 commit(2),
                 commit(3),
                 commit(4),
                 commit(5),
                 commit(5 + page)
-            ]))
+            ]));
+            if page == MAX_PAGES {
+                response
+                    .headers_mut()
+                    .insert("x-ratelimit-remaining", "0".parse().unwrap());
+            }
+            response
         })
         .collect();
     let (result, paths) = fixture(Kind::Commit, pages).await;
@@ -546,7 +671,222 @@ async fn distinguishes_denials_limits_and_transport_failures_without_redirects_o
         ],
     )
     .await;
-    assert_eq!(result, Err(Failure::RateLimited));
+    let partial = result.unwrap();
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["partial_reason"], "rate_limited");
+    assert!(
+        crate::repository::GitHub::Public(REPO)
+            .checked(Kind::MergedPr, partial.clone())
+            .is_ok()
+    );
+    assert!(
+        crate::repository::GitHub::Linked(REPO, true)
+            .checked(Kind::MergedPr, partial.clone())
+            .is_err()
+    );
+    assert_eq!(partial["items"][0]["number"], 1);
+}
+
+#[tokio::test]
+async fn last_allowed_page_is_evidence_not_permission_to_request_another() {
+    let mut first = more(json!([closed(1, 10, Some(8))]));
+    first
+        .headers_mut()
+        .insert("x-ratelimit-remaining", "0".parse().unwrap());
+    let (result, paths) =
+        fixture(Kind::MergedPr, vec![first, Json(json!([])).into_response()]).await;
+    assert_eq!(paths.len(), 1);
+    let page = result.unwrap();
+    assert_eq!(page["status"], "partial");
+    assert_eq!(page["items"][0]["number"], 1);
+}
+
+#[tokio::test]
+async fn exhausted_quota_stops_the_next_turn_without_retry_or_cached_answers() {
+    for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let response = (
+            status,
+            [("x-ratelimit-remaining", "0"), ("retry-after", "120")],
+            Json([active(1, 2)]),
+        )
+            .into_response();
+        let (results, paths) = with_public_budget(serve(
+            vec![response, Json(json!([])).into_response()],
+            async {
+                let first = pulls(REPO, &[]).await;
+                let second = pulls(REPO, &[]).await;
+                (first, second, pause_seconds())
+            },
+        ))
+        .await;
+        assert_eq!(paths.len(), 1);
+        assert_eq!(results.0[0].is_ok(), status == StatusCode::OK);
+        assert!(
+            results
+                .1
+                .iter()
+                .all(|page| *page == Err(Failure::RateLimited))
+        );
+        assert!((119..=120).contains(&results.2.unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn closed_without_merges_is_not_a_missing_state_or_proof_of_zero() {
+    let pages = (1..=MAX_PAGES)
+        .map(|index| more(json!([closed(index as u64, 20, None)])))
+        .chain([Json(json!([])).into_response()])
+        .collect();
+    let ([opened, merged], paths) = paired(pages).await;
+    assert_eq!(paths.len(), MAX_PAGES + 1);
+    assert!(paths.last().unwrap().contains("state=open"));
+    assert_eq!(opened.unwrap()["status"], "ok");
+    assert_eq!(merged.unwrap()["status"], "partial");
+
+    let pages = (1..=MAX_PAGES)
+        .map(|index| {
+            more(json!([
+                active(15 + index as u64, 20),
+                closed(index as u64, 20, None)
+            ]))
+        })
+        .chain([Json(json!([closed(1, 20, None)])).into_response()])
+        .collect();
+    let (results, paths) = paired(pages).await;
+    assert_eq!(paths.len(), MAX_PAGES);
+    for page in results {
+        assert_eq!(page.unwrap()["status"], "partial");
+    }
+}
+
+#[tokio::test]
+async fn require_public_pull_identity_on_every_mixed_page() {
+    for base in [
+        Value::Null,
+        json!({"repo":{"full_name":REPO,"private":true}}),
+    ] {
+        let mut row = active(2, 3);
+        if base.is_null() {
+            row.as_object_mut().unwrap().remove("base");
+        } else {
+            row["base"] = base;
+        }
+        let ([opened, merged], _) = paired(vec![Json([row]).into_response()]).await;
+        assert_eq!(opened, Err(Failure::Invalid));
+        assert_eq!(merged, Err(Failure::Invalid));
+    }
+}
+
+#[tokio::test]
+async fn later_page_capacity_does_not_erase_validated_prs() {
+    let first = more(json!([active(4, 18), closed(7, 15, Some(3))]));
+    let large = Response::new(Body::from(vec![b' '; MAX_BYTES + 1]));
+    let ([opened, merged], _) = paired(vec![first, large]).await;
+    for page in [opened, merged] {
+        let page = page.unwrap();
+        assert_eq!(page["status"], "partial");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn targeted_capacity_failure_preserves_the_proven_list() {
+    let mut pages: Vec<_> = (1..=MAX_PAGES)
+        .map(|page| {
+            let latest = 30 - page as u64 * 6;
+            more(json!(
+                (latest - 5..=latest)
+                    .rev()
+                    .map(|day| active(day, day))
+                    .collect::<Vec<_>>()
+            ))
+        })
+        .collect();
+    pages.push(Response::new(Body::from(vec![b' '; MAX_BYTES + 1])));
+    let ([opened, merged], paths) = paired(pages).await;
+    assert_eq!(paths.len(), MAX_PAGES + 1);
+    assert_eq!(opened.unwrap()["status"], "ok");
+    assert_eq!(merged, Err(Failure::Unavailable));
+}
+
+#[tokio::test]
+async fn advertised_next_page_cannot_confirm_an_empty_category_by_disappearing() {
+    let ([opened, merged], _) = paired(vec![
+        more(json!([active(7, 9)])),
+        Json(json!([])).into_response(),
+    ])
+    .await;
+    assert_eq!(opened.unwrap()["status"], "partial");
+    assert_eq!(merged, Err(Failure::Unavailable));
+}
+
+#[tokio::test]
+async fn narrow_an_unproven_category_after_the_mixed_window() {
+    for rare_open in [true, false] {
+        let mut pages: Vec<_> = (0..MAX_PAGES)
+            .map(|index| {
+                let first = 25 - index as u64 * 6;
+                let rows: Vec<_> = (first - 5..=first)
+                    .rev()
+                    .map(|day| {
+                        if rare_open {
+                            closed(day, day, Some(day))
+                        } else {
+                            active(day, day)
+                        }
+                    })
+                    .collect();
+                more(json!(rows))
+            })
+            .collect();
+        let rare = if rare_open {
+            active(2, 2)
+        } else {
+            closed(2, 2, Some(2))
+        };
+        pages.push(Json([rare]).into_response());
+        let ([opened, merged], paths) = paired(pages).await;
+        assert_eq!(paths.len(), MAX_PAGES + 1);
+        let expected = if rare_open {
+            "state=open&sort=created"
+        } else {
+            "state=closed&sort=updated"
+        };
+        assert!(paths.last().unwrap().contains(expected));
+        let (rare, dense) = if rare_open {
+            (opened, merged)
+        } else {
+            (merged, opened)
+        };
+        let rare = rare.unwrap();
+        assert_eq!(rare["status"], "ok");
+        assert_eq!(rare["items"][0]["number"], 2);
+        assert_eq!(dense.unwrap()["status"], "ok");
+    }
+}
+
+#[tokio::test]
+async fn later_failure_never_turns_into_an_empty_or_unauthorized_result() {
+    for (status, failure) in [
+        (StatusCode::TOO_MANY_REQUESTS, Failure::RateLimited),
+        (StatusCode::SERVICE_UNAVAILABLE, Failure::Unavailable),
+        (StatusCode::NOT_FOUND, Failure::Denied),
+        (StatusCode::UNAUTHORIZED, Failure::Denied),
+    ] {
+        for merged in [None, Some(1)] {
+            let first = more(json!([closed(1, 10, merged)]));
+            let (result, paths) =
+                fixture(Kind::MergedPr, vec![first, status.into_response()]).await;
+            assert_eq!(paths.len(), 2);
+            if merged.is_some() && failure != Failure::Denied {
+                let page = result.unwrap();
+                assert_eq!(page["status"], "partial");
+                assert_eq!(page["items"][0]["number"], 1);
+            } else {
+                assert_eq!(result, Err(failure));
+            }
+        }
+    }
 }
 
 #[tokio::test]

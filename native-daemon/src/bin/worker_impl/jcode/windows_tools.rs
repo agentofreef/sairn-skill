@@ -26,6 +26,7 @@ const RESULT_LIMIT: usize = 1 << 20;
 const MAX_FOREGROUND_MS: u64 = 30_000;
 const INCOMPLETE: &str = "Results are incomplete: some data was unavailable. Do not infer absence.";
 const INPUT_UNAVAILABLE: &str = "Results are incomplete: a workspace input was unavailable. The tool did not run. Do not retry this operation. Use agentgrep mode=find for names and read other available files.";
+const INPUT_TOO_LARGE: &str = "Results are incomplete: this file exceeds the 128 KiB read limit. Do not retry this file. Read other available files.";
 const FIND_ONLY: &str = "Only agentgrep mode=find is available. Use path '.' for names, then read with a relative file_path for text.";
 
 pub(super) struct Workspace {
@@ -141,9 +142,32 @@ fn checked_parent(root: &Path, path: &Path, create: bool) -> io::Result<(HeldNtf
     Ok((guard, target))
 }
 
+fn bounded_file(path: &Path) -> io::Result<File> {
+    let attributes = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    same_file(&attributes, &attributes)?;
+    if attributes.metadata()?.len() > FILE_LIMIT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let file = match regular(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(denied()),
+        opened => opened?,
+    };
+    if !same_file(&attributes, &file)? {
+        return Err(denied());
+    }
+    if file.metadata()?.len() > FILE_LIMIT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(file)
+}
+
 fn read_text(file: &Path) -> io::Result<String> {
     let mut text = String::new();
-    regular(file)?
+    bounded_file(file)?
         .take(FILE_LIMIT + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > FILE_LIMIT {
@@ -160,7 +184,7 @@ fn write(root: &Path, path: &Path, text: &str, secrets: &[&str]) -> io::Result<(
         return Err(denied());
     }
     let (_parent, file) = checked_parent(root, path, true)?;
-    match regular(&file) {
+    match bounded_file(&file) {
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
@@ -551,6 +575,9 @@ impl Workspace {
             Ok(Staged::Unavailable) => return unavailable(INPUT_UNAVAILABLE),
             Err(error) => {
                 let message = match error.kind() {
+                    io::ErrorKind::FileTooLarge if matches!(stage, Stage::File(_)) => {
+                        INPUT_TOO_LARGE
+                    }
                     _ if project || matches!(stage, Stage::Find(_)) => INCOMPLETE,
                     io::ErrorKind::InvalidData => "Expected a UTF-8 text file.",
                     io::ErrorKind::FileTooLarge => "Workspace input exceeds the sandbox limit.",
@@ -694,6 +721,127 @@ mod tests {
             workspace.execute(&request, binary, &[]).await,
             Err(WorkspaceAccessDenied)
         );
+        Ok(())
+    }
+
+    fn locked_oversized_text(path: &Path) -> io::Result<File> {
+        fs::write(path, vec![b'a'; FILE_LIMIT as usize + 1])?;
+        let lock = OpenOptions::new().read(true).share_mode(0).open(path)?;
+        assert_eq!(
+            File::open(path).unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
+        Ok(lock)
+    }
+
+    #[test]
+    fn single_file_limit_rejects_locked_text_before_content_access() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = Path::new("large.txt");
+        let source = root.path().join(path);
+        let _lock = locked_oversized_text(&source)?;
+        let other = Path::new("notes.txt");
+        fs::write(root.path().join(other), "available")?;
+        for project in [true, false] {
+            let copy = tempfile::tempdir()?;
+            let error = stage_file(root.path(), copy.path(), path, &[], project).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            assert_eq!(copy.path().read_dir()?.count(), 0);
+            stage_file(root.path(), copy.path(), other, &[], project)?;
+            assert_eq!(fs::read(copy.path().join(other))?, b"available");
+        }
+        assert_eq!(
+            read_text(&source).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_file_limit_accepts_an_authorized_script_at_the_limit() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let script = "echo ok\n".repeat(16 * 1024);
+        assert_eq!(script.len() as u64, FILE_LIMIT);
+        fs::write(root.path().join("example.ps1"), &script)?;
+        for project in [true, false] {
+            let copy = tempfile::tempdir()?;
+            let path = relative("example.ps1", project).unwrap().unwrap();
+            let staged = stage_file(root.path(), copy.path(), &path, &[], project)?;
+            assert!(matches!(staged, Staged::Ready));
+            assert_eq!(fs::read_to_string(copy.path().join(path))?, script);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_file_limit_does_not_disclose_the_size_of_a_hard_link() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let owner = outside.path().join("owner.txt");
+        let path = Path::new("alias.txt");
+        fs::write(&owner, vec![b'a'; FILE_LIMIT as usize + 1])?;
+        fs::hard_link(&owner, root.path().join(path))?;
+        let _lock = OpenOptions::new().read(true).share_mode(0).open(&owner)?;
+        for project in [true, false] {
+            let copy = tempfile::tempdir()?;
+            let error = stage_file(root.path(), copy.path(), path, &[], project).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(copy.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_file_limit_keeps_locked_names_available_to_find() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = Path::new("large.txt");
+        let _lock = locked_oversized_text(&root.path().join(path))?;
+        for project in [true, false] {
+            for scope in [Path::new(""), path] {
+                let copy = tempfile::tempdir()?;
+                assert!(!stage_find(root.path(), copy.path(), scope, &[], project).await?);
+                assert_eq!(fs::read(copy.path().join(path))?, b"large.txt");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_file_limit_tells_jcode_to_skip_only_the_oversized_input() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let parent = scratch.path().join("private");
+        agent_social_local_ipc::private_dir(&parent, true)?;
+        let _lock = locked_oversized_text(&root.path().join("large.txt"))?;
+        let checked = Arc::new(CheckedWorkspace::open(root.path()).unwrap());
+        let project = WorkspaceAccess::ProjectRead(checked.directory.identity());
+        let request = call("read", json!({"file_path":"large.txt"}));
+        let binary = Path::new("must-not-run");
+        for access in [project, WorkspaceAccess::Read, WorkspaceAccess::Full] {
+            let workspace = Workspace {
+                root: Arc::clone(&checked),
+                access,
+                scratch: parent.clone(),
+            };
+            let result = workspace.execute(&request, binary, &[]).await.unwrap();
+            assert_eq!(result["id"], request["id"]);
+            let message = result["error"].as_str().unwrap();
+            assert!(message.contains("128 KiB"), "{message}");
+            assert!(message.contains("Do not retry"), "{message}");
+            assert!(message.contains("other available files"), "{message}");
+            if access == WorkspaceAccess::Full {
+                let write = call(
+                    "write",
+                    json!({"file_path":"large.txt","content":"replacement"}),
+                );
+                let result = workspace.execute(&write, binary, &[]).await.unwrap();
+                assert_eq!(result["error"], INPUT_TOO_LARGE);
+                assert_eq!(
+                    fs::metadata(root.path().join("large.txt"))?.len(),
+                    FILE_LIMIT + 1
+                );
+            }
+        }
         Ok(())
     }
 
