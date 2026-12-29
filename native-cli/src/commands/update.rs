@@ -549,10 +549,24 @@ fn update_result(output: Output, style: Style) -> Result<Reply> {
                 .as_str()
                 .filter(|version| version_key(version).is_some()),
         ) {
-            let guidance = if body["Pinned"] == true {
-                "Check the selected branch or tag. Reinstalling that same ref may not advance it."
-            } else {
-                "Check the original Skill folder. For a standalone Claude Code copy, see 'Repair an older Claude Code copy' in the Windows setup guide (skills add, not skills update)."
+            let guidance = match body["Pinned"].as_bool() {
+                Some(true) => {
+                    let lock = match body["Scope"].as_str() {
+                        Some("project") => "project lock (skills-lock.json)",
+                        Some("global") => "global lock (.agents/.skill-lock.json)",
+                        _ => "original Skill lock",
+                    };
+                    format!(
+                        "The {lock} pins sairn-init to a branch or tag. 'skills update' preserves that choice. \
+                         Use 'skills add' only if you choose to return to the default branch. \
+                         Follow the Windows setup guide to re-add only the previously installed Skills \
+                         from agentofreef/sairn-skill in the same scope."
+                    )
+                }
+                Some(false) if body["Agent"] == "claude-code" => {
+                    "See 'Repair an older Claude Code copy' in the Windows setup guide to refresh this standalone copy with 'skills add'.".to_owned()
+                }
+                _ => "Check the original Skill folder, source and branch before retrying.".to_owned(),
             };
             return Err(Error::new(
                 7,
@@ -1085,6 +1099,88 @@ mod tests {
             assert!(report.contains(reason), "{report}");
             assert!(!report.contains("secret"));
         }
+    }
+
+    fn stale_skill_message(mut body: Value) -> String {
+        body["Status"] = json!("skill-refresh-failed");
+        body["LocalPinVersion"] = json!("0.3.15");
+        body["RemoteVersion"] = json!("0.3.16");
+        body["Directory"] = json!(r"C:\private\project");
+        body["Command"] = json!("npx.cmd skills add private");
+        body["Ref"] = json!("private-branch");
+        body["Detail"] = json!("private detail");
+        let output = Output {
+            status: Default::default(),
+            stdout: serde_json::to_vec(&body).unwrap(),
+            stderr: b"private".to_vec(),
+        };
+        let style = Style {
+            json: true,
+            prompt: false,
+        };
+        let error = update_result(output, style).err().unwrap();
+        assert_eq!(error.exit, 7);
+        let report = serde_json::to_value(error).unwrap();
+        assert_eq!(report["code"], "skill_refresh_failed");
+        let message = report["message"].as_str().unwrap();
+        assert!(message.contains("0.3.15") && message.contains("0.3.16"));
+        assert!(!message.contains("private"));
+        message.to_owned()
+    }
+
+    #[test]
+    fn stale_pins_explain_the_lock_and_how_to_choose_the_default_branch() {
+        for mut fields in [
+            json!({"Scope":"project","Agent":"codex"}),
+            json!({"Scope":"global","Agent":"claude-code"}),
+            json!({"Scope":"private"}),
+            json!({}),
+        ] {
+            fields["Pinned"] = json!(true);
+            let message = stale_skill_message(fields.clone());
+            for expected in [
+                "branch or tag",
+                "lock",
+                "skills update",
+                "preserves",
+                "default branch",
+                "skills add",
+                "agentofreef/sairn-skill",
+                "only the previously installed Skills",
+                "same scope",
+                "Windows setup guide",
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert_eq!(
+                message.contains("skills-lock.json"),
+                fields["Scope"] == "project"
+            );
+            assert_eq!(
+                message.contains(".agents/.skill-lock.json"),
+                fields["Scope"] == "global"
+            );
+            assert!(!message.contains("Claude"));
+        }
+    }
+
+    #[test]
+    fn stale_copy_repair_requires_an_explicitly_unpinned_claude_copy() {
+        for fields in [
+            json!({}),
+            json!({"Pinned":false}),
+            json!({"Pinned":false,"Scope":"project","Agent":"codex"}),
+            json!({"Pinned":false,"Agent":"private"}),
+            json!({"Agent":"claude-code"}),
+            json!({"Pinned":"false","Agent":"claude-code"}),
+        ] {
+            let message = stale_skill_message(fields);
+            assert!(!message.contains("Claude"), "{message}");
+            assert!(!message.contains("skills add"), "{message}");
+        }
+        let message = stale_skill_message(json!({"Pinned":false,"Agent":"claude-code"}));
+        assert!(message.contains("Repair an older Claude Code copy"));
+        assert!(message.contains("Windows setup guide"));
     }
 
     #[test]

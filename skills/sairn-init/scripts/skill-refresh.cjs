@@ -78,23 +78,25 @@ function lockedContent(entry, name, global, history) {
   return {};
 }
 
-function copyPlan(scriptDir, scope, home = os.homedir(), history = skillHistory) {
+function copyPlan(scriptDir, scope, home = os.homedir(), { history = skillHistory, diagnose = false } = {}) {
   const root = path.resolve(scriptDir, '../../../..');
   const claude = path.join(root, '.claude', 'skills');
   const shared = path.join(root, '.agents', 'skills');
   const active = path.dirname(path.dirname(scriptDir));
   if (!samePath(active, claude) && !samePath(active, shared)) return {};
-  if (samePath(active, shared) && !standalone(path.join(claude, 'sairn-init'))) return {};
+  const sharedOnly = samePath(active, shared) && !standalone(path.join(claude, 'sairn-init'));
+  if (sharedOnly && !diagnose) return {};
   const global = scope.flag === '--global';
   const globalLock = path.join(root, '.agents', '.skill-lock.json');
   const file = global ? globalLock : path.join(root, 'skills-lock.json');
   const entries = readLock(file);
   if (!samePath(root, scope.cwd) || !officialEntry(entries['sairn-init'], 'sairn-init') ||
-      !standalone(path.join(active, 'sairn-init'))) return unknownCopy();
+      !standalone(path.join(active, 'sairn-init'))) return sharedOnly ? {} : unknownCopy();
   if (samePath(root, home)) {
     const other = readLock(global ? path.join(root, 'skills-lock.json') : globalLock);
-    if (skillNames.some(name => other[name] && entries[name])) return unknownCopy();
+    if (skillNames.some(name => other[name] && entries[name])) return sharedOnly ? {} : unknownCopy();
   }
+  if (sharedOnly) return { sharedSource: { agent: 'codex', ref: entries['sairn-init'].ref } };
   const groups = new Map();
   const invalid = [];
   const references = [];
@@ -282,7 +284,7 @@ function verifyReferences(ctx, references, history, options) {
 
 function refreshStage(ctx, { scriptDir = __dirname, home, refresh = refreshSkill, history = skillHistory, ...options } = {}) {
   const scope = skillScope(scriptDir, undefined, home);
-  const { groups, references = [], report } = copyPlan(scriptDir, scope, home, history);
+  const { groups, references = [], report } = copyPlan(scriptDir, scope, home, { history });
   if (report) return { report };
   const known = { ...history };
   const checked = verifyReferences(ctx, references, known, options);
@@ -318,13 +320,15 @@ function freshnessStage(ctx, { scriptDir = __dirname, home, probe = probeFreshne
   const { state, remoteVersion } = probe(ctx, local.version);
   if (state !== 'stale') return { freshness: state };
   const scope = skillScope(scriptDir, undefined, home);
-  const { groups, report } = copyPlan(scriptDir, scope, home);
+  const { groups, sharedSource, report } = copyPlan(scriptDir, scope, home, { diagnose: true });
   if (report) return { report };
   const active = path.dirname(path.dirname(scriptDir));
   const group = groups?.find(target => samePath(target.dir, active) && target.names.includes('sairn-init'));
-  const detail = group?.ref ? 'The selected branch or tag still points to an older release. Reinstalling the same ref may not advance it.'
-    : group ? 'The active copy still points to an older release. Check the original source and branch.' : env[refreshDetail] ?? '';
-  return { report: failed(scope, { LocalPinVersion: local.version, RemoteVersion: remoteVersion, Pinned: Boolean(group?.ref), Detail: detail }, group) };
+  const source = group ?? sharedSource;
+  const detail = source?.ref ? 'The selected branch or tag still points to an older release. The skills update command preserves that selection.'
+    : source ? 'The active copy still points to an older release. Check the original source and branch.' : env[refreshDetail] ?? '';
+  return { report: failed(scope, { LocalPinVersion: local.version, RemoteVersion: remoteVersion,
+    Pinned: Boolean(source?.ref), Scope: scope.flag.slice(2), Agent: source?.agent, Detail: detail }, group) };
 }
 
 module.exports = { skillScope, installedHash, refreshSkill, refreshStage, probeFreshness, freshnessStage, refreshed };

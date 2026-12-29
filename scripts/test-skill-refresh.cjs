@@ -559,6 +559,57 @@ test('an unfamiliar refreshed Git lock is checked in isolation once per commit, 
   }
 });
 
+test('a shared-only refresh preserves a branch or tag and reports the active lock even outside the project', context => {
+  for (const global of [false, true]) {
+    const fixture = copyFixture(context, { shared: true, global, ref: global ? 'source-v0.3.16' : 'release-0.3.16' });
+    fs.rmSync(join(fixture.root, '.claude'), { recursive: true });
+    const scriptDir = join(fixture.folder('sairn-init', '.agents'), 'scripts');
+    const scope = global ? 'global' : 'project';
+    const lock = global ? join(fixture.root, '.agents', '.skill-lock.json') : join(fixture.root, 'skills-lock.json');
+    const before = fs.readFileSync(lock, 'utf8');
+    const calls = [];
+    const stage = fixture.start((file, args, options) => {
+      calls.push({ args, cwd: options.cwd });
+      return { status: 0, stdout: 'Up to date' };
+    }, scriptDir);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cwd, fixture.root);
+    assert.deepEqual(calls[0].args.slice(3), ['update', 'sairn', 'sairn-init', 'sairn-update', 'sairn-artifact', `--${scope}`, '-y']);
+    const { report } = freshnessStage({}, { scriptDir, home: fixture.home, env: stage.env,
+      localPin: () => ({ version: '0.3.16' }), probe: () => ({ state: 'stale', remoteVersion: '0.3.17' }) });
+    assert.equal(report.Status, 'skill-refresh-failed');
+    assert.equal(report.Pinned, true);
+    assert.equal(report.Scope, scope);
+    assert.equal(report.Agent, 'codex');
+    assert.equal(report.Directory, fixture.root);
+    assert.match(report.Detail, /branch or tag/);
+    assert.doesNotMatch(report.Detail, /Claude/);
+    assert.equal(fs.readFileSync(lock, 'utf8'), before);
+    assert.equal(fs.existsSync(join(fixture.root, '.claude')), false);
+  }
+});
+
+test('a stale shared copy never borrows a ref from a foreign, unsafe or conflicting lock', context => {
+  const fixture = copyFixture(context, { shared: true, global: true });
+  fs.rmSync(join(fixture.root, '.claude'), { recursive: true });
+  const scriptDir = join(fixture.folder('sairn-init', '.agents'), 'scripts');
+  const diagnose = () => freshnessStage({}, { scriptDir, home: fixture.home,
+    localPin: () => ({ version: '0.3.16' }), probe: () => ({ state: 'stale', remoteVersion: '0.3.17' }) }).report;
+  assert.equal(diagnose().Pinned, false);
+  assert.equal(diagnose().Agent, 'codex');
+  const entry = fixture.lock.skills['sairn-init'];
+  for (const changes of [{ source: 'another/skill', ref: 'candidate' }, { ref: 'bad@ref' }]) {
+    fixture.lock.skills['sairn-init'] = { ...entry, ...changes };
+    fixture.writeLock();
+    assert.equal(diagnose().Pinned, false);
+  }
+  fixture.lock.skills['sairn-init'] = { ...entry, ref: 'global-ref' };
+  fixture.writeLock();
+  fs.writeFileSync(join(fixture.home, 'skills-lock.json'), JSON.stringify({ skills: { 'sairn-init': { ...entry, ref: 'project-ref' } } }));
+  assert.equal(diagnose().Pinned, false);
+  assert.equal(diagnose().Agent, undefined);
+});
+
 test('a stale pinned copy reports the actual target and ref; foreign siblings are not reinstalled', context => {
   const fixture = copyFixture(context, { ref: 'release-0.2.67' });
   fixture.lock.skills.sairn.source = 'another/sairn';
@@ -570,6 +621,8 @@ test('a stale pinned copy reports the actual target and ref; foreign siblings ar
     localPin: () => ({ version: '0.2.67' }), probe: () => ({ state: 'stale', remoteVersion: '0.3.0' }) });
   assert.match(report.Command, /add agentofreef\/sairn-skill#release-0.2.67 --agent claude-code --skill sairn-init --copy/);
   assert.equal(report.Pinned, true);
+  assert.equal(report.Scope, 'project');
+  assert.equal(report.Agent, 'claude-code');
   assert.equal(report.Directory, fixture.root);
 });
 

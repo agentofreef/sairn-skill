@@ -53,6 +53,20 @@ If the user explicitly requests another update, use the same update command once
 
 The helper reports `Recovery: verified-existing` on a verified result; Kit 0.3.8+ exposes it as `recovery: verified-existing` in CLI JSON. The text CLI shows the current stage and elapsed time during long waits. `--check` and fresh setup cannot clear a recovery lock. If the updater is still active, let it finish. If verification fails, report the blocker and preserve `%LOCALAPPDATA%\sairn-install.lock` and the `previous-for-release` directory it identifies. Do not move files, edit the registry or remove the lock manually.
 
+### Return to the default branch
+
+`sairn update --check` reads the published version on `main`. A full update refreshes the installed Skills from their recorded sources. If the active `sairn-init` came from an older branch or tag, `skills update` keeps that selection and can succeed while the active version stays behind. Older clients may mention Claude Code even when only `.agents` is installed.
+
+Read `initSkillDir` in `%LOCALAPPDATA%\Programs\SAIRN\signed-build.json` to locate the active copy. Check the `sairn-init` entry in the original project's `skills-lock.json` or the global `%USERPROFILE%\.agents\.skill-lock.json`. An intentional `ref` stays in place unless the owner chooses to change it. If the source, scope or local edits are unclear, stop and preserve the files.
+
+For an unmodified Codex project with exactly the three official Skills below, back up the Skills and lock, then run this command in the original project root **only if the owner wants to follow the default branch**.
+
+```powershell
+npx.cmd --yes skills@1.10.1 add agentofreef/sairn-skill --agent codex --skill sairn sairn-init sairn-update -y --json
+```
+
+Keep the original agent, copy mode and Skill selection. Use `--global` only for a global installation. Verify the selected entries now use the official default source, the old `ref` is gone and the active `release-pin.json` matches the published version. Leave other installations alone. For an approved suite update, quit Desktop from the tray and run `sairn update --json` once. Verify the version with `sairn --version --json` in a new shell.
+
 ### Repair an older Claude Code copy
 
 A standalone `.claude/skills` folder is not a link to `.agents/skills`. Older updaters can refresh the shared copy and leave Claude Code running the old updater. The new helper checks both independent copies before writing. It can refresh a known, unmodified older copy on either side, preserving the recorded scope and branch without adding optional Skills. A version number alone is not enough to verify a copy.

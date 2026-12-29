@@ -58,7 +58,8 @@ Setup and updates on Windows and macOS install only the version in `skills/sairn
 3. Publish the GitHub Release as above. It is the fallback download location.
 4. On a candidate branch, run `node scripts/write-release-pin.mjs <version> <dir>`. It refuses to write the pin unless both locations serve every package byte for byte.
 5. Accept natively: on each Parallels VM, install the Skills from the branch with `npx skills add https://github.com/agentofreef/sairn-skill/tree/<branch>` (`npx.cmd` on Windows), then run setup and `--update`. Apple Silicon hosts run ARM guests, so x64 targets need other hardware.
-6. After acceptance, merge to `main`. Merging is the release: `sairn update` refreshes the Skills from `main`, so anything merged there reaches every client at its next update.
+6. After acceptance, merge to `main`. Clients tracking the default branch receive that pin on their next update. Explicit branch and tag selections stay in effect.
+7. Return any disposable acceptance installation meant to track `main` to the default source in its original scope. On Windows follow [Return to the default branch](../skills/sairn-init/references/setup-windows.md#return-to-the-default-branch). Verify the actual files and lock entries after another refresh. Keep a separate older default installation for a real cross-version upgrade from outside the project. Record the before and after versions, confirmed refresh, IPC and running Desktop. A clean install or `--check` alone cannot establish that upgrade.
 
 ## Jcode copy
 
