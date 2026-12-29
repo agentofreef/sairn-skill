@@ -41,8 +41,8 @@ This plan covers the Windows Node client, the shared pin and the pin writer. It 
   - rollback;
   - no Daemon restart on a no-op.
 - **Skills CLI:** `skills@1.10.1`.
-- **Where to work.** Use the worktree `/Users/redeemer/sairn-skill.cloudflare-release`, on branch `feat/cloudflare-release` from `main`.
-  - Never touch the uncommitted 0.2.53 changes in `/Users/redeemer/sairn-skill`.
+- **Where to work.** Use the worktree `$HOME/sairn-skill.cloudflare-release`, on branch `feat/cloudflare-release` from `main`.
+  - Never touch the uncommitted 0.2.53 changes in `$HOME/sairn-skill`.
   - Do not bump `release-versions.json`. The in-progress work already uses 0.2.53, and the bump happens when this branch is rebased onto it.
   - Commit locally. Pushing needs the user's OK.
 
@@ -105,10 +105,10 @@ This plan covers the Windows Node client, the shared pin and the pin writer. It 
 
 - [ ] **Step 1: Create the worktree and copy in the spec and this plan.** All later paths are relative to the worktree.
 ```bash
-git -C /Users/redeemer/sairn-skill worktree add /Users/redeemer/sairn-skill.cloudflare-release -b feat/cloudflare-release main
-mkdir -p /Users/redeemer/sairn-skill.cloudflare-release/docs/superpowers/specs /Users/redeemer/sairn-skill.cloudflare-release/docs/superpowers/plans
-cp /Users/redeemer/sairn-skill/docs/superpowers/specs/2026-12-10-cloudflare-release-distribution-design.md /Users/redeemer/sairn-skill.cloudflare-release/docs/superpowers/specs/
-cp /Users/redeemer/sairn-skill/docs/superpowers/plans/2026-12-10-cloudflare-release-windows.md /Users/redeemer/sairn-skill.cloudflare-release/docs/superpowers/plans/
+git -C $HOME/sairn-skill worktree add $HOME/sairn-skill.cloudflare-release -b feat/cloudflare-release main
+mkdir -p $HOME/sairn-skill.cloudflare-release/docs/superpowers/specs $HOME/sairn-skill.cloudflare-release/docs/superpowers/plans
+cp $HOME/sairn-skill/docs/superpowers/specs/2026-12-10-cloudflare-release-distribution-design.md $HOME/sairn-skill.cloudflare-release/docs/superpowers/specs/
+cp $HOME/sairn-skill/docs/superpowers/plans/2026-12-10-cloudflare-release-windows.md $HOME/sairn-skill.cloudflare-release/docs/superpowers/plans/
 ```
 
 - [ ] **Step 2: Run the baseline tests.**
