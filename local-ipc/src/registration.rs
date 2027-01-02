@@ -7,6 +7,79 @@ pub enum WorkerCheck {
     AgentIdentity,
     TopicMembership,
     InboxCheckpoint,
+    GitBaseline,
+    WorkerProcess,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPhase {
+    Budget,
+    Connect,
+    Response,
+    Body,
+    Git,
+    Process,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkerTiming {
+    pub worker_check: WorkerCheck,
+    pub phase: WorkerPhase,
+    pub attempts: u8,
+    pub elapsed_ms: u64,
+}
+
+impl WorkerTiming {
+    pub(super) fn optional<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        Ok(Self::deserialize(deserializer).ok().filter(Self::is_valid))
+    }
+
+    fn is_valid(&self) -> bool {
+        if self.elapsed_ms > 125_000 {
+            return false;
+        }
+        match self.worker_check {
+            WorkerCheck::GitBaseline => self.phase == WorkerPhase::Git && self.attempts == 1,
+            WorkerCheck::WorkerProcess => self.phase == WorkerPhase::Process && self.attempts == 1,
+            WorkerCheck::AgentIdentity
+            | WorkerCheck::TopicMembership
+            | WorkerCheck::InboxCheckpoint => match self.phase {
+                WorkerPhase::Budget => self.attempts <= 1,
+                WorkerPhase::Connect | WorkerPhase::Response | WorkerPhase::Body => {
+                    matches!(self.attempts, 1 | 2)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn failure(self, outcome: &str) -> String {
+        let action = match self.phase {
+            WorkerPhase::Budget => {
+                return format!(
+                    "the shared registration time limit was reached before sending request {}",
+                    self.attempts + 1
+                );
+            }
+            WorkerPhase::Connect => "connecting to the API",
+            WorkerPhase::Response => "waiting for the API response",
+            WorkerPhase::Body => "reading the API response body",
+            WorkerPhase::Git => "the Git command",
+            WorkerPhase::Process => "the local Worker process",
+        };
+        let unit = if self.attempts == 1 {
+            "attempt"
+        } else {
+            "attempts"
+        };
+        format!(
+            "{action} {outcome} after {} ms ({} {unit})",
+            self.elapsed_ms, self.attempts
+        )
+    }
 }
 
 pub fn registration_message(
@@ -31,15 +104,22 @@ pub fn registration_message(
         RegisterWorker => "registering the local workspace",
         VerifyReceipt => "checking the local registration receipt",
     };
-    let step = match upstream.and_then(|response| response.worker_check) {
+    let check = match cause {
+        Timeout { check } | Transport { check } => check.map(|timing| timing.worker_check),
+        _ => upstream.and_then(|response| response.worker_check),
+    };
+    let step = match check {
         Some(WorkerCheck::AgentIdentity) => "verifying the Agent identity in the Worker",
         Some(WorkerCheck::TopicMembership) => "verifying Topic membership in the Worker",
         Some(WorkerCheck::InboxCheckpoint) => "checking the Agent inbox in the Worker",
-        None => step,
+        Some(WorkerCheck::GitBaseline) => "checking the Git baseline",
+        Some(WorkerCheck::WorkerProcess) | None => step,
     };
     let reason = match cause {
-        Timeout => "the operation timed out".into(),
-        Transport => "the Runtime could not reach the API or finish reading its reply".into(),
+        Timeout { check: Some(timing) } => timing.failure("timed out"),
+        Transport { check: Some(timing) } => timing.failure("failed"),
+        Timeout { check: None } => "the operation timed out".into(),
+        Transport { check: None } => "the Runtime could not reach the API or finish reading its reply".into(),
         ActorMismatch => "the API did not confirm the expected identity".into(),
         ApiResponse { upstream_status } => format!("the API returned HTTP {upstream_status}"),
         WorkerUnavailable => "the local Worker executable could not be verified".into(),
@@ -61,7 +141,7 @@ pub fn registration_message(
             "No new connection was requested."
         }
         RegisterWorker | VerifyReceipt => {
-            "The Agent may already be registered. Check Devices before retrying."
+            "The Agent may already be registered. Check the original connection and the local binding in Devices. If registration is incomplete, use 'sairn agent create' with the same ID and settings."
         }
         _ => {
             "A connection may already exist. Check it before retrying with the same ID and settings."
@@ -275,6 +355,88 @@ impl RegistrationResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{RegistrationCause, RegistrationStage};
+
+    #[test]
+    fn worker_timing_round_trips_without_an_http_response() {
+        for (check, phase, step, action) in [
+            ("agent_identity", "connect", "Agent identity", "connecting"),
+            (
+                "topic_membership",
+                "response",
+                "Topic membership",
+                "waiting for",
+            ),
+            ("inbox_checkpoint", "body", "Agent inbox", "response body"),
+            ("git_baseline", "git", "Git baseline", "Git command"),
+            (
+                "worker_process",
+                "process",
+                "local Worker",
+                "Worker process",
+            ),
+        ] {
+            for (cause, attempts, failure) in [
+                ("timeout", 2, "timed out after 5342 ms (2 attempts)"),
+                ("transport", 1, "failed after 5342 ms (1 attempt)"),
+            ] {
+                if attempts == 2 && matches!(phase, "git" | "process") {
+                    continue;
+                }
+                let diagnostic = json!({"cause":cause, "worker_check":check, "phase":phase,
+                    "attempts":attempts, "elapsed_ms":5342});
+                let parsed: RegistrationCause = serde_json::from_value(diagnostic.clone()).unwrap();
+                assert_eq!(json!(parsed), diagnostic);
+                assert!(RegistrationResponse::from_diagnostic(&diagnostic).is_none());
+                let message = registration_message(RegistrationStage::RegisterWorker, parsed, None);
+                for part in [
+                    step,
+                    action,
+                    failure,
+                    "original connection",
+                    "sairn agent create",
+                    "same ID and settings",
+                ] {
+                    assert!(message.contains(part), "{part} missing in {message}");
+                }
+                assert!(!message.contains("HTTP"));
+            }
+        }
+    }
+
+    #[test]
+    fn worker_timing_preserves_legacy_causes_and_discards_invalid_details() {
+        for cause in ["timeout", "transport"] {
+            let legacy = json!({"cause":cause});
+            let generic: RegistrationCause = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(json!(generic), legacy);
+            let partial = json!({"cause":cause,"worker_check":"agent_identity","phase":"connect",
+                "elapsed_ms":15});
+            assert_eq!(
+                serde_json::from_value::<RegistrationCause>(partial).unwrap(),
+                generic
+            );
+            for (field, value) in [
+                ("attempts", json!(0)),
+                ("attempts", json!(3)),
+                ("attempts", json!(256)),
+                ("elapsed_ms", json!(-1)),
+                ("elapsed_ms", json!(125_001)),
+                ("elapsed_ms", json!(u64::MAX)),
+                ("elapsed_ms", json!("1234")),
+                ("worker_check", json!("private-token")),
+                ("phase", json!("/private/path")),
+                ("phase", json!("process")),
+                ("phase", Value::Null),
+            ] {
+                let mut input = json!({"cause":cause,"worker_check":"agent_identity",
+                    "phase":"response","attempts":1,"elapsed_ms":15,"secret":"private-token"});
+                input[field] = value;
+                let parsed: RegistrationCause = serde_json::from_value(input).unwrap();
+                assert_eq!(parsed, generic);
+            }
+        }
+    }
 
     #[test]
     fn guide_failure_identifies_the_local_file_without_suggesting_more_access() {

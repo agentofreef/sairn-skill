@@ -2683,6 +2683,36 @@ fn registration_standalone_owner_check_keeps_the_service_reason_before_any_write
     fixture.no_connection();
 }
 
+fn registration_502(fixture: &Fixture, context: Value, request_id: &str) -> Value {
+    let mut command = fixture.create_read_agent();
+    let (child, mut peer) = fixture.connect(command.current_dir(fixture.root.path()));
+    peer.managed_info();
+    peer.managed_owner(HUMAN);
+    peer.request("POST", "/local/v1/managed-agents/create");
+    peer.respond(
+        "502 Bad Gateway",
+        &[
+            (ipc::PROTOCOL, "1"),
+            (ipc::ERROR_CODE, "agent_management_unconfirmed"),
+        ],
+        &serde_json::to_vec(
+            &json!({"error":{"code":"agent_management_unconfirmed", "message":AGENT,
+            "request_id":request_id,"registration":context,"connection_id":CONNECTION}}),
+        )
+        .unwrap(),
+    );
+    peer.done();
+    let value = error_json(
+        child.wait_with_output().unwrap(),
+        7,
+        "agent_management_unconfirmed",
+    );
+    fixture.no_connection();
+    assert!(!value.to_string().contains(AGENT));
+    assert!(value["error"].get("connection_id").is_none());
+    value
+}
+
 #[test]
 fn registration_502_reports_only_known_steps_and_causes_without_replaying() {
     let fixture = Fixture::new();
@@ -2725,48 +2755,12 @@ fn registration_502_reports_only_known_steps_and_causes_without_replaying() {
         ),
         (Value::Null, "registration", None),
     ] {
-        let mut command = fixture.command(&[
-            "agent",
-            "create",
-            "--id",
-            MANAGED_SLUG,
-            "--description",
-            "Answer questions",
-            "--topic-id",
-            "topic_0123456789abcdef0123456789abcdef",
-            "--jcode",
-            "/bin/sh",
-            "--workspace-read",
-            "--json",
-        ]);
-        command.current_dir(fixture.root.path());
-        let (child, mut peer) = fixture.connect(&mut command);
-        peer.managed_info();
-        peer.managed_owner(HUMAN);
-        peer.request("POST", "/local/v1/managed-agents/create");
         let request_id = if stage == "bind_device" {
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         } else {
             AGENT
         };
-        peer.respond(
-            "502 Bad Gateway",
-            &[
-                (ipc::PROTOCOL, "1"),
-                (ipc::ERROR_CODE, "agent_management_unconfirmed"),
-            ],
-            &serde_json::to_vec(
-                &json!({"error":{"code":"agent_management_unconfirmed", "message":AGENT,
-                "request_id":request_id,"registration":context,"connection_id":CONNECTION}}),
-            )
-            .unwrap(),
-        );
-        peer.done();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(7));
-        let value: Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert!(!value.to_string().contains(AGENT));
-        assert!(value["error"].get("connection_id").is_none());
+        let value = registration_502(&fixture, context, request_id);
         let diagnostic = &value["error"]["diagnostic"];
         assert_eq!(diagnostic["status"], 502);
         assert_eq!(diagnostic["stage"], stage);
@@ -2791,7 +2785,91 @@ fn registration_502_reports_only_known_steps_and_causes_without_replaying() {
             assert!(diagnostic.get("upstream_code").is_none());
             assert!(diagnostic.get("upstream_reason").is_none());
         }
-        fixture.no_connection();
+    }
+}
+
+#[test]
+fn registration_502_keeps_worker_timing_separate_from_api_responses() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for (cause, mut context, expected) in [
+        (
+            "timeout",
+            json!({"worker_check":"inbox_checkpoint","phase":"body","attempts":2,
+                "elapsed_ms":9812,"token":AGENT,"path":"/private/workspace"}),
+            Some(("inbox_checkpoint", "body", 2, 9812)),
+        ),
+        (
+            "transport",
+            json!({"worker_check":"agent_identity","phase":"connect","attempts":1,
+                "elapsed_ms":0}),
+            Some(("agent_identity", "connect", 1, 0)),
+        ),
+        (
+            "timeout",
+            json!({"worker_check":"topic_membership","phase":AGENT,"attempts":0,
+                "elapsed_ms":u64::MAX,"upstream_status":500,"upstream_code":"internal_error",
+                "upstream_reason":"service_timeout","path":"/private/workspace"}),
+            None,
+        ),
+        ("transport", json!({}), None),
+    ] {
+        context["stage"] = json!("register_worker");
+        context["cause"] = json!(cause);
+        let value = registration_502(&fixture, context, AGENT);
+        let error = &value["error"];
+        let mut diagnostic = json!({
+            "command":"agent create", "stage":"register_worker", "cause":cause,
+            "workspace_mode":"standalone", "cli_version":env!("CARGO_PKG_VERSION"),
+            "daemon_version":"0.1.38", "platform":std::env::consts::OS, "status":502
+        });
+        let message = error["message"].as_str().unwrap();
+        if let Some((check, phase, attempts, elapsed_ms)) = expected {
+            diagnostic["worker_check"] = json!(check);
+            diagnostic["phase"] = json!(phase);
+            diagnostic["attempts"] = json!(attempts);
+            diagnostic["elapsed_ms"] = json!(elapsed_ms);
+            assert!(message.contains(&format!("{elapsed_ms} ms")));
+        } else {
+            assert!(message.contains("registering the local workspace"));
+        }
+        assert_eq!(error["diagnostic"], diagnostic);
+        assert!(message.contains("same ID and settings"));
+        assert!(!value.to_string().contains("/private/workspace"));
+    }
+}
+
+#[test]
+fn registration_keeps_real_response_status_on_daemon_body_timeout() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    let context = json!({"stage":"verify_grant","cause":"timeout","upstream_status":200});
+    let value = registration_502(&fixture, context, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    assert_eq!(value["error"]["diagnostic"]["upstream_status"], 200);
+    assert_eq!(value["error"]["diagnostic"]["cause"], "timeout");
+}
+
+#[test]
+fn registration_includes_only_bounded_timings_for_known_stages() {
+    let fixture = Fixture::new();
+    fixture.session(BASE, HUMAN, FUTURE);
+    for timing in [
+        json!({"verify_owner":75, "register_worker":12224}),
+        json!({"verify_owner":12}),
+        json!({"register_worker":-1}),
+        json!({"register_worker":u64::MAX}),
+        json!({"register_worker":12, (AGENT):5}),
+        json!({"register_worker":12, "verify_receipt":900}),
+    ] {
+        let context = json!({"cause":"timeout","stage":"register_worker","stage_ms":timing});
+        let value = registration_502(&fixture, context, AGENT);
+        let diagnostic = &value["error"]["diagnostic"];
+        assert_eq!(diagnostic["stage"], "register_worker");
+        if timing["verify_owner"] == 75 {
+            assert_eq!(diagnostic["stage_ms"], timing);
+        } else {
+            assert!(diagnostic.get("stage_ms").is_none());
+        }
     }
 }
 

@@ -6,7 +6,41 @@ const { spawnSync } = require('node:child_process');
 const { join } = require('node:path');
 const fs = require('node:fs');
 const { tmpdir } = require('node:os');
-const { parse, receipt, finish, folderIdentity, checkLocations, verifyFolder, readProvider } = require('./run.cjs');
+const { parse, receipt, finish, commands, folderIdentity, checkLocations, verifyFolder, readProvider } = require('./run.cjs');
+
+test('only agent creation waits for the CLI registration deadline and records safe failure details', async () => {
+  const events = [];
+  const calls = [];
+  let diagnostic = { stage: 'register_worker', cause: 'timeout', worker_check: 'inbox_checkpoint',
+    phase: 'response', attempts: 2, elapsed_ms: 20252, stage_ms: { register_worker: 20500, private: 'secret' },
+    token: 'secret', message: 'private' };
+  const { cli } = commands('sairn', {}, '', event => events.push(event), async (_exe, args, options) => {
+    calls.push([args[0], args[1], options.timeout]);
+    throw Object.assign(new Error('secret'), {
+      stderr: JSON.stringify({ error: { code: 'agent_management_unconfirmed', diagnostic } }),
+    });
+  });
+  await assert.rejects(cli('agent', 'create'), /cli_agent_management_unconfirmed/);
+  await assert.rejects(cli('agent', 'remove'), /cli_agent_management_unconfirmed/);
+  diagnostic = { ...diagnostic, worker_check: 'secret', phase: 'secret', attempts: 3, elapsed_ms: -1 };
+  await assert.rejects(cli('agent', 'create'), /cli_agent_management_unconfirmed/);
+  diagnostic = { ...diagnostic, worker_check: 'topic_membership', phase: 'budget', attempts: 0, elapsed_ms: 0 };
+  await assert.rejects(cli('agent', 'create'), /cli_agent_management_unconfirmed/);
+  diagnostic = { ...diagnostic, worker_check: 'git_baseline' };
+  await assert.rejects(cli('agent', 'create'), /cli_agent_management_unconfirmed/);
+  assert.deepEqual(calls, [
+    ['agent', 'create', 135000], ['agent', 'remove', 90000], ['agent', 'create', 135000],
+    ['agent', 'create', 135000], ['agent', 'create', 135000],
+  ]);
+  assert.deepEqual(events, [
+    { step: 'registration_failed', stage: 'register_worker', cause: 'timeout', stageMs: 20500,
+      workerCheck: 'inbox_checkpoint', phase: 'response', attempts: 2, elapsedMs: 20252 },
+    { step: 'registration_failed', stage: 'register_worker', cause: 'timeout', stageMs: 20500 },
+    { step: 'registration_failed', stage: 'register_worker', cause: 'timeout', stageMs: 20500,
+      workerCheck: 'topic_membership', phase: 'budget', attempts: 0, elapsedMs: 0 },
+    { step: 'registration_failed', stage: 'register_worker', cause: 'timeout', stageMs: 20500 },
+  ]);
+});
 
 function scratch(context) {
   const dir = fs.mkdtempSync(join(fs.realpathSync.native(tmpdir()), 'qa-safe-'));

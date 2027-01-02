@@ -1,4 +1,4 @@
-use super::{WorkerProgram, manage_output, management_child_exited_unreaped};
+use super::{WorkerProgram, management_child_exited_unreaped};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -102,14 +102,19 @@ fn assert_management_reaped(directory: &Path) {
 async fn management_timeout_kills_descendant_after_helper_exit() {
     let directory = tempfile::tempdir().unwrap();
     let mut pipe = descendant_pipe(directory.path());
-    let command = worker(directory.path())
-        .command(&["manage", BASE, "timeout"])
-        .unwrap();
+    let worker = worker(directory.path());
     let (result, ()) = tokio::join!(
-        manage_output(command, b"null", Duration::from_secs(2)),
+        worker.manage_with_timeout(BASE, "timeout", b"null".to_vec(), Duration::from_secs(2)),
         expect_descendant_pipe(&mut pipe, Some(b'x')),
     );
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let failure = result.unwrap_err();
+    assert_eq!(failure.code, "agent_management_unconfirmed");
+    let diagnostic = serde_json::to_value(failure.cause).unwrap();
+    assert_eq!(diagnostic["cause"], "timeout");
+    assert_eq!(diagnostic["worker_check"], "worker_process");
+    assert_eq!(diagnostic["phase"], "process");
+    assert_eq!(diagnostic["attempts"], 1);
+    assert!(diagnostic["elapsed_ms"].as_u64().unwrap() >= 2000);
     assert_management_reaped(directory.path());
     expect_descendant_pipe(&mut pipe, None).await;
 }

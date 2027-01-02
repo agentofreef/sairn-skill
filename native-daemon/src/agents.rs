@@ -1190,9 +1190,9 @@ fn unconfirmed() -> Failure {
 
 fn upstream_failure(error: reqwest::Error) -> Failure {
     unconfirmed().because(if error.is_timeout() {
-        ipc::RegistrationCause::Timeout
+        ipc::RegistrationCause::Timeout { check: None }
     } else {
-        ipc::RegistrationCause::Transport
+        ipc::RegistrationCause::Transport { check: None }
     })
 }
 

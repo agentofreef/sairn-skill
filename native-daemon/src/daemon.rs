@@ -70,6 +70,7 @@ pub(crate) struct Failure {
     pub(crate) code: &'static str,
     pub(crate) connection_id: Option<String>,
     pub(crate) registration: Option<ipc::RegistrationStage>,
+    pub(crate) stage_ms: Option<Box<ipc::RegistrationTimings>>,
     pub(crate) cause: ipc::RegistrationCause,
     pub(crate) upstream: Option<Box<ipc::RegistrationResponse>>,
 }
@@ -81,6 +82,7 @@ impl Failure {
             code,
             connection_id: None,
             registration: None,
+            stage_ms: None,
             cause: ipc::RegistrationCause::default(),
             upstream: None,
         }
@@ -298,6 +300,9 @@ impl IntoResponse for Failure {
             }
             error["registration"] = json!(self.cause);
             error["registration"]["stage"] = json!(stage);
+            if let Some(timings) = self.stage_ms {
+                error["registration"]["stage_ms"] = json!(timings);
+            }
             if let Some(upstream) = self.upstream {
                 upstream.describe(&mut error["registration"]);
                 if let Some(id) = upstream.request_id() {

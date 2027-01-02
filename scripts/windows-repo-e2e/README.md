@@ -55,6 +55,8 @@ node $runner rehearse
 
 ## 证据和失败处理
 
+测试脚本给 `agent create` 留出 135 秒，便于在 CLI 的 125 秒请求时限结束后接收诊断。Worker 准备或登记超时时，查看 `registration_failed` 记录中的阶段和耗时。若 CLI 提供了具体检查项，还会记录 `workerCheck`、`phase`、`attempts` 和 `elapsedMs`。脚本不会为了补日志再次创建 Agent。请先核对原 Topic 的云端连接和本机绑定。
+
 - 输出 JSON 行。检查结果和出错阶段，不能只看进程退出码。演练、问答记录在 `%LOCALAPPDATA%\SAIRN-Repo-QA\<runId>.jsonl`。不记录对话正文、文件内容、模型参数或密钥；ID 仅保存在受控测试环境。换新 run ID 前先核对旧账。
 - 若出现 `reconcile_*`、断电、退出异常或遗留锁，先按本轮记录中的 Topic、AgentConnection、原消息 ID 和幂等键读取实时状态，不自动重发、重装或清理不明写入。只有在核对账号、授权、精确别名和空闲状态后才人工处理本轮遗留资源。发现额外消息时保留现场。不要清空已有用户会话。修复后新开一轮，旧记录保留。
 - 通过只表示报告所列的范围。文件名与关键词命中不能独立证明技术解释正确；`toolCount` 不是成功读取；消息内容与 GitHub 一致不能证明 Worker 的那次请求；本地处理进度不单独证明远端 ACK。使用 `project-read` 不提供 shell，不能替代 v5 原 `workspace-read` 的整树复制故障。真实请求级取证、锁定对照、撤权、离线与 ACK 丢失、R2 实网故障、写入 PR 和完整双架构发布门槛分别验收。本工具始终输出 `releaseReady: false`。

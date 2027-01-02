@@ -379,6 +379,24 @@ through `prepare_worker` precedes a new grant request. At `create_grant` or
 later check for an existing grant; at `register_worker` or `verify_receipt`
 also check the binding before considering a retry. Never retry just to get logs.
 
+Kit 0.3.19 reports `stage_ms` in registration diagnostics. It gives the elapsed
+milliseconds for each Daemon stage reached before the error. On a Worker timeout,
+`worker_check` identifies the Agent identity, Topic membership, inbox checkpoint,
+Git baseline or Worker process. `phase` distinguishes connection setup, response
+headers, response body, Git and process waits. A `budget` phase means the shared
+time limit expired before the next request could start. `attempts` and `elapsed_ms` cover
+that check, including any retry delay. A missing upstream status leaves the
+service response unknown.
+
+During registration the Worker allows 6 seconds to connect and 10 seconds per
+request. The three read-only API checks share 30 seconds. Each GET can retry
+once after a timeout while time remains. A denial, rate limit, invalid reply or
+other HTTP error stops the check. The Worker never retries registration writes.
+If the original grant is active on this device and the local binding is missing,
+an explicitly requested repeat with the same owner, project, Topic, local ID,
+settings and access rechecks the saved credential and reuses matching cloud state.
+Do not remove the original connection to resolve a timeout.
+
 - Jcode is the default. The CLI looks for `jcode` on `PATH`, then at
   `~/.local/bin/jcode` on Unix. Use `--jcode PATH` to select an explicit executable;
   the Worker checks compatibility. An unpinned Jcode Agent uses device model

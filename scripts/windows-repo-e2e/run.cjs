@@ -105,17 +105,38 @@ function receipt(installed, info, { arch, version }, hash) {
   }
 }
 
-function commands(binary, env, directory) {
+function reportRegistration(record, diagnostic) {
+  if (!['prepare_worker', 'register_worker'].includes(diagnostic?.stage)
+    || !['timeout', 'transport'].includes(diagnostic.cause)) return;
+  const { stage, cause, worker_check, phase, attempts, elapsed_ms } = diagnostic;
+  const event = { step: 'registration_failed', stage, cause };
+  const duration = value => Number.isSafeInteger(value) && value >= 0 && value <= 125000;
+  if (duration(diagnostic.stage_ms?.[stage])) event.stageMs = diagnostic.stage_ms[stage];
+  const network = ['agent_identity', 'topic_membership', 'inbox_checkpoint'].includes(worker_check)
+    && (phase === 'budget' ? [0, 1].includes(attempts)
+      : ['connect', 'response', 'body'].includes(phase) && [1, 2].includes(attempts));
+  const local = attempts === 1 && ((worker_check === 'git_baseline' && phase === 'git')
+    || (worker_check === 'worker_process' && phase === 'process'));
+  if ((network || local) && duration(elapsed_ms)) {
+    Object.assign(event, { workerCheck: worker_check, phase, attempts, elapsedMs: elapsed_ms });
+  }
+  record(event);
+}
+
+function commands(binary, env, directory, record, run = promisify(execFile)) {
   async function cli(...args) {
+    const registering = args[0] === 'agent' && args[1] === 'create';
     try {
-      const result = await promisify(execFile)(binary, [...args, '--json'], {
-        cwd: env.USERPROFILE, env, windowsHide: true, timeout: args[0] === 'update' ? 1200000 : 90000,
+      const result = await run(binary, [...args, '--json'], {
+        cwd: env.USERPROFILE, env, windowsHide: true, timeout: args[0] === 'update' ? 1200000 : registering ? 135000 : 90000,
         encoding: 'utf8', maxBuffer: 4194304,
       });
       return result.stdout.trim() ? JSON.parse(result.stdout) : null;
     } catch (error) {
-      let code;
-      try { code = JSON.parse(error.stderr).error.code; } catch {}
+      let failure;
+      try { failure = JSON.parse(error.stderr).error; } catch {}
+      const code = failure?.code;
+      if (registering && record && code === 'agent_management_unconfirmed') reportRegistration(record, failure.diagnostic);
       throw new Error(/^[a-z][a-z0-9_]{1,40}$/.test(code || '') ? 'cli_' + code : 'cli_unconfirmed');
     }
   }
@@ -165,7 +186,7 @@ async function windowsRun(options) {
   const directory = join(local, 'SAIRN-Repo-QA');
   const binary = join(bin, 'sairn.exe');
   const jcode = join(bin, 'jcode.exe');
-  const { cli, request } = commands(binary, host.env, directory);
+  const { cli, request } = commands(binary, host.env, directory, record);
   windows.assertLocalPath(root);
   let phase = 'host';
   let journal;

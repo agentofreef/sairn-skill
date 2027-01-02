@@ -6,7 +6,7 @@ use std::{
     io,
     path::PathBuf,
     process::{Output, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 #[cfg(unix)]
@@ -290,11 +290,19 @@ impl WorkerProgram {
         let command = self
             .command(&["manage", base, owner])
             .map_err(|_| unconfirmed().because(RegistrationCause::WorkerUnavailable))?;
+        let started = Instant::now();
         let output = manage_output(command, &body, limit)
             .await
             .map_err(|error| {
                 unconfirmed().because(match error.kind() {
-                    io::ErrorKind::TimedOut => RegistrationCause::Timeout,
+                    io::ErrorKind::TimedOut => RegistrationCause::Timeout {
+                        check: Some(ipc::WorkerTiming {
+                            worker_check: ipc::WorkerCheck::WorkerProcess,
+                            phase: ipc::WorkerPhase::Process,
+                            attempts: 1,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        }),
+                    },
                     _ => RegistrationCause::WorkerIo,
                 })
             })?;

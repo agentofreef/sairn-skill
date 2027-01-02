@@ -1,5 +1,6 @@
 use agent_social_local_ipc::{
-    RegistrationCause, RegistrationResponse, RegistrationStage, registration_message,
+    RegistrationCause, RegistrationResponse, RegistrationStage, RegistrationTimings,
+    registration_message,
 };
 use hyper::{StatusCode, body::Bytes};
 use serde::{Serialize, de::DeserializeOwned};
@@ -333,7 +334,20 @@ impl Error {
         {
             let mut diagnostic = json!(cause);
             diagnostic["stage"] = json!(stage);
-            let upstream = RegistrationResponse::from_diagnostic(context);
+            if let Ok(timings) =
+                serde_json::from_value::<RegistrationTimings>(context["stage_ms"].clone())
+                && timings.keys().next_back() == Some(&stage)
+                && timings.values().copied().fold(0_u64, u64::saturating_add) <= 125_000
+            {
+                diagnostic["stage_ms"] = json!(timings);
+            }
+            let upstream = match (stage, cause) {
+                (
+                    RegistrationStage::PrepareWorker | RegistrationStage::RegisterWorker,
+                    RegistrationCause::Timeout { .. } | RegistrationCause::Transport { .. },
+                ) => None,
+                _ => RegistrationResponse::from_diagnostic(context),
+            };
             if let Some(response) = upstream {
                 response.describe(&mut diagnostic);
             }

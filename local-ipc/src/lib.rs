@@ -28,7 +28,7 @@ pub const ERROR_CODE: &str = "x-agent-social-error-code";
 pub const ERROR_REASON: &str = "x-agent-social-error-reason";
 pub const MACHINE_LOCK: &str = "127.0.0.1:28041";
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistrationStage {
     LocalSession,
@@ -46,6 +46,8 @@ pub enum RegistrationStage {
     VerifyReceipt,
 }
 
+pub type RegistrationTimings = std::collections::BTreeMap<RegistrationStage, u64>;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum RegistrationCause {
@@ -54,8 +56,14 @@ pub enum RegistrationCause {
     InvalidJson,
     ResponseTooLarge,
     MissingCredential,
-    Timeout,
-    Transport,
+    Timeout {
+        #[serde(flatten, deserialize_with = "WorkerTiming::optional")]
+        check: Option<WorkerTiming>,
+    },
+    Transport {
+        #[serde(flatten, deserialize_with = "WorkerTiming::optional")]
+        check: Option<WorkerTiming>,
+    },
     ActorMismatch,
     ApiResponse {
         upstream_status: u16,
@@ -74,7 +82,9 @@ pub enum RegistrationCause {
 }
 
 mod registration;
-pub use registration::{RegistrationResponse, WorkerCheck, registration_message};
+pub use registration::{
+    RegistrationResponse, WorkerCheck, WorkerPhase, WorkerTiming, registration_message,
+};
 
 #[cfg(unix)]
 pub fn config_home() -> Option<PathBuf> {

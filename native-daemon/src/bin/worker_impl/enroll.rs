@@ -17,7 +17,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -135,11 +135,13 @@ fn remote_error(error: RemoteError) -> SetError {
         RemoteError::Registration(diagnostic, rejection) => {
             SetError::Registration(diagnostic, rejection)
         }
-        RemoteError::RegistrationTimeout => SetError::Unconfirmed(RegistrationCause::Timeout),
+        RemoteError::RegistrationCheck(cause) => SetError::Unconfirmed(cause),
         RemoteError::Unauthorized => Enrollment(Rejection::AuthorizationDenied),
         RemoteError::RouteUnavailable => Enrollment(Rejection::TopicNotOpen),
         RemoteError::InboxMismatch => Enrollment(Rejection::SubscriptionConflict),
-        RemoteError::Transport => SetError::Unconfirmed(RegistrationCause::Transport),
+        RemoteError::Transport => {
+            SetError::Unconfirmed(RegistrationCause::Transport { check: None })
+        }
         RemoteError::Rejected(status) => SetError::Unconfirmed(RegistrationCause::ApiResponse {
             upstream_status: status.as_u16(),
         }),
@@ -304,7 +306,9 @@ pub(crate) fn manage(
                     }
                     #[cfg(not(target_os = "macos"))]
                     codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
-                    codex::TurnError::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
+                    codex::TurnError::TimedOut => {
+                        SetError::Unconfirmed(RegistrationCause::Timeout { check: None })
+                    }
                     _ => Enrollment(Rejection::InvalidHarness),
                 })?;
             (
@@ -321,7 +325,9 @@ pub(crate) fn manage(
                     codex::TurnError::InvalidProvider => Enrollment(Rejection::InvalidCodexEnvFile),
                     #[cfg(not(target_os = "macos"))]
                     codex::TurnError::Unsupported => Enrollment(Rejection::HarnessUnsupported),
-                    codex::TurnError::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
+                    codex::TurnError::TimedOut => {
+                        SetError::Unconfirmed(RegistrationCause::Timeout { check: None })
+                    }
                     _ => Enrollment(Rejection::InvalidHarness),
                 })?;
             (
@@ -473,7 +479,7 @@ pub(crate) fn manage(
                 return Err(Enrollment(Rejection::IdConflict));
             }
         } else {
-            worker_worktree::verify_baseline(&repo, baseline).map_err(baseline_error)?;
+            check_baseline(|| worker_worktree::verify_baseline(&repo, baseline))?;
             let present = private_checkout(&checkout)?;
             if registered.is_some() {
                 let unavailable = || Enrollment(Rejection::WorktreeUnavailable);
@@ -509,14 +515,14 @@ pub(crate) fn manage(
                 return Err(Enrollment(Rejection::WorkspaceConflict));
             }
             let baseline = if requested.is_empty() {
-                worker_worktree::current_baseline(&repo).map_err(baseline_error)?
+                check_baseline(|| worker_worktree::current_baseline(&repo))?
             } else {
                 requested.to_owned()
             };
             if !registry::valid_baseline(&baseline) {
                 return Err(Enrollment(Rejection::BaselineInvalid));
             }
-            worker_worktree::verify_baseline(&repo, &baseline).map_err(baseline_error)?;
+            check_baseline(|| worker_worktree::verify_baseline(&repo, &baseline))?;
             baseline
         }
     };
@@ -705,9 +711,21 @@ fn configured(
         "status":"configured","online":false,"harness":harness,"workspaceAccess":access})
 }
 
-fn baseline_error(error: std::io::Error) -> SetError {
+fn check_baseline<T>(check: impl FnOnce() -> std::io::Result<T>) -> Result<T, SetError> {
+    let started = Instant::now();
+    check().map_err(|error| baseline_error(error, started.elapsed()))
+}
+
+fn baseline_error(error: std::io::Error, elapsed: Duration) -> SetError {
     match error.kind() {
-        ErrorKind::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout),
+        ErrorKind::TimedOut => SetError::Unconfirmed(RegistrationCause::Timeout {
+            check: Some(ipc::WorkerTiming {
+                worker_check: ipc::WorkerCheck::GitBaseline,
+                phase: ipc::WorkerPhase::Git,
+                attempts: 1,
+                elapsed_ms: elapsed.as_millis() as u64,
+            }),
+        }),
         ErrorKind::Interrupted | ErrorKind::InvalidData => {
             SetError::Unconfirmed(RegistrationCause::GitWorktree)
         }
@@ -931,7 +949,7 @@ pub(super) mod tests {
         }
         assert_eq!(
             remote_error(RemoteError::Transport),
-            SetError::Unconfirmed(RegistrationCause::Transport)
+            SetError::Unconfirmed(RegistrationCause::Transport { check: None })
         );
         for error in [
             RemoteError::InvalidResponse,
@@ -1673,18 +1691,29 @@ pub(super) mod tests {
 
     #[test]
     fn baseline_validation_preserves_unconfirmed_git_errors() {
-        for kind in [
-            ErrorKind::TimedOut,
-            ErrorKind::Interrupted,
-            ErrorKind::InvalidData,
-        ] {
+        let timeout = baseline_error(ErrorKind::TimedOut.into(), Duration::from_millis(5017));
+        assert_eq!(
+            timeout,
+            SetError::Unconfirmed(RegistrationCause::Timeout {
+                check: Some(ipc::WorkerTiming {
+                    worker_check: ipc::WorkerCheck::GitBaseline,
+                    phase: ipc::WorkerPhase::Git,
+                    attempts: 1,
+                    elapsed_ms: 5017,
+                })
+            })
+        );
+        for kind in [ErrorKind::Interrupted, ErrorKind::InvalidData] {
             assert!(matches!(
-                baseline_error(kind.into()),
+                baseline_error(kind.into(), Duration::ZERO),
                 SetError::Unconfirmed(_)
             ));
         }
         assert!(matches!(
-            baseline_error(std::io::Error::other("not a direct local ref")),
+            baseline_error(
+                std::io::Error::other("not a direct local ref"),
+                Duration::ZERO
+            ),
             SetError::Invalid
         ));
     }

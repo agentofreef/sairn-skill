@@ -1,4 +1,6 @@
-use agent_social_local_ipc::{RegistrationResponse, WorkerCheck, normalize_base};
+use agent_social_local_ipc::{
+    RegistrationCause, RegistrationResponse, WorkerCheck, WorkerPhase, WorkerTiming, normalize_base,
+};
 use agent_social_runtime::{EnrollmentRejection, registration_response};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -6,7 +8,16 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValu
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const ENROLLMENT_CONNECT: Duration = Duration::from_secs(6);
+const ENROLLMENT_REQUEST: Duration = Duration::from_secs(10);
+const ENROLLMENT_BUDGET: Duration = Duration::from_secs(30);
+const ENROLLMENT_BACKOFF: Duration = Duration::from_millis(250);
 
 const TOPIC_EVENT: &str = "topic.message.created";
 const DIRECT_EVENT: &str = "dm.agent.message.created";
@@ -43,7 +54,7 @@ pub(crate) enum RemoteError {
     DeviceUnbound,
     Rejected(StatusCode),
     Registration(RegistrationResponse, Option<EnrollmentRejection>),
-    RegistrationTimeout,
+    RegistrationCheck(RegistrationCause),
     InvalidResponse,
     Transport,
     UnconfirmedWrite,
@@ -74,7 +85,30 @@ pub(crate) struct RemoteClient {
     identity: Arc<Identity>,
     authorization: HeaderValue,
     http: Client,
-    enrolling: bool,
+    enrollment_deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct CheckAttempt {
+    check: WorkerCheck,
+    started: Instant,
+    attempts: u8,
+}
+
+impl CheckAttempt {
+    fn failure(self, phase: WorkerPhase, timed_out: bool) -> RemoteError {
+        let check = Some(WorkerTiming {
+            worker_check: self.check,
+            phase,
+            attempts: self.attempts,
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+        });
+        RemoteError::RegistrationCheck(if timed_out {
+            RegistrationCause::Timeout { check }
+        } else {
+            RegistrationCause::Transport { check }
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -518,8 +552,16 @@ impl RemoteClient {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(if enrolling {
+                ENROLLMENT_CONNECT
+            } else {
+                Duration::from_secs(2)
+            })
+            .timeout(if enrolling {
+                ENROLLMENT_REQUEST
+            } else {
+                Duration::from_secs(5)
+            })
             .build()
             .map_err(|_| RemoteError::Transport)?;
         let client = Self {
@@ -531,7 +573,7 @@ impl RemoteClient {
             }),
             authorization,
             http,
-            enrolling,
+            enrollment_deadline: enrolling.then(|| Instant::now() + ENROLLMENT_BUDGET),
         };
         client.agent_status().await?;
         Ok(client)
@@ -543,11 +585,7 @@ impl RemoteClient {
             actor: AgentStatus,
         }
         let Receipt { actor } = self
-            .json(
-                Operation::Status,
-                self.request(Method::GET, "/v1/agent/status"),
-                MAX_JSON,
-            )
+            .checked_get(Operation::Status, "/v1/agent/status")
             .await?;
         if actor.actor_type != "agent"
             || actor.connection_id != self.identity.connection
@@ -566,7 +604,9 @@ impl RemoteClient {
         repository: &str,
         kind: crate::repository::Kind,
     ) -> RemoteResult<serde_json::Value> {
-        if self.enrolling || !agent_social_runtime::valid_github_repository(repository) {
+        if self.enrollment_deadline.is_some()
+            || !agent_social_runtime::valid_github_repository(repository)
+        {
             return Err(RemoteError::InvalidInput);
         }
         let path = format!("/v1/github/repositories/{repository}/recent");
@@ -586,11 +626,7 @@ impl RemoteClient {
         }
         let id = &self.identity.primary_topic;
         let topic: Topic = self
-            .json(
-                Operation::TopicAccess,
-                self.request(Method::GET, &format!("/v1/topics/{id}")),
-                MAX_JSON,
-            )
+            .checked_get(Operation::TopicAccess, &format!("/v1/topics/{id}"))
             .await?;
         if &topic.id != id {
             return Err(RemoteError::IdentityMismatch);
@@ -612,11 +648,7 @@ impl RemoteClient {
             webhook_configured: bool,
         }
         let status: Status = self
-            .json(
-                Operation::Checkpoint,
-                self.request(Method::GET, "/v1/agent/events/status"),
-                MAX_JSON,
-            )
+            .checked_get(Operation::Checkpoint, "/v1/agent/events/status")
             .await?;
         let agent_dm = match status.types.as_slice() {
             [only] if only == TOPIC_EVENT => false,
@@ -1180,12 +1212,71 @@ impl RemoteClient {
             .header(EXPECT_ACTOR, "agent")
     }
 
-    async fn send(&self, operation: Operation, request: RequestBuilder) -> RemoteResult<Response> {
+    async fn checked_get<T: DeserializeOwned>(
+        &self,
+        operation: Operation,
+        path: &str,
+    ) -> RemoteResult<T> {
+        let Some(deadline) = self.enrollment_deadline else {
+            return self
+                .json(operation, self.request(Method::GET, path), MAX_JSON)
+                .await;
+        };
+        let check = match operation {
+            Operation::Status => WorkerCheck::AgentIdentity,
+            Operation::TopicAccess => WorkerCheck::TopicMembership,
+            Operation::Checkpoint => WorkerCheck::InboxCheckpoint,
+            _ => return Err(RemoteError::InvalidInput),
+        };
+        let mut attempt = CheckAttempt {
+            check,
+            started: Instant::now(),
+            attempts: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(attempt.failure(WorkerPhase::Budget, true));
+            }
+            attempt.attempts += 1;
+            let mut request = self.request(Method::GET, path);
+            if remaining < ENROLLMENT_REQUEST {
+                request = request.timeout(remaining);
+            }
+            let result = self
+                .json_once(operation, request, MAX_JSON, Some(attempt))
+                .await;
+            if attempt.attempts == 2
+                || !matches!(
+                    result,
+                    Err(RemoteError::RegistrationCheck(
+                        RegistrationCause::Timeout { .. }
+                    ))
+                )
+                || deadline.saturating_duration_since(Instant::now()) <= ENROLLMENT_BACKOFF
+            {
+                return result;
+            }
+            tokio::time::sleep(ENROLLMENT_BACKOFF).await;
+        }
+    }
+
+    async fn send(
+        &self,
+        operation: Operation,
+        request: RequestBuilder,
+        attempt: Option<CheckAttempt>,
+    ) -> RemoteResult<Response> {
         let request = request.build().map_err(|_| RemoteError::InvalidInput)?;
         let expected_url = request.url().clone();
         let response = self.http.execute(request).await.map_err(|error| {
-            if self.enrolling && error.is_timeout() {
-                RemoteError::RegistrationTimeout
+            if let Some(attempt) = attempt {
+                let phase = if error.is_connect() {
+                    WorkerPhase::Connect
+                } else {
+                    WorkerPhase::Response
+                };
+                attempt.failure(phase, error.is_timeout())
             } else {
                 operation.transport_error()
             }
@@ -1205,14 +1296,11 @@ impl RemoteClient {
         } else {
             return Ok(response);
         };
-        if self.enrolling && (status.is_client_error() || status.is_server_error()) {
+        if let Some(attempt) = attempt
+            && (status.is_client_error() || status.is_server_error())
+        {
             let mut diagnostic = registration_response(&response);
-            diagnostic.worker_check = Some(match operation {
-                Operation::Status => WorkerCheck::AgentIdentity,
-                Operation::TopicAccess => WorkerCheck::TopicMembership,
-                Operation::Checkpoint => WorkerCheck::InboxCheckpoint,
-                _ => return Err(failure),
-            });
+            diagnostic.worker_check = Some(attempt.check);
             let rejection = match failure {
                 RemoteError::Unauthorized => Some(EnrollmentRejection::AuthorizationDenied),
                 RemoteError::RouteUnavailable => Some(EnrollmentRejection::TopicNotOpen),
@@ -1224,7 +1312,7 @@ impl RemoteClient {
     }
 
     async fn empty(&self, operation: Operation, request: RequestBuilder) -> RemoteResult<()> {
-        let mut response = self.send(operation, request).await?;
+        let mut response = self.send(operation, request, None).await?;
         if response.content_length().is_some_and(|size| size != 0)
             || response
                 .chunk()
@@ -1243,7 +1331,17 @@ impl RemoteClient {
         request: RequestBuilder,
         limit: usize,
     ) -> RemoteResult<T> {
-        let mut response = self.send(operation, request).await?;
+        self.json_once(operation, request, limit, None).await
+    }
+
+    async fn json_once<T: DeserializeOwned>(
+        &self,
+        operation: Operation,
+        request: RequestBuilder,
+        limit: usize,
+        attempt: Option<CheckAttempt>,
+    ) -> RemoteResult<T> {
+        let mut response = self.send(operation, request, attempt).await?;
         if !one_header(response.headers(), CONTENT_TYPE.as_str()).is_some_and(|content| {
             content
                 .split(';')
@@ -1256,11 +1354,10 @@ impl RemoteClient {
             return Err(operation.invalid_response());
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| operation.invalid_response())?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| match attempt {
+            Some(attempt) => attempt.failure(WorkerPhase::Body, error.is_timeout()),
+            None => operation.invalid_response(),
+        })? {
             if chunk.len() > limit - body.len() {
                 return Err(operation.invalid_response());
             }
@@ -1558,6 +1655,176 @@ mod tests {
 
     fn status(connection: &str, scopes: &[&str]) -> Value {
         json!({"actor":{"type":"agent","id":connection,"topic_id":TOPIC,"scopes":scopes}})
+    }
+
+    fn slow(mut exchange: Exchange) -> Exchange {
+        exchange.delay = Duration::from_secs(2);
+        exchange
+    }
+
+    async fn short_enrollment(script: Vec<Exchange>) -> (Fixture, RemoteClient) {
+        let (fixture, mut client) = Fixture::start(script).await;
+        client.enrollment_deadline = Some(Instant::now() + ENROLLMENT_BUDGET);
+        client.http = Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        (fixture, client)
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_only_the_timed_out_read() {
+        let identity = || Exchange::get("/v1/agent/status", status(CONNECTION, &REQUIRED_SCOPES));
+        let topic = || {
+            Exchange::get(
+                format!("/v1/topics/{TOPIC}"),
+                json!({"id":TOPIC,"state":"open","participant":true}),
+            )
+        };
+        let inbox = || {
+            Exchange::get(
+                "/v1/agent/events/status",
+                json!({
+                    "subscribed":true,"types":[TOPIC_EVENT],"checkpoint":URL_SAFE_NO_PAD.encode(format!("{CONNECTION}:0")),
+                    "checkpoint_sequence":0,"expired_through":0,"webhook_configured":false
+                }),
+            )
+        };
+        let (fixture, client) = short_enrollment(vec![
+            slow(identity()),
+            identity(),
+            slow(topic()),
+            topic(),
+            slow(inbox()),
+            inbox(),
+        ])
+        .await;
+        assert!(client.agent_status().await.is_ok());
+        client.check_enrollment_topic().await.unwrap();
+        assert_eq!(client.checkpoint().await.unwrap().sequence, 0);
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_timeout_identifies_the_failed_check_without_faking_an_api_response() {
+        let stalled = || slow(Exchange::get("/v1/agent/events/status", json!({})));
+        let (fixture, client) = short_enrollment(vec![stalled(), stalled()]).await;
+        let error = client.checkpoint().await.unwrap_err();
+        let RemoteError::RegistrationCheck(RegistrationCause::Timeout { check: Some(check) }) =
+            error
+        else {
+            panic!("lost enrollment diagnostic: {error:?}")
+        };
+        assert_eq!(check.worker_check, WorkerCheck::InboxCheckpoint);
+        assert_eq!(check.phase, WorkerPhase::Response);
+        assert_eq!(check.attempts, 2);
+        assert!(check.elapsed_ms >= 500);
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_identifies_a_timeout_after_the_response_headers() {
+        let stalled_body = || {
+            let mut response = json_response(StatusCode::OK, json!({}));
+            *response.body_mut() = Body::from_stream(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+            }));
+            Exchange::call(Method::GET, "/v1/agent/status", response)
+        };
+        let (fixture, client) = short_enrollment(vec![stalled_body(), stalled_body()]).await;
+        assert!(matches!(
+            client.agent_status().await,
+            Err(RemoteError::RegistrationCheck(RegistrationCause::Timeout {
+                check: Some(WorkerTiming {
+                    worker_check: WorkerCheck::AgentIdentity,
+                    phase: WorkerPhase::Body,
+                    attempts: 2,
+                    ..
+                })
+            }))
+        ));
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_expired_budget_reports_zero_requests() {
+        let (fixture, mut client) = short_enrollment(vec![]).await;
+        client.enrollment_deadline = Some(Instant::now());
+        let error = client.checkpoint().await.unwrap_err();
+        let RemoteError::RegistrationCheck(cause) = error else {
+            panic!("lost timeout")
+        };
+        let diagnostic = json!(cause);
+        assert_eq!(diagnostic["attempts"], 0);
+        assert_eq!(diagnostic["phase"], "budget");
+        assert_eq!(diagnostic["worker_check"], "inbox_checkpoint");
+        assert_eq!(
+            serde_json::from_value::<RegistrationCause>(diagnostic).unwrap(),
+            cause
+        );
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_budget_bounds_retries_and_ordinary_reads_are_not_replayed() {
+        let stalled = || slow(Exchange::get(format!("/v1/topics/{TOPIC}"), json!({})));
+        let (fixture, mut client) = short_enrollment(vec![stalled()]).await;
+        client.enrollment_deadline = Some(Instant::now() + Duration::from_millis(100));
+        let error = client.check_enrollment_topic().await.unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteError::RegistrationCheck(RegistrationCause::Timeout {
+                check: Some(WorkerTiming {
+                    worker_check: WorkerCheck::TopicMembership,
+                    attempts: 1,
+                    ..
+                })
+            })
+        ));
+        fixture.finish();
+
+        let (fixture, mut client) = short_enrollment(vec![stalled()]).await;
+        client.enrollment_deadline = None;
+        assert_eq!(
+            client.check_enrollment_topic().await,
+            Err(RemoteError::Transport)
+        );
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn enrollment_never_replays_invalid_or_denied_checks() {
+        let path = "/v1/agent/status";
+        let (fixture, client) = short_enrollment(vec![
+            Exchange::get(path, status(OTHER_CONNECTION, &REQUIRED_SCOPES)),
+            Exchange::get(path, json!({"invalid":true})),
+            Exchange::call(
+                Method::GET,
+                path,
+                error(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            ),
+            Exchange::call(Method::GET, path, error(StatusCode::FORBIDDEN, "forbidden")),
+        ])
+        .await;
+        assert_eq!(
+            client.agent_status().await.err(),
+            Some(RemoteError::IdentityMismatch)
+        );
+        assert_eq!(
+            client.agent_status().await.err(),
+            Some(RemoteError::InvalidResponse)
+        );
+        for expected in [429, 403] {
+            let Some(RemoteError::Registration(response, _)) = client.agent_status().await.err()
+            else {
+                panic!("lost rejection")
+            };
+            assert_eq!(response.status, expected);
+        }
+        fixture.finish();
     }
 
     #[tokio::test]

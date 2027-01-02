@@ -109,6 +109,10 @@ Each access change clears omitted grants. Confirm `git_history`, `github_public`
 
 ## Explain failures
 
+With Kit 0.3.19 or newer, inspect `stage_ms` and any `worker_check`, `phase`, `attempts` and `elapsed_ms` in the original diagnostic. A timeout during `agent_identity`, `topic_membership` or `inbox_checkpoint` can occur before any local worktree exists. The Worker can already have retried that GET once. `git_baseline` means a local Git check timed out. `worker_process` means the Daemon timed out waiting for the Worker. Do not infer the failing substep when these fields are absent.
+
+When the original owner has an active matching grant on this device but there is no local binding, keep the grant, Topic and saved credential. Only on an explicit request to continue, use the original enrollment parameters and access unchanged. SAIRN rechecks the credential and reuses the existing subscription and device binding if they match. If the local binding exists, verify it and its readiness before taking any further action.
+
 Use the original error on stderr. Start with one actionable sentence, not a raw dump. For example:
 
 - `agent_baseline_no_commit`: “这个项目还没有保存过可供复制的版本。你可以先提交一次，或者让我改用独立空间。” Do not commit for the user.

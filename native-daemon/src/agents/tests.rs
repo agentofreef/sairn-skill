@@ -192,21 +192,34 @@ async fn registration_distinguishes_unreadable_incomplete_and_oversized_api_repl
 
 #[tokio::test]
 async fn native_create_provisions_and_reuses_only_the_exact_managed_grant() {
-    check_native_create(false, false).await;
+    check_native_create(CreateCase::Managed).await;
+}
+
+#[tokio::test]
+async fn native_create_recovers_after_register_worker_timeout_only_on_explicit_retry() {
+    check_native_create(CreateCase::RegisterWorkerTimeout).await;
 }
 
 #[tokio::test]
 async fn github_scopes_provision_and_reuse_only_the_exact_opted_in_grant() {
-    check_native_create(false, true).await;
+    check_native_create(CreateCase::GithubScopes).await;
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn live_project_create_keeps_the_identity_private_and_returns_the_bound_root() {
-    check_native_create(true, false).await;
+    check_native_create(CreateCase::ProjectRead).await;
 }
 
-async fn check_native_create(project_read: bool, github_scopes: bool) {
+enum CreateCase {
+    Managed,
+    RegisterWorkerTimeout,
+    GithubScopes,
+    #[cfg(target_os = "macos")]
+    ProjectRead,
+}
+
+async fn check_native_create(case: CreateCase) {
     const TOKEN: &str = "as_a_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const AVAILABLE: usize = 0;
     const ONLINE: usize = 1;
@@ -235,6 +248,12 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
     const INVALID_REVOCATION: usize = 24;
     const INVALID_NAME: usize = 25;
     const TRACE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let (project_read, github_scopes) = match case {
+        CreateCase::Managed | CreateCase::RegisterWorkerTimeout => (false, false),
+        CreateCase::GithubScopes => (false, true),
+        #[cfg(target_os = "macos")]
+        CreateCase::ProjectRead => (true, false),
+    };
     let runtime = private_fixture_directory();
     let config = private_fixture_directory();
     let project = private_fixture_directory();
@@ -261,7 +280,9 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
         "    if test -f \"$1/expire-before-publish\"; then\n",
         "      printf '%s' \"$body\" > \"$1/expired-add-input\"; exit 4\n",
         "    fi\n",
-        "    printf '%s' \"$body\" > \"$1/add-input\"; printf x >> \"$1/add-count\"; /bin/cat \"$1/add-result\" ;;\n",
+        "    printf x >> \"$1/add-count\"\n",
+        "    if test -f \"$1/add-failure\"; then /bin/cat \"$1/add-failure\"; exit 1; fi\n",
+        "    printf '%s' \"$body\" > \"$1/add-input\"; /bin/cat \"$1/add-result\" ;;\n",
         "  *) exit 2 ;;\n",
         "esac\n",
     )).unwrap();
@@ -287,9 +308,10 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
     }
     let (created, subscribed, bound) = (
         Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
     );
+    let cloud_writes = || [&created, &subscribed, &bound].map(|count| count.load(Ordering::SeqCst));
     let (api_created, api_subscribed, api_bound) =
         (created.clone(), subscribed.clone(), bound.clone());
     let replay = Arc::new(AtomicUsize::new(0));
@@ -328,9 +350,9 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
             let mut grant = json!({"id":TARGET,"name":"Calendar","description":"Answer questions",
                 "topic_id":TOPIC,"revoked_at":null,"expires_at":"2099-01-01T00:00:00Z",
                 "scopes":["conversation.read","event.ack","event.read","message.send","topic.read"],
-                "device":bound.load(Ordering::SeqCst).then(|| json!({"id":grant_device})),
+                "device":(bound.load(Ordering::SeqCst) != 0).then(|| json!({"id":grant_device})),
                 "runtime":matches!(view, ONLINE | FOREIGN_INSTALLATION).then(|| json!({"status":"online"})),
-                "subscription":subscribed.load(Ordering::SeqCst).then(|| json!({"types":["topic.message.created","dm.agent.message.created"]}))});
+                "subscription":(subscribed.load(Ordering::SeqCst) != 0).then(|| json!({"types":["topic.message.created","dm.agent.message.created"]}))});
             if github_scopes {
                 grant["scopes"].as_array_mut().unwrap().extend([json!("integration.github.repository.read"), json!("integration.github.pull_request.read")]);
             }
@@ -409,13 +431,13 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
                 }
                 (Method::POST, route) if route == format!("{connection_path}/subscription") => {
                     assert_eq!(data, json!({"types":["topic.message.created","dm.agent.message.created"]}));
-                    assert!(!subscribed.swap(true, Ordering::SeqCst));
+                    assert_eq!(subscribed.fetch_add(1, Ordering::SeqCst), 0);
                     StatusCode::NO_CONTENT.into_response()
                 }
                 (Method::PUT, route) if route == format!("{connection_path}/device") => {
                     assert_eq!(data["device_id"], DEVICE);
                     assert!(data.get("work_path").is_none());
-                    assert!(!bound.swap(true, Ordering::SeqCst));
+                    assert_eq!(bound.fetch_add(1, Ordering::SeqCst), 0);
                     Json(json!({"id":DEVICE,"name":"This device"})).into_response()
                 }
                 (Method::GET, route) if route == format!("{topic_path}/mentions") => {
@@ -466,6 +488,67 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
     }
     let invoke =
         |request| agents.manage_with_cli_config(&app, &api, &profile, request, Some(config.path()));
+    let create = || invoke(managed_request("create", &request));
+    if matches!(case, CreateCase::RegisterWorkerTimeout) {
+        let add_failure = state.join("add-failure");
+        let mut diagnostic = json!({"cause":"timeout","worker_check":"agent_identity",
+            "phase":"connect","attempts":2,"elapsed_ms":12250});
+        write_private_fixture(&add_failure, diagnostic.to_string());
+        let response = create().await.unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(cloud_writes(), [1, 1, 1]);
+        assert_eq!(fs::read_to_string(state.join("add-count")).unwrap(), "x");
+        assert!(!state.join("add-input").exists());
+
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "agent_management_unconfirmed");
+        let serialized = body.to_string();
+        for private in [TOKEN, &profile.token, OWNER, TARGET, TOPIC, DEVICE, &base] {
+            assert!(!serialized.contains(private));
+        }
+        for private in ["calendar", "Calendar", "Answer questions", "/fixture/"] {
+            assert!(!serialized.contains(private));
+        }
+        for path in [repo.as_path(), state.as_path(), config.path()] {
+            assert!(!serialized.contains(path.to_str().unwrap()));
+        }
+
+        fs::remove_file(add_failure).unwrap();
+        let receipt = create().await.unwrap();
+        assert_eq!(receipt["connection_id"], TARGET);
+        assert_eq!(receipt["device_id"], DEVICE);
+        assert_eq!(receipt["registered"], true);
+        assert_eq!(receipt["subscribed"], true);
+        assert_eq!(cloud_writes(), [1, 1, 1]);
+        assert_eq!(fs::read_to_string(state.join("add-count")).unwrap(), "xx");
+        let add: Value =
+            serde_json::from_slice(&fs::read(state.join("add-input")).unwrap()).unwrap();
+        assert_eq!(add["options"]["connectionId"], TARGET);
+        server.abort();
+
+        let durations = &body["error"]["registration"]["stage_ms"];
+        for stage in [
+            "local_session",
+            "verify_owner",
+            "verify_topic",
+            "prepare_worker",
+            "create_grant",
+            "verify_grant",
+            "inbox_subscription",
+            "bind_device",
+            "verify_mention",
+            "recheck_authorization",
+            "register_worker",
+        ] {
+            assert!(durations[stage].is_u64(), "missing timing for {stage}");
+        }
+        assert_eq!(durations.as_object().unwrap().len(), 11);
+        diagnostic["stage_ms"] = durations.clone();
+        diagnostic["stage"] = json!("register_worker");
+        assert_eq!(body["error"]["registration"], diagnostic);
+        return;
+    }
     for (field, value) in [
         ("githubScopes", json!(false)),
         ("githubScopes", Value::Null),
@@ -510,7 +593,6 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
             .unwrap_err();
         assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, code));
     }
-    let create = || invoke(managed_request("create", &request));
     if github_scopes {
         let mut standalone = request.clone();
         let key = ipc::standalone_repo_key(&base, OWNER, TOPIC, "calendar");
@@ -544,9 +626,12 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
                 .await
                 .unwrap();
             let error = &serde_json::from_slice::<Value>(&bytes).unwrap()["error"];
+            let timing = &error["registration"]["stage_ms"];
+            assert!(timing["verify_topic"].is_u64());
+            assert_eq!(timing.as_object().unwrap().len(), 3);
             assert_eq!(
                 error["registration"],
-                json!({"stage":"verify_topic","cause":"invalid_receipt","upstream_status":200})
+                json!({"stage":"verify_topic","cause":"invalid_receipt","upstream_status":200,"stage_ms":timing})
             );
             assert!(
                 error["message"]
@@ -705,8 +790,7 @@ async fn check_native_create(project_read: bool, github_scopes: bool) {
             .code,
         "agent_grant_mismatch"
     );
-    assert_eq!(created.load(Ordering::SeqCst), 1);
-    assert!(subscribed.load(Ordering::SeqCst) && bound.load(Ordering::SeqCst));
+    assert_eq!(cloud_writes(), [1, 1, 1]);
     let forwarded = fs::read(state.join("add-input")).unwrap();
     assert!(
         !forwarded

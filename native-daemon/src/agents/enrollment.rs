@@ -268,6 +268,34 @@ impl<'a> EnrollmentSession<'a> {
     }
 }
 
+struct RegistrationProgress {
+    stage: RegistrationStage,
+    started: Instant,
+    timings: ipc::RegistrationTimings,
+}
+
+impl RegistrationProgress {
+    fn new() -> Self {
+        Self {
+            stage: RegistrationStage::LocalSession,
+            started: Instant::now(),
+            timings: ipc::RegistrationTimings::new(),
+        }
+    }
+
+    fn record(&mut self) {
+        let now = Instant::now();
+        self.timings
+            .insert(self.stage, (now - self.started).as_millis() as u64);
+        self.started = now;
+    }
+
+    fn enter(&mut self, stage: RegistrationStage) {
+        self.record();
+        self.stage = stage;
+    }
+}
+
 impl Agents {
     pub(crate) async fn lock_enrollment_for_logout(&self) -> impl Drop + '_ {
         self.processes.lock().await
@@ -319,16 +347,20 @@ impl Agents {
             });
         }
         if action == "create" {
-            let mut stage = RegistrationStage::LocalSession;
+            let mut progress = RegistrationProgress::new();
             let result = timeout(
                 Duration::from_secs(90),
-                self.create_managed(projection, remote, profile, body, cli_config, &mut stage),
+                self.create_managed(projection, remote, profile, body, cli_config, &mut progress),
             )
             .await
-            .unwrap_or_else(|_| Err(unconfirmed().because(ipc::RegistrationCause::Timeout)))
+            .unwrap_or_else(|_| {
+                Err(unconfirmed().because(ipc::RegistrationCause::Timeout { check: None }))
+            })
             .map_err(|mut failure| {
                 if failure.code == "agent_management_unconfirmed" || failure.upstream.is_some() {
-                    failure.registration = Some(stage);
+                    progress.record();
+                    failure.registration = Some(progress.stage);
+                    failure.stage_ms = Some(Box::new(progress.timings));
                 }
                 failure
             });
@@ -513,7 +545,7 @@ impl Agents {
         profile: &Profile,
         mut request: EnrollmentRequest,
         cli_config: Option<&Path>,
-        stage: &mut RegistrationStage,
+        progress: &mut RegistrationProgress,
     ) -> Result<Value, Failure> {
         let invalid = || Failure::new(StatusCode::BAD_REQUEST, "agent_management_rejected");
         let options = &mut request.options;
@@ -577,7 +609,7 @@ impl Agents {
             .try_hold(&profile.base)
             .map_err(|_| session_changed())?;
         session.check()?;
-        *stage = RegistrationStage::VerifyOwner;
+        progress.enter(RegistrationStage::VerifyOwner);
         let owner = live_owner(remote, profile).await?;
         if options.github_scopes
             && Path::new(&options.repo).ends_with(Path::new("agent-repositories").join(
@@ -586,12 +618,12 @@ impl Agents {
         {
             return Err(invalid());
         }
-        *stage = RegistrationStage::VerifyTopic;
+        progress.enter(RegistrationStage::VerifyTopic);
         check_topic(remote, profile, &request.options.topic_id).await?;
         request.reuse = true;
         request.initialize_repo = false;
         session.check()?;
-        *stage = RegistrationStage::PrepareWorker;
+        progress.enter(RegistrationStage::PrepareWorker);
         let prepare = self
             .worker
             .register(
@@ -662,12 +694,12 @@ impl Agents {
         };
         options.connection_id = match read_launch_token(&file)? {
             Some(token) => {
-                *stage = RegistrationStage::AuthenticateGrant;
+                progress.enter(RegistrationStage::AuthenticateGrant);
                 authenticate_enrollment(remote, profile, &options.topic_id, &token, known_id)
                     .await?
             }
             None if known_id.is_empty() => {
-                *stage = RegistrationStage::CreateGrant;
+                progress.enter(RegistrationStage::CreateGrant);
                 issue_grant(remote, &session, options, &file, &key).await?
             }
             None => return Err(credential_unavailable_for(known_id)),
@@ -678,7 +710,7 @@ impl Agents {
         {
             return Err(grant_mismatch());
         }
-        *stage = RegistrationStage::VerifyGrant;
+        progress.enter(RegistrationStage::VerifyGrant);
         let current = self
             .verified_launch_grant(
                 projection,
@@ -691,7 +723,7 @@ impl Agents {
             .await?;
         let grant_path = format!("{GRANTS}/{}", options.connection_id);
         if current.subscription.is_none() {
-            *stage = RegistrationStage::InboxSubscription;
+            progress.enter(RegistrationStage::InboxSubscription);
             session.check()?;
             let response = enrollment_api(
                 remote,
@@ -725,7 +757,7 @@ impl Agents {
             }
         }
         if current.grant.device.is_none() {
-            *stage = RegistrationStage::BindDevice;
+            progress.enter(RegistrationStage::BindDevice);
             session.check()?;
             let response = enrollment_api(
                 remote,
@@ -747,7 +779,7 @@ impl Agents {
                 return Err(unconfirmed().with_response(diagnostic));
             }
         }
-        *stage = RegistrationStage::VerifyMention;
+        progress.enter(RegistrationStage::VerifyMention);
         let mention_path = format!(
             "/v1/topics/{}/mentions?q={}",
             options.topic_id, options.connection_id
@@ -763,7 +795,7 @@ impl Agents {
             return Err(Failure::new(StatusCode::FORBIDDEN, "agent_not_mentionable")
                 .with_response(diagnostic));
         }
-        *stage = RegistrationStage::RecheckAuthorization;
+        progress.enter(RegistrationStage::RecheckAuthorization);
         if live_owner(remote, profile).await? != owner {
             return Err(session_changed());
         }
@@ -782,7 +814,7 @@ impl Agents {
 
         let session_expiry = session.check()?;
         let publish_before = current.grant.publish_before(session_expiry, Utc::now())?;
-        *stage = RegistrationStage::RegisterWorker;
+        progress.enter(RegistrationStage::RegisterWorker);
         let result = self
             .worker
             .register(
@@ -791,7 +823,7 @@ impl Agents {
                 worker_request(&request, "add", Some(publish_before))?,
             )
             .await?;
-        *stage = RegistrationStage::VerifyReceipt;
+        progress.enter(RegistrationStage::VerifyReceipt);
         let options = &request.options;
         let workspace = if options.project_read {
             prepared.repo
